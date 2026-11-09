@@ -1790,6 +1790,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             snapshotFinishedTime = System.currentTimeMillis();
             state = RestoreJobState.DOWNLOAD;
 
+            // restoredTbls are the same objects as the tables in backupMeta, so this journal would carry them twice.
+            // From now on, backupMeta is only read to replay restoredPartitions.
+            backupMeta.retainTables(restoredPartitions.stream().map(entry -> entry.first).collect(Collectors.toSet()));
+
             // the taint of the partitions to download is cleared with the log: the tables of the partitions whose
             // taint is cleared stay write locked until it is written. A job without a taint to clear locks none.
             List<Table> locked = Lists.newArrayList();
