@@ -141,7 +141,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     // How many times the job serializes its DOWNLOAD journal itself before it leaves that to the EditLog flusher.
     // The second time is for a restored table that has been written once in the meantime.
-    private static final int MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM = 2;
+    @VisibleForTesting
+    static final int MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM = 2;
 
     // CHECKSTYLE OFF
     public enum RestoreJobState {
@@ -238,6 +239,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     private boolean isCleanPartitions = false;
     // Whether to restore the data into a temp table, and then replace the origin one.
     protected boolean isAtomicRestore = false;
+
+    // Whether the master has not logged the DOWNLOAD journal because a restored object has been dropped, and the job
+    // is to be cancelled in state DOWNLOAD. Not persisted: the state of a job that is replayed or loaded from an image
+    // is the state of a journal that has been logged.
+    private boolean isDownloadJournalSkipped = false;
     // Whether to restore the table by replacing the exists but conflicted table.
     protected boolean isForceReplace = false;
 
@@ -1817,11 +1823,22 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * flusher, as it was before the job serialized itself: the flusher serializes the job after the journal has got
      * its place in the log, so it meets 2 whatever has been written before. A job with objects that are changed and
      * logged without the write lock of a table is always left to the flusher, see
-     * isEveryLoggedChangeUnderTableWriteLock().
+     * isEveryLoggedChangeUnderTableWriteLock(). A journal left to the flusher keeps the locks until it has been
+     * written, so the flusher does not serialize objects that another thread is changing under the write lock of a
+     * table, like ReportHandler deleting a replica, which would fail the serialization and exit the FE. This is
+     * chosen over exiting the FE, though it holds the locks for as long as the serialization takes: writers of the
+     * tables and of the db wait, and so do readers queued behind them. The flusher writes no other journal then
+     * either, as before the job serialized itself. Objects changed without the write lock of a table, like a
+     * restored resource, are not protected by it.
      *
      * If a restored object has been dropped, the journal is not logged and the status tells run() to cancel the job.
      */
     protected void logDownloadJournal() {
+        logDownloadJournalUnlessDropped();
+        isDownloadJournalSkipped = !status.ok();
+    }
+
+    private void logDownloadJournalUnlessDropped() {
         Preconditions.checkState(state == RestoreJobState.DOWNLOAD, state);
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (db == null) {
@@ -1864,7 +1881,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * Whether every logged change of the objects in the DOWNLOAD journal takes the write lock of one of the tables.
      * Only then do the write lock counts of the tables prove that a serialized journal is not outdated.
      */
-    private boolean isEveryLoggedChangeUnderTableWriteLock(List<Table> tables) {
+    protected boolean isEveryLoggedChangeUnderTableWriteLock(List<Table> tables) {
         // ResourceMgr changes and logs resources without any lock.
         if (!restoredResources.isEmpty()) {
             return false;
@@ -1984,7 +2001,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     }
                 }
             }
-            env.getEditLog().logRestoreJob(journal, unlock);
+            // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal().
+            env.getEditLog().logRestoreJob(journal, serializedTables != null ? unlock : () -> { });
             return true;
         } finally {
             unlock.run();
@@ -2980,22 +2998,29 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // rollback table's state to NORMAL
             setTableStateToNormalAndUpdateProperties(db, false, isReplay);
 
+            // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
+            // been logged, every FE removes them as older FEs do when they replay the cancel, or the FEs of different
+            // versions would differ during an upgrade: by name, and only OLAP tables and views. Before that, the
+            // master is the only FE that has them, and removes all of them by id or by the object, not by name: a
+            // restored object may have been dropped, and its name may belong to another object by now, which this job
+            // must not touch.
+            boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
+                    && !isDownloadJournalSkipped;
+
             // remove restored tbls
-            // They are unregistered by id, not by name: a restored table may have been dropped, and its name may
-            // belong to another table by now, which this job must not touch.
             for (Table restoreTbl : restoredTbls) {
-                if (isAtomicRestore
-                        && (restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW)
-                        && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
+                boolean isOlapOrView = restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW;
+                if (isAtomicRestore && isOlapOrView && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
                     // In atomic restore, a table registered to db must have a name with the prefix,
                     // otherwise, it has not been registered and can be ignored here.
+                    continue;
+                }
+                if (isRestoredObjectsLogged && !isOlapOrView) {
                     continue;
                 }
                 LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
                 if (db.writeLockIfExist()) {
                     try {
-                        // Every type of restored table has been registered, an ODBC table as well as an OLAP table
-                        // or a view.
                         restoreTbl.writeLock();
                         try {
                             if (restoreTbl.getType() == TableType.OLAP) {
@@ -3007,7 +3032,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                     }
                                 }
                             }
-                            db.unregisterTable(restoreTbl.getId());
+                            if (isRestoredObjectsLogged) {
+                                db.unregisterTable(restoreTbl.getName());
+                            } else {
+                                db.unregisterTable(restoreTbl.getId());
+                            }
                         } finally {
                             restoreTbl.writeUnlock();
                         }
@@ -3021,7 +3050,6 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // remove restored partitions
             for (Pair<String, Partition> entry : restoredPartitions) {
                 Table tbl = db.getTableNullable(entry.first);
-                // The table may have been dropped, and its name may belong to another table by now.
                 if (tbl == null || tbl.getType() != TableType.OLAP) {
                     continue;
                 }
@@ -3032,9 +3060,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    // Only drop the partition this job has added. It is found by id, because another table with
-                    // the name of the dropped one may have a partition with the same name.
-                    if (restoreTbl.getPartition(entry.second.getId()) != null) {
+                    if (isRestoredObjectsLogged || restoreTbl.getPartition(entry.second.getId()) != null) {
                         restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
                     }
                     for (MaterializedIndex index : entry.second.getMaterializedIndices(IndexExtState.ALL)) {
@@ -3054,7 +3080,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             ResourceMgr resourceMgr = Env.getCurrentEnv().getResourceMgr();
             for (Resource resource : restoredResources) {
                 LOG.info("remove restored resource when cancelled: {}", resource.getName());
-                resourceMgr.dropResource(resource);
+                if (isRestoredObjectsLogged) {
+                    resourceMgr.dropResource(resource);
+                } else {
+                    resourceMgr.dropResourceIfSame(resource);
+                }
             }
         }
     }

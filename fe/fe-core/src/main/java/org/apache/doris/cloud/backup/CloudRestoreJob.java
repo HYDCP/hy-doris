@@ -244,6 +244,14 @@ public class CloudRestoreJob extends RestoreJob {
         LOG.info("finished making snapshots. {}", this);
     }
 
+    // CloudTabletRebalancer changes the clusters of CloudReplica, which the DOWNLOAD journal carries, and logs them
+    // under the read lock of a table only. So the DOWNLOAD journal is always left to the flusher, see
+    // logDownloadJournal().
+    @Override
+    protected boolean isEveryLoggedChangeUnderTableWriteLock(List<Table> tables) {
+        return false;
+    }
+
     @Override
     protected void prepareAndSendSnapshotTaskForOlapTable(Database db) {
         LOG.info("begin to make snapshot. {} when restore content is ALL", this);

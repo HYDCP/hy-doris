@@ -1991,8 +1991,9 @@ public class EditLog {
      * Logs a restore job whose journal has to be ordered with the journals of other threads, see
      * {@link RestoreJob#logDownloadJournal}. The job is logged as the caller hands it over: either serialized by the
      * caller with {@link SerializedJournalEntity#serialize}, or the job itself, which is then serialized when the
-     * journal is written. afterQueued releases the locks of the caller, see
-     * {@link #logEdit(short, Writable, Runnable)}.
+     * journal is written. afterQueued runs once the journal has its place in the log, see
+     * {@link #logEdit(short, Writable, Runnable)}; the caller releases its locks there, or keeps them until this
+     * returns, after the journal has been written.
      */
     public void logRestoreJob(Writable job, Runnable afterQueued) {
         if (job instanceof SerializedJournalEntity) {

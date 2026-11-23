@@ -37,6 +37,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.View;
@@ -575,6 +576,27 @@ public class RestoreJobTest {
         return journals;
     }
 
+    // Like logDownloadJournals(), and also serializes each journal after it has been queued, like the flusher, and
+    // records whether a session could take the write lock of the restored table while the journal was written.
+    private List<Writable> logDownloadJournalsLikeFlusher(List<Boolean> couldWriteLockWhileWritten) {
+        List<Writable> journals = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                minTimes = 0;
+                result = new Delegate() {
+                    public void logRestoreJob(Writable journal, Runnable afterQueued) throws Exception {
+                        journals.add(journal);
+                        afterQueued.run();
+                        readDownloadJournal(journal);
+                        couldWriteLockWhileWritten.add(canWriteLock(db, expectedRestoreTbl));
+                    }
+                };
+            }
+        };
+        return journals;
+    }
+
     // What an FE that replays the journal reads from it.
     private RestoreJob readDownloadJournal(Writable journal) throws IOException {
         DataOutputBuffer buffer = new DataOutputBuffer();
@@ -1029,58 +1051,118 @@ public class RestoreJobTest {
     }
 
     @Test
-    public void testDownloadJournalIsLeftToFlusherIfRestoredTableKeepsBeingWritten() {
+    public void testDownloadJournalIsLeftToFlusherIfRestoredTableKeepsBeingWritten() throws Exception {
         prepareDownloadOfRestoredTable();
-        List<Writable> journals = logDownloadJournals();
+        List<Boolean> couldWriteLockWhileWritten = Lists.newArrayList();
+        List<Writable> journals = logDownloadJournalsLikeFlusher(couldWriteLockWhileWritten);
 
-        // like loads into a table restored with allow_load
+        // like loads into a table restored with allow_load, until the job leaves the journal to the flusher, which
+        // serializes it under the read lock of the table
+        int preSerializedNum = RestoreJob.MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM;
         AtomicInteger serializedNum = afterEachSerialization(num -> {
-            expectedRestoreTbl.writeLock();
-            expectedRestoreTbl.writeUnlock();
+            if (num <= preSerializedNum) {
+                expectedRestoreTbl.writeLock();
+                expectedRestoreTbl.writeUnlock();
+            }
         });
 
         job.waitingAllSnapshotsFinished();
         Assert.assertTrue(job.getStatus().ok());
         Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, job.getState());
-        Assert.assertEquals(2, serializedNum.get());
-        // the job itself is queued, and the flusher serializes it once it has its place in the log
+        // and once more by the flusher
+        Assert.assertEquals(preSerializedNum + 1, serializedNum.get());
+        // the job itself is queued, and the flusher serializes it once it has its place in the log, under the locks
         Assert.assertEquals(1, journals.size());
         Assert.assertSame(job, journals.get(0));
+        Assert.assertEquals(Lists.newArrayList(false), couldWriteLockWhileWritten);
+        Assert.assertTrue(canWriteLock(db, expectedRestoreTbl));
     }
 
     // Not every logged change of the restored objects takes the write lock of a table, so the job can not prove
     // that a journal it has serialized itself is not outdated.
-    private void checkDownloadJournalIsLeftToFlusherWithoutSerializing() {
-        List<Writable> journals = logDownloadJournals();
+    private void checkDownloadJournalIsOnlySerializedByFlusher() throws Exception {
+        List<Boolean> couldWriteLockWhileWritten = Lists.newArrayList();
+        List<Writable> journals = logDownloadJournalsLikeFlusher(couldWriteLockWhileWritten);
         AtomicInteger serializedNum = afterEachSerialization(num -> { });
 
         job.waitingAllSnapshotsFinished();
         Assert.assertTrue(job.getStatus().ok());
-        Assert.assertEquals(0, serializedNum.get());
+        // only by the flusher
+        Assert.assertEquals(1, serializedNum.get());
         Assert.assertEquals(1, journals.size());
         Assert.assertSame(job, journals.get(0));
+        Assert.assertEquals(Lists.newArrayList(false), couldWriteLockWhileWritten);
+        Assert.assertTrue(canWriteLock(db, expectedRestoreTbl));
     }
 
     @Test
-    public void testDownloadJournalWithRestoredResourceIsLeftToFlusher() {
-        prepareDownloadOfRestoredTable();
-        job.restoredResources.add(new OdbcCatalogResource("test_restored_resource"));
-        checkDownloadJournalIsLeftToFlusherWithoutSerializing();
-    }
-
-    @Test
-    public void testDownloadJournalWithAutoIncrementTableIsLeftToFlusher() {
+    public void testReplicaIsDeletedAfterDownloadJournalLeftToFlusherIsWritten() throws Exception {
         prepareDownloadOfRestoredTable();
         Deencapsulation.setField(expectedRestoreTbl, "autoIncrementGenerator",
                 new AutoIncrementGenerator(db.getId(), expectedRestoreTbl.getId(), 1L, 1L));
-        checkDownloadJournalIsLeftToFlusherWithoutSerializing();
+        Tablet tablet = expectedRestoreTbl.getPartitions().iterator().next().getBaseIndex().getTablets().get(0);
+        int replicaNum = tablet.getReplicas().size();
+        // Deleting one of 2 replicas after the first has been read ends the iteration without an exception.
+        Assert.assertTrue(replicaNum >= 3);
+        long backendId = tablet.getReplicas().get(replicaNum - 1).getBackendIdWithoutException();
+        // ReportHandler deleting a replica while the flusher serializes the job, which waits for the write lock
+        AtomicBoolean deleted = new AtomicBoolean(false);
+        ReplicasChangedWhileWritten replicas = new ReplicasChangedWhileWritten(tablet.getReplicas(), () -> {
+            if (expectedRestoreTbl.tryWriteLock(10, TimeUnit.MILLISECONDS)) {
+                try {
+                    deleted.set(tablet.deleteReplicaByBackendId(backendId));
+                } finally {
+                    expectedRestoreTbl.writeUnlock();
+                }
+            }
+        });
+        Deencapsulation.setField(tablet, "replicas", replicas);
+        List<Writable> journals = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                times = 1;
+                result = new Delegate() {
+                    public void logRestoreJob(Writable journal, Runnable afterQueued) throws Exception {
+                        afterQueued.run();
+                        replicas.armed = true;
+                        journals.add(readDownloadJournal(journal));
+                    }
+                };
+            }
+        };
+
+        job.waitingAllSnapshotsFinished();
+        Assert.assertTrue(job.getStatus().ok());
+        Assert.assertFalse(deleted.get());
+        OlapTable replayedTbl = (OlapTable) ((RestoreJob) journals.get(0)).restoredTbls.get(0);
+        Tablet replayedTablet = replayedTbl.getPartitions().iterator().next().getBaseIndex().getTablets().get(0);
+        Assert.assertEquals(replicaNum, replayedTablet.getReplicas().size());
+        replicas.change.run();
+        Assert.assertTrue(deleted.get());
+        Assert.assertEquals(replicaNum - 1, tablet.getReplicas().size());
+    }
+
+    @Test
+    public void testDownloadJournalWithRestoredResourceIsLeftToFlusher() throws Exception {
+        prepareDownloadOfRestoredTable();
+        job.restoredResources.add(new OdbcCatalogResource("test_restored_resource"));
+        checkDownloadJournalIsOnlySerializedByFlusher();
+    }
+
+    @Test
+    public void testDownloadJournalWithAutoIncrementTableIsLeftToFlusher() throws Exception {
+        prepareDownloadOfRestoredTable();
+        Deencapsulation.setField(expectedRestoreTbl, "autoIncrementGenerator",
+                new AutoIncrementGenerator(db.getId(), expectedRestoreTbl.getId(), 1L, 1L));
+        checkDownloadJournalIsOnlySerializedByFlusher();
     }
 
     @Test
     public void testDownloadJournalWithStoragePolicyIsLeftToFlusher() throws Exception {
         prepareDownloadOfRestoredTable();
         expectedRestoreTbl.setStoragePolicy("test_storage_policy");
-        checkDownloadJournalIsLeftToFlusherWithoutSerializing();
+        checkDownloadJournalIsOnlySerializedByFlusher();
     }
 
     @Test
@@ -1106,12 +1188,13 @@ public class RestoreJobTest {
     }
 
     @Test
-    public void testCancelRemovesRestoredTableViewAndOdbcTable() {
+    public void testCancelBeforeDownloadJournalRemovesRestoredTableViewAndOdbcTable() {
         prepareDownloadOfRestoredTable();
         View restoredView = prepareDownloadOfRestoredView();
         OdbcTable restoredOdbcTable = prepareDownloadOfRestoredOdbcTable();
         logCancelledJob();
 
+        // no other FE has registered the restored tables
         Assert.assertTrue(job.cancel().ok());
         Assert.assertNull(db.getTableNullable(expectedRestoreTbl.getId()));
         Assert.assertNull(db.getTableNullable(restoredView.getId()));
@@ -1119,7 +1202,27 @@ public class RestoreJobTest {
     }
 
     @Test
-    public void testReplayCancelRemovesRestoredTableViewAndOdbcTable() throws Exception {
+    public void testCancelAfterDownloadJournalKeepsRestoredOdbcTable() {
+        prepareDownloadOfRestoredTable();
+        View restoredView = prepareDownloadOfRestoredView();
+        OdbcTable restoredOdbcTable = prepareDownloadOfRestoredOdbcTable();
+        List<Writable> journals = logDownloadJournals();
+        logCancelledJob();
+
+        job.waitingAllSnapshotsFinished();
+        Assert.assertTrue(job.getStatus().ok());
+        Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, job.getState());
+        Assert.assertEquals(1, journals.size());
+
+        // like older FEs that replay the cancellation
+        Assert.assertTrue(job.cancel().ok());
+        Assert.assertNull(db.getTableNullable(expectedRestoreTbl.getId()));
+        Assert.assertNull(db.getTableNullable(restoredView.getId()));
+        Assert.assertSame(restoredOdbcTable, db.getTableNullable(restoredOdbcTable.getId()));
+    }
+
+    @Test
+    public void testReplayCancelRemovesRestoredTableAndViewAndKeepsOdbcTable() throws Exception {
         prepareDownloadOfRestoredTable();
         View restoredView = prepareDownloadOfRestoredView();
         OdbcTable restoredOdbcTable = prepareDownloadOfRestoredOdbcTable();
@@ -1133,7 +1236,7 @@ public class RestoreJobTest {
 
         Assert.assertNull(db.getTableNullable(expectedRestoreTbl.getId()));
         Assert.assertNull(db.getTableNullable(restoredView.getId()));
-        Assert.assertNull(db.getTableNullable(restoredOdbcTable.getId()));
+        Assert.assertSame(restoredOdbcTable, db.getTableNullable(restoredOdbcTable.getId()));
     }
 
     @Test
@@ -1169,6 +1272,24 @@ public class RestoreJobTest {
     }
 
     @Test
+    public void testCancelAfterDownloadJournalRemovesRestoredTableByName() throws Exception {
+        prepareDownloadOfRestoredTable();
+        logCancelledJob();
+
+        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal. The FEs remove the
+        // table by name, as older FEs do when they replay the cancel. This removes the new table, which is a bug of
+        // older FEs that is kept so that the FEs of different versions do not differ during an upgrade.
+        Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
+        db.unregisterTable(expectedRestoreTbl.getName());
+        OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL2_ID);
+        Deencapsulation.setField(newTbl, "id", 60001L);
+        Assert.assertTrue(db.registerTable(newTbl));
+
+        Assert.assertTrue(job.cancel().ok());
+        Assert.assertNull(db.getTableNullable(expectedRestoreTbl.getName()));
+    }
+
+    @Test
     public void testCancelKeepsPartitionOfTableCreatedWithNameOfDroppedTable() throws Exception {
         prepareDownloadOfRestoredTable();
         Partition restoredPart = prepareDownloadOfRestoredPartition();
@@ -1186,6 +1307,66 @@ public class RestoreJobTest {
 
         Assert.assertTrue(job.cancel().ok());
         Assert.assertSame(newPart, newTbl.getPartition(restoredPart.getName()));
+    }
+
+    @Test
+    public void testCancelAfterDownloadJournalRemovesPartitionByName() throws Exception {
+        prepareDownloadOfRestoredTable();
+        Partition restoredPart = prepareDownloadOfRestoredPartition();
+        OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
+        logCancelledJob();
+
+        // as older FEs do when they replay the cancel
+        Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
+        db.unregisterTable(localTbl.getName());
+        OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL_ID);
+        Deencapsulation.setField(newTbl, "id", 60001L);
+        Partition newPart = newTbl.getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        newTbl.renamePartition(newPart.getName(), restoredPart.getName());
+        Assert.assertTrue(db.registerTable(newTbl));
+
+        Assert.assertTrue(job.cancel().ok());
+        Assert.assertNull(newTbl.getPartition(restoredPart.getName()));
+    }
+
+    // DROP RESOURCE of a restored resource, then CREATE RESOURCE with the same name, before the job is cancelled.
+    private OdbcCatalogResource cancelAfterRestoredResourceIsCreatedAgain(RestoreJob.RestoreJobState state)
+            throws Exception {
+        prepareDownloadOfRestoredTable();
+        ResourceMgr resourceMgr = new ResourceMgr();
+        new Expectations() {
+            {
+                Env.getCurrentEnv();
+                minTimes = 0;
+                result = env;
+
+                env.getResourceMgr();
+                minTimes = 0;
+                result = resourceMgr;
+            }
+        };
+        OdbcCatalogResource restored = new OdbcCatalogResource("test_restored_resource");
+        Assert.assertTrue(resourceMgr.createResource(restored, false));
+        job.restoredResources.add(restored);
+        logCancelledJob();
+
+        resourceMgr.dropResource(restored);
+        OdbcCatalogResource created = new OdbcCatalogResource("test_restored_resource");
+        Assert.assertTrue(resourceMgr.createResource(created, false));
+
+        Deencapsulation.setField(job, "state", state);
+        Assert.assertTrue(job.cancel().ok());
+        return (OdbcCatalogResource) resourceMgr.getResource("test_restored_resource");
+    }
+
+    @Test
+    public void testCancelBeforeDownloadJournalKeepsResourceCreatedWithSameName() throws Exception {
+        Assert.assertNotNull(cancelAfterRestoredResourceIsCreatedAgain(RestoreJob.RestoreJobState.SNAPSHOTING));
+    }
+
+    @Test
+    public void testCancelAfterDownloadJournalRemovesResourceByName() throws Exception {
+        Assert.assertNull(cancelAfterRestoredResourceIsCreatedAgain(RestoreJob.RestoreJobState.DOWNLOADING));
     }
 
     @Test
