@@ -111,6 +111,7 @@ import java.io.ByteArrayInputStream;
 import java.io.DataInput;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -205,6 +206,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // finished job for the replay.
     @SerializedName("stt")
     private boolean stampStateTokens;
+    // the partitions in restoredVersionInfo whose taint the master cleared where it logged the DOWNLOAD state, see
+    // clearTaintOfDownloadedPartitions. Persisted with that log: its replay clears these partitions only.
+    @SerializedName("ctp")
+    private Set<Long> taintClearedPartitionIds = Sets.newHashSet();
 
     // the meta version is used when reading backup meta from file.
     // we do not persist this field, because this is just a temporary solution.
@@ -1623,7 +1628,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
 
         invalidateRestoreLineageOfOverwrittenPartitions(db);
-        clearTaintOfDownloadedPartitions(db);
+        replayClearTaintOfDownloadedPartitions(db);
 
         // replay set all existing tables's state to RESTORE
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
@@ -1741,21 +1746,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             snapshotFinishedTime = System.currentTimeMillis();
             state = RestoreJobState.DOWNLOAD;
 
-            // the taint of the partitions to download is cleared with the log, under the locks of their tables
-            Database db = env.getInternalCatalog().getDbNullable(dbId);
+            // the taint of the partitions to download is cleared with the log: the tables of the partitions whose
+            // taint is cleared stay write locked until it is written. A job without a taint to clear locks none.
             List<Table> locked = Lists.newArrayList();
-            if (db != null) {
-                for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
-                    Table tbl = db.getTableNullable(tblId);
-                    if (tbl != null && tbl.writeLockIfExist()) {
-                        locked.add(tbl);
-                    }
-                }
-            }
             try {
-                if (db != null) {
-                    clearTaintOfDownloadedPartitions(db);
-                }
+                clearTaintOfDownloadedPartitions(locked);
                 env.getEditLog().logRestoreJob(this);
             } finally {
                 for (int i = locked.size() - 1; i >= 0; i--) {
@@ -2481,19 +2476,81 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     /**
      * Non-atomic restore: the partitions in restoredVersionInfo that are downloaded as a whole get all their
-     * replicas from the backup, so their taint is cleared
-     * (invalid until stampStateToken). Done where the DOWNLOAD state is logged, with the write locks of the tables
-     * held until it is logged on the master, and on the replay of that log: an operation that taints is ordered
-     * before or after it the same way on every frontend. If the job is cancelled from then on, the partitions are
-     * tainted again (taintOverwrittenPartitions), as their tablets may be in part moved.
+     * replicas from the backup, so their taint is cleared (invalid until stampStateToken). Done on the master where
+     * the DOWNLOAD state is logged, and on the replay of that log. If the job is cancelled from then on, the
+     * partitions are tainted again (taintOverwrittenPartitions), as their tablets may be in part moved.
+     *
+     * <p>An operation that taints holds the write lock of the table and logs under it. The master write locks, in
+     * the order of the table ids, the tables that have a tainted partition to download, clears the taints, records
+     * the partitions in taintClearedPartitionIds and adds the tables to locked: the caller holds these locks until
+     * the log is written, so an operation that taints such a partition is ordered before or after the clear the same
+     * way on every frontend. The replay clears the recorded partitions only (replayClearTaintOfDownloadedPartitions):
+     * a partition not tainted when the master looked is cleared on no frontend, also if an operation taints it before
+     * the log is written. So a job without a taint to clear holds no table lock while it logs.
      */
     @VisibleForTesting
-    void clearTaintOfDownloadedPartitions(Database db) {
+    void clearTaintOfDownloadedPartitions(List<Table> locked) {
+        taintClearedPartitionIds.clear();
         if (!restoresData()) {
             // nothing is downloaded: the replicas are not made from the backup
             return;
         }
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null) {
+            return;
+        }
+        for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
+            Table tbl = db.getTableNullable(tblId);
+            if (!(tbl instanceof OlapTable) || !hasTaintedPartitionToDownload((OlapTable) tbl)
+                    || !tbl.writeLockIfExist()) {
+                continue;
+            }
+            locked.add(tbl);
+            for (long partId : restoredVersionInfo.row(tblId).keySet()) {
+                Partition part = ((OlapTable) tbl).getPartition(partId);
+                if (part != null && PartitionStateToken.isTainted(part)) {
+                    part.setStateToken(PartitionStateToken.invalid());
+                    taintClearedPartitionIds.add(partId);
+                }
+            }
+        }
+        if (!taintClearedPartitionIds.isEmpty()) {
+            LOG.info("restore job {} downloads the tainted partitions {}, their taint is cleared", jobId,
+                    taintClearedPartitionIds);
+        }
+    }
+
+    // whether a partition of the table in restoredVersionInfo is tainted, under the read lock of the table
+    private boolean hasTaintedPartitionToDownload(OlapTable tbl) {
+        if (!tbl.readLockIfExist()) {
+            return false;
+        }
+        try {
+            for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
+                Partition part = tbl.getPartition(partId);
+                if (part != null && PartitionStateToken.isTainted(part)) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            tbl.readUnlock();
+        }
+    }
+
+    /**
+     * The replay of the DOWNLOAD state: clears the taint of the partitions the master cleared, see
+     * clearTaintOfDownloadedPartitions. Each of them is tainted here too, as the log is replayed in order.
+     */
+    @VisibleForTesting
+    void replayClearTaintOfDownloadedPartitions(Database db) {
+        if (taintClearedPartitionIds.isEmpty()) {
+            return;
+        }
         for (long tblId : restoredVersionInfo.rowKeySet()) {
+            if (Collections.disjoint(restoredVersionInfo.row(tblId).keySet(), taintClearedPartitionIds)) {
+                continue;
+            }
             Table tbl = db.getTableNullable(tblId);
             if (!(tbl instanceof OlapTable) || !tbl.writeLockIfExist()) {
                 continue;
@@ -2501,7 +2558,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             try {
                 for (long partId : restoredVersionInfo.row(tblId).keySet()) {
                     Partition part = ((OlapTable) tbl).getPartition(partId);
-                    if (part != null && PartitionStateToken.isTainted(part)) {
+                    if (part != null && taintClearedPartitionIds.contains(partId)) {
                         part.setStateToken(PartitionStateToken.invalid());
                     }
                 }
