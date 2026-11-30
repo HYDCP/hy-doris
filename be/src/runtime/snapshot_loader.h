@@ -363,16 +363,18 @@ public:
     // range.base_version, which then has the max version range.end_version. All or nothing: on failure the
     // tablet (rowsets, delete bitmap, files) is as before. Idempotent per snapshot dir.
     //
-    // local_source_loaded: the tablet was loaded from a local source by the atomic restore. Only then the judgement
-    // below by the evidence is done; otherwise (the non atomic incremental restore) the tablet is checked for the
-    // base version only and a snapshot dir already appended is skipped by its loaded tag, as before.
+    // local_source_loaded: the tablet was loaded from a local source by the atomic restore. The restore job (the job
+    // id of the loader) must then have loaded the local source into the tablet (the evidence RestoreStagePB of the
+    // tablet meta). Otherwise (the non atomic incremental restore) no load is needed, and a snapshot dir already
+    // appended is skipped by its loaded tag, as before.
     //
-    // The restore job (the job id of the loader) must have loaded the local source into the tablet (the evidence
-    // RestoreStagePB of the tablet meta), and the evidence of the append is saved with the append. A resent task is
-    // judged by the evidence: appended -> OK; loaded and still at the base version -> append; loaded and already at
-    // the end version (the append was done without the evidence) -> OK if the digest of the tablet at the end
-    // version equals backup_digest (the digest of the backup of the tablet), else an error. Anything else is an
-    // error whose message has the prefix kRestoreNotRetryable, the FE cancels the job on it.
+    // The evidence of the append is saved with the append, on both paths. A resent task is judged by the evidence:
+    // appended -> OK (and the loaded tag is written, which the non atomic path may have failed to write after the
+    // save); at the base version -> append. On the atomic path, a tablet already at the end version without the
+    // evidence of the append (the append was done without it) -> OK if the digest of the tablet at the end version
+    // equals backup_digest (the digest of the backup of the tablet), else an error; anything else is an error whose
+    // message has the prefix kRestoreNotRetryable, the FE cancels the job on it. On the non atomic path the FE
+    // resends the task on any error, as before (it cancels on kRestoreNotRetryable for the atomic restore only).
     Status append_increment(const std::string& snapshot_path, TabletSharedPtr tablet,
                             const TRestoreIncrementalRange& range,
                             const TRestoreBackupDigest* backup_digest = nullptr,
