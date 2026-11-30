@@ -1550,6 +1550,9 @@ public class EditLog {
     }
 
     private synchronized long logEditDirectly(short op, Writable writable, Runnable afterQueued) {
+        // Journals are written here one at a time, in the order the threads get the lock of this EditLog, so the
+        // place of this journal in the log is fixed from here on, before it is written.
+        afterQueued.run();
         long logId = -1;
         try {
             logId = journal.write(op, writable);
@@ -1562,8 +1565,6 @@ public class EditLog {
             LOG.error("Fatal Error : write stream Exception", t);
             System.exit(-1);
         }
-        // Journals are written one at a time here, so the place of this journal in the log is fixed only now.
-        afterQueued.run();
 
         // get a new transactionId
         txId++;
@@ -1587,8 +1588,8 @@ public class EditLog {
 
     /**
      * Writes an operation to the edit log, and runs afterQueued as soon as the place of the journal in the log is
-     * fixed. With enable_batch_editlog that is when the journal is queued for the flusher, long before it is
-     * written; otherwise it is when the journal has been written.
+     * fixed, before it is written. With enable_batch_editlog that is when the journal is queued for the flusher;
+     * otherwise it is when the thread has got the lock of this EditLog to write the journal itself.
      *
      * A caller that has to order its journal with the journals of other threads holds the lock that does so until
      * afterQueued, and releases it there instead of holding it until the journal is written.

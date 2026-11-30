@@ -387,9 +387,42 @@ public class EditLogTest {
     }
 
     @Test
-    public void testRestoreJobHasItsPlaceOnceWrittenWithoutFlusher() throws Exception {
-        Assert.assertEquals(Lists.newArrayList("serialized by submitter", "queued by submitter"),
+    public void testRestoreJobHasItsPlaceBeforeWrittenWithoutFlusher() throws Exception {
+        Assert.assertEquals(Lists.newArrayList("queued by submitter", "serialized by submitter"),
                 logRestoreJobAndRecordOrder(false));
+    }
+
+    @Test
+    public void testJournalLoggedOnceRestoreJobHasItsPlaceIsWrittenAfterItWithoutFlusher() throws Exception {
+        boolean originalBatchEditLog = Config.enable_batch_editlog;
+        Config.enable_batch_editlog = false;
+        try {
+            List<Short> writtenOps = Collections.synchronizedList(Lists.newArrayList());
+            EditLog editLog = newEditLog(writtenOps);
+            SerializedJournalEntity serialized = SerializedJournalEntity.serialize(OperationType.OP_RESTORE_JOB,
+                    out -> out.writeLong(1L));
+            AtomicReference<Thread> otherWriter = new AtomicReference<>();
+            editLog.logRestoreJob(serialized, () -> {
+                // a DDL that gets the locks the caller releases here logs its journal right away
+                Thread writer = new Thread(() -> editLog.logSaveNextId(1L));
+                writer.setDaemon(true);
+                writer.start();
+                otherWriter.set(writer);
+                long deadline = System.currentTimeMillis() + 30000;
+                while (writer.getState() != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) {
+                    Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
+                }
+                // it waits for the restore job to be written first
+                Assert.assertEquals(Thread.State.BLOCKED, writer.getState());
+                Assert.assertTrue(writtenOps.isEmpty());
+            });
+            otherWriter.get().join(30000);
+            Assert.assertFalse(otherWriter.get().isAlive());
+            Assert.assertEquals(Lists.newArrayList(OperationType.OP_RESTORE_JOB, OperationType.OP_SAVE_NEXTID),
+                    writtenOps);
+        } finally {
+            Config.enable_batch_editlog = originalBatchEditLog;
+        }
     }
 
     @Test
