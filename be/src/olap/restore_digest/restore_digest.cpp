@@ -32,12 +32,15 @@
 #include <mutex>
 #include <numeric>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 
 #include "common/config.h"
 #include "common/consts.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "olap/delete_handler.h"
 #include "olap/olap_common.h"
@@ -53,6 +56,7 @@
 #include "olap/utils.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "util/debug_points.h"
 #include "util/sha.h"
 #include "vec/columns/column.h"
 #include "vec/columns/column_array.h"
@@ -639,6 +643,15 @@ Status run_scan(const RowsetSharedPtr& rowset, const TabletSchemaSPtr& schema, i
     splits.segment_offsets = {seg_begin, seg_end};
     RETURN_IF_ERROR(reader->init(&ctx, splits));
 
+    // Debug point: the scan throws, as an allocation that fails does (param code: an ErrorCode of
+    // doris::Exception, default MEM_ALLOC_FAILED; param std: a std::runtime_error instead).
+    DBUG_EXECUTE_IF("RestoreDigest.run_scan.throw", {
+        if (dp->param<bool>("std", false)) {
+            throw std::runtime_error("injected std exception in the restore digest scan");
+        }
+        throw Exception(dp->param<int>("code", ErrorCode::MEM_ALLOC_FAILED),
+                        "injected exception in the restore digest scan");
+    });
     BlockHasher hasher(plan);
     while (true) {
         vectorized::Block block = scan_schema->create_block_by_cids(read_cids);
@@ -723,8 +736,24 @@ Status run_mor(const RestoreDigestInput& input, const ColumnPlan& plan, RestoreD
     return Status::OK();
 }
 
+// Runs one task. A scan allocates and may throw (Allocator::throw_bad_alloc throws a
+// doris::Exception): the exception is returned as a Status, it must not leave a worker thread,
+// where it would terminate the process, and the caller falls back on a whole download.
+template <typename Fn>
+Status run_task(Fn& fn, const DigestScanTask& task, RestoreDigest* acc) {
+    try {
+        return fn(task, acc);
+    } catch (const Exception& e) {
+        return e.to_status();
+    } catch (const std::exception& e) {
+        return Status::InternalError("restore digest: the scan of rowset {} threw: {}",
+                                     task.rowset_idx, e.what());
+    }
+}
+
 // Runs `fn` for every task on up to `threads` workers. Each worker accumulates into its own
-// partial digest; the partials are added to `total`.
+// partial digest; the partials are added to `total`. The first error of a task, or of a worker that
+// can not be started, is returned once all the workers started are joined.
 template <typename Fn>
 Status run_tasks(const std::vector<DigestScanTask>& tasks, int threads, Fn&& fn,
                  RestoreDigest* total) {
@@ -736,7 +765,7 @@ Status run_tasks(const std::vector<DigestScanTask>& tasks, int threads, Fn&& fn,
     if (workers == 1) {
         RestoreDigest local;
         for (const DigestScanTask& task : tasks) {
-            RETURN_IF_ERROR(fn(task, &local));
+            RETURN_IF_ERROR(run_task(fn, task, &local));
         }
         merge_partial(local, total);
         return Status::OK();
@@ -750,30 +779,47 @@ Status run_tasks(const std::vector<DigestScanTask>& tasks, int threads, Fn&& fn,
             MemTrackerLimiter::Type::OTHER, "RestoreDigestWorkers");
     std::vector<std::thread> pool;
     pool.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-        partials[w] = std::make_unique<RestoreDigest>();
-        pool.emplace_back([&, w] {
-            SCOPED_ATTACH_TASK(tracker);
-            while (!failed.load(std::memory_order_relaxed)) {
-                size_t i = next.fetch_add(1);
-                if (i >= tasks.size()) {
-                    break;
+    Status start_error = Status::OK();
+    try {
+        for (size_t w = 0; w < workers; ++w) {
+            partials[w] = std::make_unique<RestoreDigest>();
+            DBUG_EXECUTE_IF("RestoreDigest.run_tasks.start_fail", {
+                if (w == static_cast<size_t>(dp->param<int>("worker", 1))) {
+                    throw std::system_error(
+                            std::make_error_code(std::errc::resource_unavailable_try_again),
+                            "injected failure to start a restore digest worker");
                 }
-                Status st = fn(tasks[i], partials[w].get());
-                if (!st.ok()) {
-                    std::lock_guard lock(mu);
-                    if (first_error.ok()) {
-                        first_error = st;
+            });
+            pool.emplace_back([&, w] {
+                SCOPED_ATTACH_TASK(tracker);
+                while (!failed.load(std::memory_order_relaxed)) {
+                    size_t i = next.fetch_add(1);
+                    if (i >= tasks.size()) {
+                        break;
                     }
-                    failed.store(true);
-                    break;
+                    Status st = run_task(fn, tasks[i], partials[w].get());
+                    if (!st.ok()) {
+                        std::lock_guard lock(mu);
+                        if (first_error.ok()) {
+                            first_error = std::move(st);
+                        }
+                        failed.store(true);
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
+    } catch (const std::exception& e) {
+        // std::system_error of a thread that can not be started, or std::bad_alloc: the workers
+        // started stop at their next task and are joined below
+        failed.store(true);
+        start_error = Status::InternalError("restore digest: failed to start worker {} of {}: {}",
+                                            pool.size(), workers, e.what());
     }
     for (auto& t : pool) {
         t.join();
     }
+    RETURN_IF_ERROR(start_error);
     RETURN_IF_ERROR(first_error);
     for (const auto& part : partials) {
         merge_partial(*part, total);

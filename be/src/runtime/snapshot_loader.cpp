@@ -2894,33 +2894,44 @@ Status SnapshotLoader::append_increment(const std::string& snapshot_path, Tablet
         return Status::ObtainLockFailed("failed to get tablet locks, tablet: {}", tablet_id);
     }
 
-    // Judge by the evidence of this job in the tablet meta.
-    RestoreTabletState state;
-    if (local_source_loaded) {
-        state = read_restore_tablet_state(tablet);
-        if (!state.has_stage || state.stage.job_id() != _job_id) {
-            return restore_not_retryable(
-                    fmt::format("tablet {} has no evidence that the restore job {} loaded it "
-                                "(evidence of job {}), "
-                                "the increment ({}, {}] can not be appended",
-                                tablet_id, _job_id, state.has_stage ? state.stage.job_id() : -1,
-                                range.base_version, range.end_version));
-        }
-        if (state.stage.stage() == RestoreStagePB::APPENDED) {
-            if (state.max_version == range.end_version &&
-                state.stage.end_version() == range.end_version) {
-                LOG(INFO) << "the increment (" << range.base_version << ", " << range.end_version
-                          << "] is already appended to tablet " << tablet_id << " by job "
-                          << _job_id;
-                return Status::OK();
+    // Judge by the evidence of this job in the tablet meta. The non atomic restore has no evidence of a load, but the
+    // append saves its evidence with the rowsets as well: a retry after that save and before the loaded tag (a crash,
+    // an error writing the tag) finds it and writes the tag.
+    RestoreTabletState state = read_restore_tablet_state(tablet);
+    const bool has_evidence = state.has_stage && state.stage.job_id() == _job_id;
+    if (local_source_loaded && !has_evidence) {
+        return restore_not_retryable(
+                fmt::format("tablet {} has no evidence that the restore job {} loaded it "
+                            "(evidence of job {}), "
+                            "the increment ({}, {}] can not be appended",
+                            tablet_id, _job_id, state.has_stage ? state.stage.job_id() : -1,
+                            range.base_version, range.end_version));
+    }
+    // the evidence of the append, as the append saves it
+    RestoreStagePB appended;
+    appended.set_job_id(_job_id);
+    appended.set_stage(RestoreStagePB::APPENDED);
+    appended.set_base_version(range.base_version);
+    appended.set_end_version(range.end_version);
+    if (has_evidence && state.stage.stage() == RestoreStagePB::APPENDED) {
+        if (state.max_version == range.end_version &&
+            state.stage.base_version() == range.base_version &&
+            state.stage.end_version() == range.end_version) {
+            if (!local_source_loaded) {
+                RETURN_IF_ERROR(write_loaded_tag(snapshot_path, tablet_id));
             }
-            return restore_not_retryable(
-                    fmt::format("tablet {} has the evidence of the append up to version {} by job "
-                                "{}, but its max "
-                                "version is {}, not the requested {}",
-                                tablet_id, state.stage.end_version(), _job_id, state.max_version,
-                                range.end_version));
+            LOG(INFO) << "the increment (" << range.base_version << ", " << range.end_version
+                      << "] is already appended to tablet " << tablet_id << " by job " << _job_id;
+            return Status::OK();
         }
+        return restore_not_retryable(
+                fmt::format("tablet {} has the evidence of the append up to version {} by job "
+                            "{}, but its max "
+                            "version is {}, not the requested {}",
+                            tablet_id, state.stage.end_version(), _job_id, state.max_version,
+                            range.end_version));
+    }
+    if (local_source_loaded) {
         if (state.stage.base_version() != range.base_version) {
             return restore_not_retryable(fmt::format(
                     "tablet {} was loaded to version {} by job {}, not to the base version {} of "
@@ -2933,9 +2944,6 @@ Status SnapshotLoader::append_increment(const std::string& snapshot_path, Tablet
             // single save of the append make it impossible; if it happens check the data itself against the backup.
             RETURN_IF_ERROR(_check_appended_tablet_equals_backup(tablet, range, backup_digest));
             std::lock_guard wrlock(tablet->get_header_lock());
-            RestoreStagePB appended = state.stage;
-            appended.set_stage(RestoreStagePB::APPENDED);
-            appended.set_end_version(range.end_version);
             tablet->tablet_meta()->set_restore_stage(appended);
             tablet->save_meta();
             LOG(INFO) << "the tablet " << tablet_id << " is at version " << range.end_version
@@ -3071,25 +3079,21 @@ Status SnapshotLoader::append_increment(const std::string& snapshot_path, Tablet
     bool skip_stage = false;
     DBUG_EXECUTE_IF("SnapshotLoader.append_increment.fail_before_stage", {
         auto ptablet = dp->param<int64_t>("tablet_id", 0);
-        if (ptablet == 0 || ptablet == tablet_id) {
+        if (local_source_loaded && (ptablet == 0 || ptablet == tablet_id)) {
             skip_stage = true;
         }
     });
-    const RestoreStagePB stage_before = state.stage;
-    if (!local_source_loaded) {
-        skip_stage = true;
-    }
+    // On the non atomic path the evidence replaces the one an earlier job may have left in the tablet (a tablet an
+    // atomic restore made): it is only read by the tasks of its own job, which is over.
     if (!skip_stage) {
-        RestoreStagePB appended = stage_before;
-        appended.set_stage(RestoreStagePB::APPENDED);
-        appended.set_end_version(range.end_version);
         tablet->tablet_meta()->set_restore_stage(appended);
     }
-    const bool inject_failure = skip_stage && local_source_loaded;
     Status st = tablet->revise_tablet_meta(rowsets, {}, true);
     if (!st.ok()) {
-        if (local_source_loaded) {
-            tablet->tablet_meta()->set_restore_stage(stage_before);
+        if (state.has_stage) {
+            tablet->tablet_meta()->set_restore_stage(state.stage);
+        } else {
+            tablet->tablet_meta()->clear_restore_stage();
         }
         if (mow) {
             *tablet->tablet_meta()->delete_bitmap() = std::move(*bitmap_before);
@@ -3101,7 +3105,7 @@ Status SnapshotLoader::append_increment(const std::string& snapshot_path, Tablet
                      << ", the tablet is unchanged: " << st;
         return st;
     }
-    if (inject_failure) {
+    if (skip_stage) {
         return Status::InternalError(
                 "injected failure after the append of tablet {} and before the evidence is "
                 "written",

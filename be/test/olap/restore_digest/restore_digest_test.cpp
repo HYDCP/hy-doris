@@ -68,6 +68,7 @@
 #include "olap/tablet.h"
 #include "olap/tablet_manager.h"
 #include "olap/tablet_meta.h"
+#include "olap/tablet_meta_manager.h"
 #include "olap/tablet_schema.h"
 #include "olap/utils.h"
 #include "runtime/exec_env.h"
@@ -2044,6 +2045,60 @@ TEST_F(RestoreDigestTest, ThreadsDoNotChangeTheDigest) {
         EXPECT_EQ(one.rows_scanned, d.rows_scanned);
         EXPECT_EQ(one.encoded_bytes, d.encoded_bytes);
         EXPECT_GT(d.threads, 1U);
+    }
+}
+
+// An exception of a scan (an allocation that fails throws a doris::Exception) is the error of the digest on any
+// number of workers: it must not leave a worker thread, where it would terminate the BE. Nor may a worker that can
+// not be started leave the started ones unjoined.
+TEST_F(RestoreDigestTest, ExceptionOfAScanOrOfAWorkerStartIsAnError) {
+    auto schema = make_schema(DUP_KEYS, wide_cols());
+    std::vector<Row> rows;
+    for (int i = 0; i < 300; ++i) {
+        rows.push_back(wide_row(i));
+    }
+    auto rs2 = write_rowset(schema, rows, 2, 37, false); // ~9 segments, several tasks
+    const RestoreDigest expected = threaded_digest(schema, {rs2}, DUP_KEYS, false, nullptr, 2, 1);
+    auto digest = [&](int threads) {
+        RestoreDigestInput in;
+        in.rowsets = {rs2};
+        in.schema = schema;
+        in.keys_type = DUP_KEYS;
+        in.version = 2;
+        in.threads = threads;
+        RestoreDigest d;
+        return compute_restore_digest(in, &d);
+    };
+    config::enable_debug_points = true;
+    Defer defer([]() {
+        DebugPoints::instance()->clear();
+        config::enable_debug_points = false;
+    });
+    for (int threads : {1, 2, 8}) {
+        DebugPoints::instance()->clear();
+        DebugPoints::instance()->add("RestoreDigest.run_scan.throw");
+        Status st = digest(threads);
+        EXPECT_TRUE(st.is<ErrorCode::MEM_ALLOC_FAILED>()) << threads << " " << st;
+        DebugPoints::instance()->clear();
+        DebugPoints::instance()->add_with_params("RestoreDigest.run_scan.throw", {{"std", "true"}});
+        st = digest(threads);
+        EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << threads << " " << st;
+        EXPECT_NE(std::string::npos, st.to_string().find("injected std exception")) << st;
+    }
+    // the second or the last of 4 workers can not be started: the started ones are joined
+    for (const char* worker : {"1", "3"}) {
+        DebugPoints::instance()->clear();
+        DebugPoints::instance()->add_with_params("RestoreDigest.run_tasks.start_fail",
+                                                 {{"worker", worker}});
+        Status st = digest(4);
+        EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << worker << " " << st;
+        EXPECT_NE(std::string::npos, st.to_string().find("failed to start worker")) << st;
+    }
+    DebugPoints::instance()->clear();
+    for (int threads : {1, 4}) {
+        EXPECT_TRUE(same_digest(
+                expected, threaded_digest(schema, {rs2}, DUP_KEYS, false, nullptr, 2, threads)))
+                << threads;
     }
 }
 
@@ -6157,7 +6212,8 @@ protected:
 };
 
 // The non atomic incremental restore appends to the tablet being restored, which no restore job loaded from a local
-// source: no evidence is needed or written, the judgement is the one before the evidence (base version, loaded tag).
+// source: no evidence of a load is needed, the judgement is the one before the evidence (base version, loaded tag),
+// and the evidence of the append is written with it.
 TEST_F(RestoreStageTest, NonAtomicAppendNeedsNoEvidenceAndIsIdempotentByTheLoadedTag) {
     _next_id = 1130000;
     auto src = create_tablet(7841, false);
@@ -6180,7 +6236,10 @@ TEST_F(RestoreStageTest, NonAtomicAppendNeedsNoEvidenceAndIsIdempotentByTheLoade
     st = loader.append_increment(dir, local, range, nullptr, false);
     ASSERT_TRUE(st.ok()) << st;
     EXPECT_EQ(6, local->max_version_unlocked());
-    EXPECT_FALSE(local->tablet_meta()->has_restore_stage());
+    EXPECT_EQ(RestoreStagePB::APPENDED, stage_of(local).stage());
+    EXPECT_EQ(1, stage_of(local).job_id());
+    EXPECT_EQ(3, stage_of(local).base_version());
+    EXPECT_EQ(6, stage_of(local).end_version());
     EXPECT_TRUE(digests_equal(tablet_digest(src->tablet_id(), 6),
                               tablet_digest(local->tablet_id(), 6)));
     // resent: the loaded tag of the snapshot dir says it is done
@@ -6188,8 +6247,57 @@ TEST_F(RestoreStageTest, NonAtomicAppendNeedsNoEvidenceAndIsIdempotentByTheLoade
     EXPECT_TRUE(loader.append_increment(dir, local, range, nullptr, false).ok());
     EXPECT_EQ(files, tablet_files(local));
     EXPECT_EQ(6, local->max_version_unlocked());
-    // the debug point which appends without the evidence changes nothing without evidence
-    EXPECT_FALSE(local->tablet_meta()->has_restore_stage());
+}
+
+// The non atomic append saved the rowsets and its evidence, and the loaded tag was not written (the BE exited
+// between the two, or the tag could not be written): the retry finds the evidence of the append, writes the tag and
+// changes nothing else. Without the evidence the retry would find the tablet at the end version, not at the base one,
+// and fail on every resend until the job times out.
+TEST_F(RestoreStageTest, NonAtomicAppendSavedWithoutTheLoadedTagIsDoneOnTheRetry) {
+    _next_id = 1140000;
+    auto src = create_tablet(7851, false);
+    auto local = create_tablet(7852, false);
+    build_source(src, false);
+    build_local(local, false);
+    std::string dir = make_increment_dir(src, local, 3, 6);
+    SnapshotLoader loader(*_engine, ExecEnv::GetInstance(), 1L, 2L);
+    TRestoreIncrementalRange range;
+    range.base_version = 3;
+    range.end_version = 6;
+    ASSERT_TRUE(loader.append_increment(dir, local, range, nullptr, false).ok());
+    const std::string tag = dir + "/LOADED";
+    ASSERT_TRUE(io::global_local_filesystem()->delete_file(tag).ok());
+    // the evidence is in the saved tablet meta, which a restarted BE loads
+    TabletMetaSharedPtr saved = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(local->data_dir(), local->tablet_id(),
+                                            local->schema_hash(), saved)
+                        .ok());
+    ASSERT_TRUE(saved->has_restore_stage());
+    EXPECT_EQ(RestoreStagePB::APPENDED, saved->restore_stage().stage());
+    EXPECT_EQ(1, saved->restore_stage().job_id());
+    EXPECT_EQ(6, saved->restore_stage().end_version());
+
+    auto files = tablet_files(local);
+    Status st = loader.append_increment(dir, local, range, nullptr, false);
+    ASSERT_TRUE(st.ok()) << st;
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()->exists(tag, &exists).ok());
+    EXPECT_TRUE(exists);
+    EXPECT_EQ(files, tablet_files(local));
+    EXPECT_EQ(6, local->max_version_unlocked());
+    EXPECT_TRUE(digests_equal(tablet_digest(src->tablet_id(), 6),
+                              tablet_digest(local->tablet_id(), 6)));
+
+    // the evidence of another job is not the one of this job: the tablet is not at the base version, a retryable
+    // error as before, and the tablet is unchanged
+    ASSERT_TRUE(io::global_local_filesystem()->delete_file(tag).ok());
+    SnapshotLoader other_job(*_engine, ExecEnv::GetInstance(), 9L, 2L);
+    st = other_job.append_increment(dir, local, range, nullptr, false);
+    EXPECT_FALSE(st.ok());
+    EXPECT_FALSE(not_retryable(st)) << st;
+    EXPECT_EQ(files, tablet_files(local));
+    EXPECT_EQ(6, local->max_version_unlocked());
+    EXPECT_EQ(1, stage_of(local).job_id());
 }
 
 TEST_F(RestoreStageTest, TabletMetaKeepsTheStageAcrossSerialization) {
