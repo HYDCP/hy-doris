@@ -21,6 +21,12 @@ import groovy.json.JsonSlurper
 // column of SHOW RESTORE: restoring the same backup again without any write is only counted as reusable
 // if the previous restore wrote the lineage of that backup to the partitions.
 suite("test_backup_restore_lineage_stamp", "backup_restore") {
+    // The switches of the reuse that change what the case checks are set to their defaults for the whole case
+    // (restored when the case ends), so the case does not depend on the config of the cluster. The body is not
+    // indented, to keep the diff small.
+    setFeConfigTemporary([enable_backup_manifest: false, enable_restore_partition_reuse: false,
+            restore_state_token_track: false, restore_reuse_trust_state_token: false,
+            enable_restore_atomic_reuse: false, enable_restore_incremental_append: false]) {
     String suiteName = "test_backup_restore_lineage_stamp"
     String repoName = "${suiteName}_repo_" + UUID.randomUUID().toString().replace("-", "")
     // The source db, the db restored from the source, and the db restored from the restored db.
@@ -197,4 +203,5 @@ suite("test_backup_restore_lineage_stamp", "backup_restore") {
         sql "DROP DATABASE ${db} FORCE"
     }
     sql "DROP REPOSITORY `${repoName}`"
+    }
 }
