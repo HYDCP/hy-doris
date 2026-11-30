@@ -23,8 +23,12 @@ import groovy.json.JsonSlurper
 // outside of the regression tests.
 suite("test_backup_restore_download_stats", "backup_restore") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
-    // turn it on for the whole case (restored when the case ends). The body is not indented, to keep the diff small.
-    setFeConfigTemporary([enable_backup_manifest: true]) {
+    // turn it on for the whole case (restored when the case ends). The other switches of the reuse that change
+    // what the case checks are set to their defaults, so the case does not depend on the config of the cluster.
+    // The body is not indented, to keep the diff small.
+    setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,
+            restore_state_token_track: false, restore_reuse_trust_state_token: false,
+            enable_restore_atomic_reuse: false, enable_restore_incremental_append: false]) {
     String suiteName = "test_backup_restore_download_stats"
     String repoName = "${suiteName}_repo_" + UUID.randomUUID().toString().replace("-", "")
     String srcDbName = "${suiteName}_src_db"
