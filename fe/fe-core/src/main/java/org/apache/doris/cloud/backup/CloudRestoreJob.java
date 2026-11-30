@@ -245,8 +245,11 @@ public class CloudRestoreJob extends RestoreJob {
     }
 
     // CloudTabletRebalancer changes the clusters of CloudReplica, which the DOWNLOAD journal carries, and logs them
-    // under the read lock of a table only. So the DOWNLOAD journal is always left to the flusher, see
-    // logDownloadJournal().
+    // under the read lock of a table only, so the write lock counts can not prove a journal serialized here up to
+    // date. The DOWNLOAD journal is always left to the flusher, as before the job serialized itself, see
+    // logDownloadJournal(). That does not order it with OP_UPDATE_CLOUD_REPLICA either: EditLog.logUpdateCloudReplicas
+    // writes the journal itself instead of queueing it, so it can still be written between the serialization of the
+    // DOWNLOAD journal by the flusher and its write, as before.
     @Override
     protected boolean isEveryLoggedChangeUnderTableWriteLock(List<Table> tables) {
         return false;
