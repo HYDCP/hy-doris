@@ -1805,7 +1805,8 @@ public:
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         size_t result, size_t input_rows_count) const override {
         auto res_column = ColumnString::create();
-        ColumnPtr argument_column = block.get_by_position(arguments[0]).column;
+        ColumnPtr argument_column =
+                block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
         ColumnPtr argument_column_2;
         bool is_const;
         std::tie(argument_column_2, is_const) =
@@ -2690,6 +2691,9 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 2; }
     bool is_variadic() const override { return true; }
+    // The digest length decides the algorithm for the whole block and is read from row 0, so a
+    // length that varies by row must be rejected instead of hashing every row with row 0's length.
+    ColumnNumbers get_arguments_that_are_always_constant() const override { return {1}; }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         return std::make_shared<DataTypeString>();
@@ -2697,9 +2701,8 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         size_t result, size_t input_rows_count) const override {
-        DCHECK(!is_column_const(*block.get_by_position(arguments[0]).column));
-
-        ColumnPtr str_col = block.get_by_position(arguments[0]).column;
+        ColumnPtr str_col =
+                block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
         auto& data = assert_cast<const ColumnString*>(str_col.get())->get_chars();
         auto& offset = assert_cast<const ColumnString*>(str_col.get())->get_offsets();
 
