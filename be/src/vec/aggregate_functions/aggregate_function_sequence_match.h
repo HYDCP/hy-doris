@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/exception.h"
 #include "common/logging.h"
 #include "util/binary_cast.hpp"
 #include "vec/aggregate_functions/aggregate_function.h"
@@ -215,11 +216,14 @@ private:
         const char* pos = pattern.data();
         const char* begin = pos;
         const char* end = pos + pattern.size();
+        const size_t event_count = arg_count - 2;
 
-        // Pattern is checked in fe, so pattern should be valid here, we check it and if pattern is invalid, we return.
+        // FE checks the pattern, but a plan from an FE without the event number check (rolling
+        // upgrade) can still carry an invalid one. Fail the query instead of matching the prefix
+        // parsed so far.
         auto throw_exception = [&](const std::string& msg) {
-            LOG(WARNING) << msg + " '" + std::string(pos, end) + "' at position " +
-                                    std::to_string(pos - begin);
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "{} '{}' at position {} of pattern '{}'",
+                            msg, std::string(pos, end), pos - begin, pattern);
         };
 
         auto match = [&pos, end](const char* str) mutable {
@@ -275,17 +279,18 @@ private:
                     pos = try_read_first_int_text(event_number, pos, end);
                     if (pos == prev_pos) throw_exception("Could not parse number");
 
-                    if (event_number > arg_count - 1) {
+                    if (event_number == 0 || event_number > event_count) {
                         throw_exception("Event number " + std::to_string(event_number) +
                                         " is out of range");
                         return;
                     }
 
-                    actions.emplace_back(PatternActionType::SpecificEvent, event_number - 1);
+                    const auto event_index = event_number - 1;
+                    actions.emplace_back(PatternActionType::SpecificEvent, event_index);
                     dfa_states.back().transition = DFATransition::SpecificEvent;
-                    dfa_states.back().event = static_cast<uint32_t>(event_number - 1);
+                    dfa_states.back().event = static_cast<uint32_t>(event_index);
                     dfa_states.emplace_back();
-                    conditions_in_pattern.set(event_number - 1);
+                    conditions_in_pattern.set(event_index);
                 }
 
                 if (!match(")")) {
