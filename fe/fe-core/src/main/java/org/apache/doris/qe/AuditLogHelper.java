@@ -425,14 +425,21 @@ public class AuditLogHelper {
         }
         auditEventBuilder.setStmt(handleStmt(encryptSql, parsedStmt));
 
-        if (!Env.getCurrentEnv().isMaster()) {
-            if (ctx.executor != null && ctx.executor.isForwardToMaster()) {
-                auditEventBuilder.setState(ctx.executor.getProxyStatus());
-                int proxyStatusCode = ctx.executor.getProxyStatusCode();
-                if (proxyStatusCode != 0) {
-                    auditEventBuilder.setErrorCode(proxyStatusCode);
-                    auditEventBuilder.setErrorMessage(ctx.executor.getProxyErrMsg());
-                }
+        // Match ConnectProcessor.finalizeCommand(): a local failure wins even if the Master
+        // already returned success, for example when waiting for journal replay times out.
+        if (!Env.getCurrentEnv().isMaster() && ctx.getState().getStateType() != MysqlStateType.ERR
+                && ctx.executor != null && ctx.executor.isForwardToMaster()) {
+            String proxyStatus = ctx.executor.getProxyStatus();
+            if (MysqlStateType.ERR.name().equals(proxyStatus)) {
+                auditEventBuilder.setState(proxyStatus)
+                        .setErrorCode(ctx.executor.getProxyStatusCode())
+                        .setErrorMessage(Strings.nullToEmpty(ctx.executor.getProxyErrMsg())
+                                .replace("\n", " ").replace("\t", " "));
+            } else if (MysqlStateType.OK.name().equals(proxyStatus) || MysqlStateType.EOF.name().equals(proxyStatus)
+                    || MysqlStateType.NOOP.name().equals(proxyStatus)) {
+                // EOF may carry a nonzero fallback statusCode. Use the actual response state,
+                // and keep state/code/message from the same source. UNKNOWN means no valid reply.
+                auditEventBuilder.setState(proxyStatus).setErrorCode(0).setErrorMessage("");
             }
         }
         if (ctx.getCommand() == MysqlCommand.COM_STMT_PREPARE && ctx.getState().getErrorCode() == null) {

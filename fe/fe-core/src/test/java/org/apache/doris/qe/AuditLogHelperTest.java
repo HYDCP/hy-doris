@@ -141,7 +141,7 @@ public class AuditLogHelperTest {
 
     @Test
     public void testFailedNonQueryCommandStaysEmpty() {
-        StatementBase stmt = parseStatement("insert into audit_test values (1)");
+        StatementBase stmt = parseStatement("insert into mysql.audit_test values (1)");
         LogicalPlanAdapter adapter = (LogicalPlanAdapter) stmt;
         Assertions.assertTrue(adapter.getLogicalPlan() instanceof Command);
         Assertions.assertFalse(adapter.toDigest().isEmpty());
