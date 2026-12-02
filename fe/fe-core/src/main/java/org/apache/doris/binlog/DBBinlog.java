@@ -664,10 +664,12 @@ public class DBBinlog {
     // dropped resources are kept as long as the binlogs recording them, which is also what an image
     // recovers from the kept binlogs.
     //
-    // A round only removes binlogs not after largestExpiredCommitSeq, and the dropped resources are
-    // ordered by commit seq, so only that prefix is checked. It is checked against allBinlogs instead
-    // of the binlogs removed in this round, so that a resource whose binlog has been removed before,
-    // e.g. by a db binlog gc before the db binlog is disabled, is removed too, as an image would.
+    // A round only removes binlogs not after largestExpiredCommitSeq, so only the resources not after
+    // it are looked up. The resources are not assumed to be ordered by commit seq: a record is added
+    // after its edit log is written, and the drops of different tables may add their records in a
+    // different order. They are checked against allBinlogs instead of the binlogs removed in this
+    // round, so that a resource whose binlog has been removed before, e.g. by a db binlog gc before
+    // the db binlog is disabled, is removed too, as an image would.
     private void gcDroppedResourcesOfRemovedBinlogs(long largestExpiredCommitSeq) {
         TBinlog probe = new TBinlog();
         Predicate<Pair<Long, Long>> isRemoved = entry -> {
@@ -683,15 +685,11 @@ public class DBBinlog {
         removeIfNotAfter(droppedIndexes, largestExpiredCommitSeq, isRemoved);
     }
 
-    // Remove the matched resources among those not after commitSeq. The resources are ordered by
-    // commit seq. Returns whether any resource is removed.
+    // Remove the matched resources among those not after commitSeq. Returns whether any resource is
+    // removed.
     private static boolean removeIfNotAfter(List<Pair<Long, Long>> resources, long commitSeq,
             Predicate<Pair<Long, Long>> filter) {
-        int end = 0;
-        while (end < resources.size() && resources.get(end).second <= commitSeq) {
-            ++end;
-        }
-        return resources.subList(0, end).removeIf(filter);
+        return resources.removeIf(entry -> entry.second <= commitSeq && filter.test(entry));
     }
 
     // keep droppedTableIds consistent with droppedTables

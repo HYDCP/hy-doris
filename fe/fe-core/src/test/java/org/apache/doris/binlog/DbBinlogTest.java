@@ -918,6 +918,33 @@ public class DbBinlogTest {
         assertSameDroppedResources(master, follower, binlogConfigCache);
     }
 
+    // The drops of different tables may add their records in an order different from their commit
+    // seqs, e.g. b's drop at 105 before a's drop at 103. Recycling 103 must still remove its record.
+    @Test
+    public void testDroppedPartitionsAddedOutOfOrder() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        TBinlog writeA = BinlogTestUtils.newBinlog(dbId, tableA, 101, 101);
+        TBinlog dropA = newDropPartitionBinlog(tableA, 50001L, 103);
+        TBinlog dropB = newDropPartitionBinlog(tableB, 50002L, 105);
+        // not expired
+        dropB.setTimestamp(2000);
+        // the master adds b's drop first, the follower replays and an image recovers by commit seq
+        DBBinlog master = newDbBinlog(binlogConfigCache, Lists.newArrayList(writeA, dropB, dropA));
+        DBBinlog follower = newDbBinlog(binlogConfigCache, Lists.newArrayList(writeA, dropA, dropB));
+        Assert.assertEquals(Lists.newArrayList(Pair.of(50002L, 105L), Pair.of(50001L, 103L)),
+                master.getDroppedPartitions());
+
+        // a recycles 101 and 103
+        BinlogTombstone tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(103L, (long) tombstone.getTableCommitSeqMap().get(tableA));
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(50002L, 105L)), master.getDroppedPartitions());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
     private MockBinlogConfigCache newTableLevelBinlogConfigCache(long... tableIds) {
         long ttl = 1000;
         Map<String, Long> ttlMap = Maps.newHashMap();
