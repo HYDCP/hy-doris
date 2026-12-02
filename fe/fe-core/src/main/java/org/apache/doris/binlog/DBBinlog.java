@@ -454,7 +454,9 @@ public class DBBinlog {
                 }
             }
 
-            gcDroppedResourcesOfRemovedBinlogs();
+            if (removed > 0) {
+                gcDroppedResourcesOfRemovedBinlogs(largestExpiredCommitSeq);
+            }
             if (lastCommitSeq != -1) {
                 dummy.setCommitSeq(lastCommitSeq);
             }
@@ -661,7 +663,12 @@ public class DBBinlog {
     // is kept while a table still uses it, e.g. the writes to a partition before its drop. So the
     // dropped resources are kept as long as the binlogs recording them, which is also what an image
     // recovers from the kept binlogs.
-    private void gcDroppedResourcesOfRemovedBinlogs() {
+    //
+    // A round only removes binlogs not after largestExpiredCommitSeq, and the dropped resources are
+    // ordered by commit seq, so only that prefix is checked. It is checked against allBinlogs instead
+    // of the binlogs removed in this round, so that a resource whose binlog has been removed before,
+    // e.g. by a db binlog gc before the db binlog is disabled, is removed too, as an image would.
+    private void gcDroppedResourcesOfRemovedBinlogs(long largestExpiredCommitSeq) {
         TBinlog probe = new TBinlog();
         Predicate<Pair<Long, Long>> isRemoved = entry -> {
             probe.setCommitSeq(entry.second);
@@ -669,11 +676,22 @@ public class DBBinlog {
             return binlog == null || binlog.getCommitSeq() != entry.second
                     || binlog.getType() == TBinlogType.DUMMY;
         };
-        droppedPartitions.removeIf(isRemoved);
-        if (droppedTables.removeIf(isRemoved)) {
+        removeIfNotAfter(droppedPartitions, largestExpiredCommitSeq, isRemoved);
+        if (removeIfNotAfter(droppedTables, largestExpiredCommitSeq, isRemoved)) {
             rebuildDroppedTableIds();
         }
-        droppedIndexes.removeIf(isRemoved);
+        removeIfNotAfter(droppedIndexes, largestExpiredCommitSeq, isRemoved);
+    }
+
+    // Remove the matched resources among those not after commitSeq. The resources are ordered by
+    // commit seq. Returns whether any resource is removed.
+    private static boolean removeIfNotAfter(List<Pair<Long, Long>> resources, long commitSeq,
+            Predicate<Pair<Long, Long>> filter) {
+        int end = 0;
+        while (end < resources.size() && resources.get(end).second <= commitSeq) {
+            ++end;
+        }
+        return resources.subList(0, end).removeIf(filter);
     }
 
     // keep droppedTableIds consistent with droppedTables
