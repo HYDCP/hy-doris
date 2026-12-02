@@ -49,6 +49,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 
 public class DBBinlog {
     private static final Logger LOG = LogManager.getLogger(BinlogManager.class);
@@ -424,7 +425,7 @@ public class DBBinlog {
         return tombstone;
     }
 
-    // remove expired binlogs and dropped partitions, used in disable db binlog gc.
+    // remove expired binlogs and the dropped resources recorded by them, used in disable db binlog gc.
     private void removeExpiredMetaData(long largestExpiredCommitSeq) {
         lock.writeLock().lock();
         try {
@@ -453,7 +454,7 @@ public class DBBinlog {
                 }
             }
 
-            gcDroppedResources(largestExpiredCommitSeq);
+            gcDroppedResourcesOfRemovedBinlogs();
             if (lastCommitSeq != -1) {
                 dummy.setCommitSeq(lastCommitSeq);
             }
@@ -650,13 +651,37 @@ public class DBBinlog {
     private void gcDroppedResources(long commitSeq) {
         BinlogUtils.removeExpiredPrefix(droppedPartitions, entry -> entry.second < commitSeq);
         if (BinlogUtils.removeExpiredPrefix(droppedTables, entry -> entry.second < commitSeq) > 0) {
-            // keep droppedTableIds consistent with droppedTables
-            droppedTableIds.clear();
-            for (Pair<Long, Long> entry : droppedTables) {
-                droppedTableIds.add(entry.first);
-            }
+            rebuildDroppedTableIds();
         }
         BinlogUtils.removeExpiredPrefix(droppedIndexes, entry -> entry.second < commitSeq);
+    }
+
+    // Remove the dropped resources whose binlogs have been removed, used in disable db binlog gc.
+    // There each table recycles its own binlogs, and a binlog below the largest expired commit seq
+    // is kept while a table still uses it, e.g. the writes to a partition before its drop. So the
+    // dropped resources are kept as long as the binlogs recording them, which is also what an image
+    // recovers from the kept binlogs.
+    private void gcDroppedResourcesOfRemovedBinlogs() {
+        TBinlog probe = new TBinlog();
+        Predicate<Pair<Long, Long>> isRemoved = entry -> {
+            probe.setCommitSeq(entry.second);
+            TBinlog binlog = allBinlogs.ceiling(probe);
+            return binlog == null || binlog.getCommitSeq() != entry.second
+                    || binlog.getType() == TBinlogType.DUMMY;
+        };
+        droppedPartitions.removeIf(isRemoved);
+        if (droppedTables.removeIf(isRemoved)) {
+            rebuildDroppedTableIds();
+        }
+        droppedIndexes.removeIf(isRemoved);
+    }
+
+    // keep droppedTableIds consistent with droppedTables
+    private void rebuildDroppedTableIds() {
+        droppedTableIds.clear();
+        for (Pair<Long, Long> entry : droppedTables) {
+            droppedTableIds.add(entry.first);
+        }
     }
 
     // not thread safety, do this without lock
