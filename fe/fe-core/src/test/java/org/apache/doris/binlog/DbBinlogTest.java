@@ -945,6 +945,38 @@ public class DbBinlogTest {
         assertSameDroppedResources(master, follower, binlogConfigCache);
     }
 
+    // Same as testDroppedPartitionKeptUntilOwnerTableRecycled for the dropped index marker of a
+    // DROP_ROLLUP.
+    @Test
+    public void testDroppedIndexKeptUntilOwnerTableRecycled() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        long indexId = 60000L;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        TBinlog dropRollup = BinlogTestUtils.newBinlog(dbId, tableA, 103, 103);
+        dropRollup.setType(TBinlogType.DROP_ROLLUP);
+        dropRollup.setData("{\"tableId\":" + tableA + ",\"indexId\":" + indexId + "}");
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableA, 101, 101),
+                BinlogTestUtils.newBinlog(dbId, tableA, 102, 102),
+                dropRollup,
+                BinlogTestUtils.newBinlog(dbId, tableB, 104, 104));
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        // A recycles 101 only, B recycles 104
+        BinlogTombstone tombstone = master.gc(1);
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(indexId, 103L)), master.getDroppedIndexes());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+
+        tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        follower.replayGc(tombstone);
+        Assert.assertTrue(master.getDroppedIndexes().isEmpty());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
     private MockBinlogConfigCache newTableLevelBinlogConfigCache(long... tableIds) {
         long ttl = 1000;
         Map<String, Long> ttlMap = Maps.newHashMap();
