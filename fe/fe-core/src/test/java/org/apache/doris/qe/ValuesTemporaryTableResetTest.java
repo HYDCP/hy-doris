@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
@@ -41,6 +42,10 @@ import org.apache.doris.thrift.TDropSessionTemporaryTableRequest;
 import org.apache.doris.thrift.TDropSessionTemporaryTableResult;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TLoadTxnBeginRequest;
+import org.apache.doris.thrift.TLoadTxnBeginResult;
+import org.apache.doris.thrift.TLoadTxnRollbackRequest;
+import org.apache.doris.thrift.TLoadTxnRollbackResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
@@ -72,6 +77,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -89,6 +95,7 @@ class ValuesTemporaryTableResetTest {
     private TransactionEntry transaction;
     private BackendServiceProxy backend;
     private FrontendService.Client masterClient;
+    private FrontendServiceImpl frontendService;
     private GenericPool<FrontendService.Client> originalPool;
     private MockedStatic<Env> mockedEnv;
     private MockedStatic<BackendServiceProxy> mockedBackend;
@@ -111,6 +118,7 @@ class ValuesTemporaryTableResetTest {
         Mockito.when(catalog.getDbOrMetaException(10L)).thenReturn(db);
         Mockito.when(catalog.getDbOrAnalysisException(10L)).thenReturn(db);
         transactions = Mockito.spy(new GlobalTransactionMgr(env));
+        transactions.setEditLog(env.getEditLog());
         transactions.addDatabaseTransactionMgr(10L);
         mockedEnv = Mockito.mockStatic(Env.class);
         mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
@@ -140,7 +148,8 @@ class ValuesTemporaryTableResetTest {
         transaction.setLabel("values_reset");
         transaction.setBackend(new Backend(100L, "backend", 9050));
         transaction.setpLoadId(Types.PUniqueId.newBuilder().setHi(1L).setLo(2L).build());
-        Deencapsulation.setField(transaction, "timeoutTimestamp", 1L);
+        transaction.markValuesFragmentDispatchAttempted();
+        transaction.recordForwardedInsertValuesBegin(new TLoadTxnBeginResult().setDbId(10L).setTxnRemainingTimeoutMs(0));
         context.setTxnEntry(transaction);
         owner = context.getSessionId();
         Assertions.assertFalse(transaction.isTransactionBegan());
@@ -156,11 +165,24 @@ class ValuesTemporaryTableResetTest {
         masterClient = Mockito.mock(FrontendService.Client.class);
         Mockito.when(ClientPool.frontendPool.borrowObject(Mockito.any(TNetworkAddress.class), Mockito.anyInt()))
                 .thenReturn(masterClient);
-        FrontendServiceImpl service = new FrontendServiceImpl(null);
+        frontendService = new FrontendServiceImpl(null);
+        Mockito.when(env.getTokenManager().checkAuthToken("test-token")).thenReturn(true);
+        Mockito.when(masterClient.loadTxnRollback(Mockito.any(TLoadTxnRollbackRequest.class))).thenAnswer(call -> {
+            TLoadTxnRollbackRequest request = call.getArgument(0);
+            Assertions.assertEquals(10L, request.getDbId());
+            Assertions.assertEquals(19L, request.getTxnId());
+            Assertions.assertEquals("test-token", request.getToken());
+            boolean wasMaster = master.getAndSet(true);
+            try {
+                return frontendService.loadTxnRollback(request);
+            } finally {
+                master.set(wasMaster);
+            }
+        });
         Mockito.when(masterClient.waitingTxnStatus(Mockito.any(TWaitingTxnStatusRequest.class))).thenAnswer(call -> {
             boolean wasMaster = master.getAndSet(true);
             try {
-                return service.waitingTxnStatus(call.getArgument(0));
+                return frontendService.waitingTxnStatus(call.getArgument(0));
             } finally {
                 master.set(wasMaster);
             }
@@ -237,7 +259,6 @@ class ValuesTemporaryTableResetTest {
             Assertions.assertTrue(context.snapshotTemporaryTables().isEmpty());
         }
         Assertions.assertNotEquals(owner, context.getSessionId());
-        Mockito.verify(backend).rollback(Mockito.any(), Mockito.any(), Mockito.any());
         Mockito.verify(catalog).dropTemporaryTable(db, 11L, owner);
     }
 
@@ -260,6 +281,7 @@ class ValuesTemporaryTableResetTest {
         context.addTemporaryTable(10L, 11L);
         replayTransaction(TransactionStatus.ABORTED);
         assertTwoSuccessfulResets(changeUser);
+        Mockito.verify(backend).rollback(Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @ParameterizedTest
@@ -272,6 +294,7 @@ class ValuesTemporaryTableResetTest {
         Assertions.assertNull(transactions.getTransactionState(10L, 19L));
         master.set(!follower);
         assertTwoSuccessfulResets(changeUser);
+        Mockito.verify(backend).rollback(Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @ParameterizedTest
@@ -290,7 +313,7 @@ class ValuesTemporaryTableResetTest {
             throws Exception {
         master.set(!follower);
         context.addTemporaryTable(10L, 11L);
-        transaction.recordInsertValuesTransactionTimeout(60);
+        transaction.recordForwardedInsertValuesBegin(new TLoadTxnBeginResult().setDbId(10L).setTxnRemainingTimeoutMs(60_000));
         assertTwoRejectedResets(changeUser);
     }
 
@@ -320,13 +343,77 @@ class ValuesTemporaryTableResetTest {
     }
 
     @Test
-    void streamStartupRecordsOriginalDeadlineBeforePlanFailure() throws Exception {
+    void followerChecksActiveValuesTransactionWithoutPolling() throws Exception {
+        master.set(false);
+        transaction.recordForwardedInsertValuesBegin(new TLoadTxnBeginResult().setDbId(10L).setTxnRemainingTimeoutMs(60_000));
+        context.addTemporaryTable(10L, 11L);
+        replayTransaction(TransactionStatus.PREPARE);
+        assertTwoRejectedResets(false);
+        Mockito.verify(masterClient, Mockito.times(2)).waitingTxnStatus(Mockito.argThat(
+                TWaitingTxnStatusRequest::isCheckExpiredTxnForTemporaryTableReset));
+        Mockito.verify(transactions, Mockito.never()).getWaitingTxnStatus(Mockito.any());
+        Mockito.verify(masterClient, Mockito.never()).loadTxnRollback(Mockito.any());
+    }
+
+    @Test
+    void absentLifetimeFromOldMasterDoesNotAuthorizeMissingValuesTransaction() throws Exception {
+        replaceWithUnstartedValuesTransaction();
+        transaction.markValuesFragmentDispatchAttempted();
+        transaction.setBackend(new Backend(100L, "backend", 9050));
+        transaction.getTxnConf().setFragmentInstanceId(new TUniqueId(1L, 2L));
+        transaction.setpLoadId(Types.PUniqueId.newBuilder().setHi(1L).setLo(2L).build());
+        transaction.recordForwardedInsertValuesBegin(new TLoadTxnBeginResult());
+        master.set(false);
+        context.addTemporaryTable(10L, 11L);
+        assertTwoRejectedResets(false);
+    }
+
+    @Test
+    void masterReportsEffectiveBeginLifetimeOnlyWhenRequested() throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(101L);
+        Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.getName()).thenReturn("test_values_deadline");
+        Assertions.assertTrue(db.registerTable(table));
+        Mockito.when(catalog.getDbNullable("db")).thenReturn(db);
+        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest("", "", "db", "test_values_deadline",
+                "requested_lifetime").setToken("test-token").setReturnTxnRemainingTimeout(true);
+        TLoadTxnBeginResult reported = frontendService.loadTxnBegin(request);
+        Assertions.assertEquals(TStatusCode.OK, reported.getStatus().getStatusCode());
+        Assertions.assertTrue(reported.isSetTxnRemainingTimeoutMs());
+        TransactionState state = transactions.getTransactionState(10L, reported.getTxnId());
+        Assertions.assertTrue(reported.getTxnRemainingTimeoutMs() <= state.getTimeoutMs());
+        Assertions.assertTrue(reported.getTxnRemainingTimeoutMs() >= state.getRemainingPrepareTimeoutMs());
+
+        request.setLabel("ordinary_load").unsetReturnTxnRemainingTimeout();
+        TLoadTxnBeginResult ordinary = frontendService.loadTxnBegin(request);
+        Assertions.assertEquals(TStatusCode.OK, ordinary.getStatus().getStatusCode());
+        Assertions.assertFalse(ordinary.isSetTxnRemainingTimeoutMs());
+    }
+
+    private void replaceWithUnstartedValuesTransaction() {
+        TTxnParams params = new TTxnParams().setNeedTxn(true).setTxnId(19L).setDbId(10L).setToken("test-token");
+        transaction = new TransactionEntry(params, db, null);
+        transaction.setLabel("values_reset");
+        context.setTxnEntry(transaction);
+    }
+
+    @ParameterizedTest
+    @MethodSource("resetModes")
+    void resetsAfterPlanningFailureRollsBackOnMaster(boolean follower, boolean changeUser) throws Exception {
+        replaceWithUnstartedValuesTransaction();
+        transaction.recordForwardedInsertValuesBegin(new TLoadTxnBeginResult().setDbId(10L).setTxnRemainingTimeoutMs(60_000));
+        OptionalLong originalDeadline = Deencapsulation.getField(transaction, "valuesTxnDeadlineNanos");
+        master.set(!follower);
+        if (follower) {
+            transaction.getTxnConf().setDbId(20L);
+        }
+        replayTransaction(TransactionStatus.PREPARE);
         OlapTable table = Mockito.mock(OlapTable.class);
         transaction.setTable(table);
         Mockito.when(table.tryReadLock(Mockito.anyLong(), Mockito.any(TimeUnit.class))).thenReturn(true);
         TStreamLoadPutRequest request = new TStreamLoadPutRequest().setTxnId(19L).setLoadId(new TUniqueId(1L, 2L))
-                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN).setTimeout(60);
-        long before = System.currentTimeMillis();
+                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN).setTimeout(5);
         try (MockedConstruction<StreamLoadPlanner> planners = Mockito.mockConstruction(StreamLoadPlanner.class,
                 (planner, construction) -> Mockito.when(planner.plan(Mockito.any(TUniqueId.class)))
                         .thenThrow(new UserException("injected plan failure")))) {
@@ -335,11 +422,27 @@ class ValuesTemporaryTableResetTest {
             Assertions.assertTrue(error.getMessage().contains("injected plan failure"));
             Assertions.assertEquals(1, planners.constructed().size());
         }
-        long deadline = Deencapsulation.getField(transaction, "timeoutTimestamp");
-        Assertions.assertTrue(deadline >= before + 60000 && deadline <= System.currentTimeMillis() + 60000);
+        Assertions.assertNull(transaction.getBackend());
+        Assertions.assertFalse(transaction.getTxnConf().isSetFragmentInstanceId());
         context.addTemporaryTable(10L, 11L);
+        assertTwoSuccessfulResets(changeUser);
+        Assertions.assertEquals(TransactionStatus.ABORTED, transactions.getTransactionState(10L, 19L)
+                .getTransactionStatus());
+        Assertions.assertEquals(originalDeadline,
+                Deencapsulation.<OptionalLong>getField(transaction, "valuesTxnDeadlineNanos"));
+        Mockito.verifyNoInteractions(backend);
+    }
+
+    @Test
+    void successfulRollbackReplyWithoutTerminalStateDoesNotAuthorizeReset() throws Exception {
+        replaceWithUnstartedValuesTransaction();
+        master.set(false);
+        replayTransaction(TransactionStatus.PREPARE);
+        context.addTemporaryTable(10L, 11L);
+        Mockito.doReturn(new TLoadTxnRollbackResult(new TStatus(TStatusCode.OK)))
+                .when(masterClient).loadTxnRollback(Mockito.any());
         assertTwoRejectedResets(false);
-        Assertions.assertEquals(deadline, (long) Deencapsulation.getField(transaction, "timeoutTimestamp"));
+        Mockito.verifyNoInteractions(backend);
     }
 
     @Test

@@ -670,6 +670,8 @@ struct TLoadTxnBeginRequest {
     13: optional string auth_code_uuid // deprecated, use token instead
     14: optional i64 table_id
     15: optional i64 backend_id
+    // Downstream transactional VALUES requests can ask for the authoritative transaction lifetime.
+    5001: optional bool returnTxnRemainingTimeout;
 }
 
 struct TLoadTxnBeginResult {
@@ -677,6 +679,8 @@ struct TLoadTxnBeginResult {
     2: optional i64 txnId
     3: optional string job_status // if label already used, set status of existing job
     4: optional i64 db_id
+    // Remaining PREPARE lifetime on the Master (milliseconds), for temporary-table reset.
+    5001: optional i64 txnRemainingTimeoutMs;
 }
 
 struct TBeginTxnRequest {

@@ -27,6 +27,8 @@ import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TDropSessionTemporaryTableRequest;
 import org.apache.doris.thrift.TDropSessionTemporaryTableResult;
 import org.apache.doris.thrift.TGroupCommitInfo;
+import org.apache.doris.thrift.TLoadTxnRollbackRequest;
+import org.apache.doris.thrift.TLoadTxnRollbackResult;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -116,10 +118,9 @@ public class MasterOpExecutor extends FEOpExecutor {
     }
 
     public boolean canResetTemporaryTableTransaction(long dbId, long txnId, boolean checkExpired) throws Exception {
-        TWaitingTxnStatusRequest request = new TWaitingTxnStatusRequest().setDbId(dbId).setTxnId(txnId);
-        if (checkExpired) {
-            request.setCheckExpiredTxnForTemporaryTableReset(true);
-        }
+        // Select the one-shot endpoint even while the original transaction can still be active.
+        TWaitingTxnStatusRequest request = new TWaitingTxnStatusRequest().setDbId(dbId).setTxnId(txnId)
+                .setCheckExpiredTxnForTemporaryTableReset(true);
         FrontendService.Client client = ClientPool.frontendPool.borrowObject(feAddr, getThriftTimeoutMs());
         boolean transportOk = false;
         try {
@@ -129,6 +130,28 @@ public class MasterOpExecutor extends FEOpExecutor {
             return (checkExpired && status == TStatusCode.NOT_FOUND)
                     || (status == TStatusCode.OK && reply.isSetTxnStatusId()
                             && reply.getTxnStatusId() == TransactionStatus.ABORTED.value());
+        } finally {
+            if (transportOk) {
+                ClientPool.frontendPool.returnObject(feAddr, client);
+            } else {
+                ClientPool.frontendPool.invalidateObject(feAddr, client);
+            }
+        }
+    }
+
+    public void abortUnstartedValuesTransaction(long dbId, long txnId, String token) throws Exception {
+        TLoadTxnRollbackRequest request = new TLoadTxnRollbackRequest("", "", "", "", txnId)
+                .setDbId(dbId).setToken(token).setReason("connection reset before VALUES stream startup");
+        FrontendService.Client client = ClientPool.frontendPool.borrowObject(feAddr,
+                Math.min(5000, getThriftTimeoutMs()));
+        boolean transportOk = false;
+        try {
+            TLoadTxnRollbackResult reply = client.loadTxnRollback(request);
+            transportOk = true;
+            if (reply.getStatus().getStatusCode() != TStatusCode.OK) {
+                throw new DdlException("Master rejected rollback of VALUES transaction " + txnId
+                        + " in database " + dbId + ": " + reply.getStatus().getErrorMsgs());
+            }
         } finally {
             if (transportOk) {
                 ClientPool.frontendPool.returnObject(feAddr, client);

@@ -1460,6 +1460,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         try {
             TLoadTxnBeginResult tmpRes = loadTxnBeginImpl(request, clientAddr);
             result.setTxnId(tmpRes.getTxnId()).setDbId(tmpRes.getDbId());
+            if (tmpRes.isSetTxnRemainingTimeoutMs()) {
+                result.setTxnRemainingTimeoutMs(tmpRes.getTxnRemainingTimeoutMs());
+            }
         } catch (DuplicatedRequestException e) {
             // this is a duplicate request, just return previous txn id
             LOG.warn("duplicate request for stream load. request id: {}, txn: {}", e.getDuplicatedRequestId(),
@@ -1530,6 +1533,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
+        if (request.isReturnTxnRemainingTimeout() && !Config.isCloudMode()) {
+            TransactionState txnState = Env.getCurrentGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
+            if (txnState != null) {
+                result.setTxnRemainingTimeoutMs(txnState.getRemainingPrepareTimeoutMs());
+            }
+        }
         return result;
     }
 

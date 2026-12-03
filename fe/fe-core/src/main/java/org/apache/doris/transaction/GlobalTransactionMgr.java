@@ -380,6 +380,20 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public void abortTransaction(Long dbId, Long transactionId, String reason) throws UserException {
+        abortTransactionById(dbId, transactionId, reason, 5000);
+    }
+
+    public void abortUnstartedValuesTransactionForTemporaryTableReset(long dbId, long transactionId, int lockTimeoutMs)
+            throws UserException {
+        if (!env.isMaster() || !env.isReady() || env.getInternalCatalog().getDbNullable(dbId) == null) {
+            throw new AnalysisException("Cannot roll back VALUES transaction " + transactionId
+                    + " in database " + dbId + " on the current FE");
+        }
+        abortTransactionById(dbId, transactionId, "connection reset before VALUES stream startup", lockTimeoutMs);
+    }
+
+    private void abortTransactionById(long dbId, long transactionId, String reason, int lockTimeoutMs)
+            throws UserException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
         TransactionState transactionState = getDatabaseTransactionMgr(dbId).getTransactionState(transactionId);
         if (transactionState == null) {
@@ -387,14 +401,19 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             return;
         }
         List<Table> tableList = db.getTablesOnIdOrderIfExist(transactionState.getTableIdList());
-        abortTransaction(dbId, transactionId, reason, null, tableList);
+        abortTransactionWithLockTimeout(dbId, transactionId, reason, null, tableList, lockTimeoutMs);
     }
 
     @Override
     public void abortTransaction(Long dbId, Long txnId, String reason,
             TxnCommitAttachment txnCommitAttachment, List<Table> tableList) throws UserException {
+        abortTransactionWithLockTimeout(dbId, txnId, reason, txnCommitAttachment, tableList, 5000);
+    }
+
+    private void abortTransactionWithLockTimeout(long dbId, long txnId, String reason,
+            TxnCommitAttachment txnCommitAttachment, List<Table> tableList, int lockTimeoutMs) throws UserException {
         DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(dbId);
-        if (!MetaLockUtils.tryWriteLockTablesOrMetaException(tableList, 5000, TimeUnit.MILLISECONDS)) {
+        if (!MetaLockUtils.tryWriteLockTablesOrMetaException(tableList, lockTimeoutMs, TimeUnit.MILLISECONDS)) {
             throw new UserException("get tableList write lock timeout, tableList=("
                     + StringUtils.join(tableList, ",") + ")");
         }
