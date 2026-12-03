@@ -23,7 +23,7 @@
 
 namespace doris {
 
-enum WorkloadMetricType { QUERY_TIME, SCAN_ROWS, SCAN_BYTES, QUERY_MEMORY_BYTES };
+enum WorkloadMetricType { QUERY_TIME, SCAN_ROWS, SCAN_BYTES, QUERY_MEMORY_BYTES, USERNAME };
 
 class WorkloadCondition {
 public:
@@ -87,14 +87,35 @@ private:
     WorkloadCompareOperator _op;
 };
 
+class WorkloadConditionUsername : public WorkloadCondition {
+public:
+    WorkloadConditionUsername(WorkloadCompareOperator op, std::string username);
+    bool eval(std::string str_val) override;
+    WorkloadMetricType get_workload_metric_type() override { return WorkloadMetricType::USERNAME; }
+
+private:
+    const WorkloadCompareOperator _op;
+    const std::string _username;
+};
+
 class WorkloadConditionFactory {
 public:
     static std::unique_ptr<WorkloadCondition> create_workload_condition(
             TWorkloadCondition* t_cond) {
+        TWorkloadMetricType::type metric_name = t_cond->metric_name;
+        if (TWorkloadMetricType::type::USERNAME == metric_name) {
+            if (!t_cond->__isset.op || t_cond->op != TCompareOperator::type::EQUAL ||
+                t_cond->value.empty()) {
+                LOG(WARNING) << "Invalid username workload condition: expected equality and a "
+                                "nonempty value";
+                return nullptr;
+            }
+            return std::make_unique<WorkloadConditionUsername>(WorkloadCompareOperator::EQUAL,
+                                                               t_cond->value);
+        }
         WorkloadCompareOperator op =
                 WorkloadCompareUtils::get_workload_compare_operator(t_cond->op);
         std::string str_val = t_cond->value;
-        TWorkloadMetricType::type metric_name = t_cond->metric_name;
         if (TWorkloadMetricType::type::QUERY_TIME == metric_name) {
             return std::make_unique<WorkloadConditionQueryTime>(op, str_val);
         } else if (TWorkloadMetricType::type::BE_SCAN_ROWS == metric_name) {
