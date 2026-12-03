@@ -19,7 +19,9 @@ package org.apache.doris.binlog;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.persist.RecoverInfo;
+import org.apache.doris.persist.ReplacePartitionOperationLog;
 import org.apache.doris.persist.ReplaceTableOperationLog;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
@@ -778,5 +780,29 @@ public class DbBinlogTest {
         Assert.assertTrue(dbBinlog.getDroppedTables().isEmpty());
         Assert.assertNotEquals(TStatusCode.BINLOG_NOT_FOUND_TABLE,
                 dbBinlog.getBinlog(baseTableId, -1, 10).first.getStatusCode());
+    }
+
+    // The master and the follower record the partitions replaced by a REPLACE_PARTITIONS binlog from
+    // the operation log, an image recovers them from the binlog data. Both must record them.
+    @Test
+    public void testReplacePartitionsDroppedPartitionsRecovered() {
+        MockBinlogConfigCache binlogConfigCache = BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap());
+        binlogConfigCache.addDbBinlogConfig(dbId, true, 1000);
+        binlogConfigCache.addTableBinlogConfig(dbId, baseTableId, true, 1000);
+
+        ReplacePartitionOperationLog log = GsonUtils.GSON.fromJson("{\"dbId\":" + dbId + ",\"tblId\":"
+                + baseTableId + ",\"partitionIds\":[50003,50004]}", ReplacePartitionOperationLog.class);
+        TBinlog binlog = BinlogTestUtils.newBinlog(dbId, baseTableId, 103, 103);
+        binlog.setType(TBinlogType.REPLACE_PARTITIONS);
+        binlog.setData(log.toJson());
+        List<Pair<Long, Long>> expected = Lists.newArrayList(Pair.of(50003L, 103L), Pair.of(50004L, 103L));
+
+        DBBinlog master = new DBBinlog(binlogConfigCache, binlog);
+        master.addBinlog(new TBinlog(binlog), log);
+        Assert.assertEquals(expected, master.getDroppedPartitions());
+
+        DBBinlog recovered = new DBBinlog(binlogConfigCache, binlog);
+        recovered.recoverBinlog(new TBinlog(binlog), true);
+        Assert.assertEquals(expected, recovered.getDroppedPartitions());
     }
 }
