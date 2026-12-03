@@ -120,6 +120,27 @@ public class Config extends ConfigBase {
             "The threshold of slow query, in milliseconds. "
                     + "If the response time of a query exceeds this threshold, it will be recorded in audit log."})
     public static long qe_slow_log_ms = 5000;
+
+    @ConfField(mutable = true, description = {"记录慢速 Nereids 查询规划的阈值，单位毫秒。非正值关闭慢规划日志，失败的规划仍会记录。",
+            "Log slow Nereids planning passes after this many milliseconds. "
+                    + "Non-positive values disable slow-pass logs; failed passes are still reported."})
+    public static volatile long nereids_planning_log_threshold_ms = 5000;
+
+    @ConfField(mutable = true, description = {"连接超时检查线程两次输出运行中规划进度的最小间隔，单位毫秒。"
+            + "嵌套规划共享最外层规划的间隔；小于 1000 的值按 1000 处理。",
+            "Minimum interval in milliseconds between running-planner reports "
+                    + "from the connection checker. Nested passes share the outermost pass's interval. "
+                    + "Values below 1000 use 1000."})
+    public static volatile long nereids_planning_log_interval_ms = 30000;
+
+    @ConfField(mutable = true, description = {"规划期间锁等待、持锁和外部元数据操作的慢操作阈值，单位毫秒。"
+            + "非正值关闭慢操作日志；每个规划轮次最多记录 16 个操作事件，在释放规划资源后输出；失败不受阈值限制。",
+            "Slow planning lock wait/hold and external metadata operation threshold in milliseconds. "
+                    + "Non-positive values disable slow-operation logs. At most 16 operations are logged "
+                    + "per planning pass, after releasing planner resources; "
+                    + "failures are reported regardless of threshold."})
+    public static volatile long nereids_planning_operation_log_threshold_ms = 1000;
+
     @ConfField(mutable = true, description = {"成功查询生成 sql_digest 的时间阈值，单位为毫秒。"
             + "失败查询已有非空结构摘要时，生成 sql_digest 不受此阈值限制。",
             "The threshold of sql_digest generation for successful queries, in milliseconds. "
@@ -1062,6 +1083,15 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false, masterOnly = true)
     public static long tablet_checker_interval_ms = 20 * 1000;
+
+    @ConfField(mutable = true, masterOnly = true, minValue = 1, maxValue = 16, description = {
+            "Tablet 普通和 Colocate 健康检查中主机去重 HashSet 的初始容量。取值范围为 1 到 16，JDK 将桶数向上取整为 2 的幂；"
+                    + "默认负载因子为 0.75，超过阈值后自动扩容。动态修改对后续健康检查生效。",
+            "Initial HashSet capacity for host deduplication in normal and colocate tablet health checks. "
+                    + "Valid range is 1 to 16 inclusive. The JDK rounds up to a power of two and grows the set "
+                    + "at a load factor of 0.75. Dynamic changes apply to subsequent health checks."
+    })
+    public static volatile int tablet_health_check_host_set_initial_capacity = 8;
 
     /**
      * tablet scheduled interval. Do not modify it in production environment.
@@ -2237,7 +2267,7 @@ public class Config extends ConfigBase {
 
     @ConfField(description = {"External Catalog 中，Database 和 Table 的实例缓存的最大数量。",
             "Max cache number of database and table instance in external catalog."})
-    public static long max_meta_object_cache_num = 1000;
+    public static long max_meta_object_cache_num = 5000;
 
     @ConfField(description = {"Hive分区表缓存的最大数量",
             "Max cache number of hive partition table"})
@@ -2588,6 +2618,15 @@ public class Config extends ConfigBase {
         "设置 binlog 消息最字节长度",
         "Set the maximum byte length of binlog message"})
     public static int max_binlog_messsage_size = 1024 * 1024 * 1024;
+
+    @ConfField(mutable = true, masterOnly = true, minValue = 1, description = {
+            "单轮 binlog GC 中，一个库或一张表最多回收的 binlog 条数，剩余的过期 binlog 留到后续轮次回收，"
+                    + "避免一次回收大量 binlog 时长时间持有 binlog 锁。最小值为 1。",
+            "The max number of binlogs recycled for one db or table in a single round of binlog gc. "
+                    + "The remaining expired binlogs are recycled in later rounds, so that the binlog lock "
+                    + "is not held for a long time when a large number of binlogs expire at once. "
+                    + "The minimum value is 1."})
+    public static volatile int max_binlog_gc_num_per_round = 100000;
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "是否禁止使用 WITH RESOURCE 语句创建 Catalog。",
