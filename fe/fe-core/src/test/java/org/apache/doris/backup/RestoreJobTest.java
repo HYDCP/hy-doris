@@ -41,6 +41,7 @@ import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -180,6 +181,10 @@ public class RestoreJobTest {
 
     private BackupMeta backupMeta;
 
+    // a mock, as the cascaded one these cases had before env was recorded partially: no tablet is registered
+    @Mocked
+    private TabletInvertedIndex invertedIndex;
+
     // the state of the job at every restore edit log written
     private final List<RestoreJobState> loggedStates = new CopyOnWriteArrayList<>();
     private boolean origMergeIdleTicks;
@@ -210,9 +215,20 @@ public class RestoreJobTest {
                 minTimes = 0;
                 result = db;
 
+                // the cancel of a job gets the resource manager by Env.getCurrentEnv()
+                Env.getCurrentEnv();
+                minTimes = 0;
+                result = env;
+
                 Env.getCurrentEnvJournalVersion();
                 minTimes = 0;
                 result = FeConstants.meta_version;
+
+                // Env.getCurrentInvertedIndex() is getCurrentEnv().getTabletInvertedIndex(): with env partial, the
+                // real getter would return the null field of the mocked env
+                env.getTabletInvertedIndex();
+                minTimes = 0;
+                result = invertedIndex;
 
                 env.getNextId();
                 minTimes = 0;
@@ -1693,7 +1709,9 @@ public class RestoreJobTest {
         Assert.assertEquals(Lists.newArrayList(job.getJobId()), backupHandler.nudgedJobIds);
         Assert.assertEquals(RestoreJobState.FINISHED, job.getState());
 
-        Assert.assertFalse(job.finishDirMoveTask(moves.get(1), ok()));
+        // a duplicate report after the job is finished: a late task of a done job, removed from AgentTaskQueue,
+        // no nudge
+        Assert.assertTrue(job.finishDirMoveTask(moves.get(1), ok()));
         drainNudges();
         Assert.assertEquals(1, backupHandler.nudgedJobIds.size());
     }
