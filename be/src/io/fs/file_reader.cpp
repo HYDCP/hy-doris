@@ -35,11 +35,19 @@ Status FileReader::read_at(size_t offset, Slice result, size_t* bytes_read,
     auto remote_bytes = io_ctx && io_ctx->remote_scan_bytes && reads_remote_storage()
                                 ? io_ctx->remote_scan_bytes
                                 : nullptr;
+    auto hdfs_bytes = io_ctx && io_ctx->hdfs_workload_scan_bytes && reads_hdfs_storage()
+                              ? io_ctx->hdfs_workload_scan_bytes
+                              : nullptr;
     Status st = read_at_impl(offset, result, bytes_read, io_ctx);
     if (!st) {
         LOG(WARNING) << st;
-    } else if (remote_bytes) {
-        remote_bytes->fetch_add(*bytes_read, std::memory_order_relaxed);
+    } else {
+        if (remote_bytes) {
+            remote_bytes->fetch_add(*bytes_read, std::memory_order_relaxed);
+        }
+        if (hdfs_bytes) {
+            hdfs_bytes->fetch_add(*bytes_read, std::memory_order_relaxed);
+        }
     }
     return st;
 }

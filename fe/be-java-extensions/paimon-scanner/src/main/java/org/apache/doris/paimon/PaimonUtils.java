@@ -71,7 +71,7 @@ public class PaimonUtils {
                 return value;
             }
             FileStoreTable table = (FileStoreTable) value;
-            FileIO io = new RemoteReadCountingFileIO(table.fileIO(), table.location(), bytes);
+            FileIO io = new RemoteReadCountingFileIO(table.fileIO(), bytes);
             if (value instanceof AppendOnlyFileStoreTable) {
                 return new AppendOnlyFileStoreTable(io, table.location(), table.schema(), table.catalogEnvironment());
             }

@@ -19,9 +19,12 @@ package org.apache.doris.paimon;
 
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.FileRange;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
@@ -47,9 +50,11 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 class RemoteReadCountingFileIOTest {
@@ -116,6 +121,108 @@ class RemoteReadCountingFileIOTest {
     }
 
     @Test
+    void qualifiesSchemeLessHadoopPathsAndLeavesFailedLookupReadable() throws IOException {
+        java.nio.file.Path file = directory.resolve("data");
+        Files.write(file, new byte[] {11, 12, 13, 14});
+        Path unqualified = new Path(file.toString());
+        for (String scheme : Arrays.asList("hdfs", "file", "s3a", null)) {
+            AtomicLong bytes = new AtomicLong();
+            HadoopFileIO delegate = new HadoopFileIO() {
+                @Override
+                public SeekableInputStream newInputStream(Path path) throws IOException {
+                    return LocalFileIO.create().newInputStream(unqualified);
+                }
+
+                @Override
+                public FileStatus getFileStatus(Path path) throws IOException {
+                    if (scheme == null) {
+                        throw new IOException("test status lookup denied");
+                    }
+                    return new FileStatus() {
+                        @Override
+                        public long getLen() {
+                            return 4;
+                        }
+
+                        @Override
+                        public boolean isDir() {
+                            return false;
+                        }
+
+                        @Override
+                        public Path getPath() {
+                            return new Path(scheme + "://storage" + file);
+                        }
+
+                        @Override
+                        public long getModificationTime() {
+                            return 0;
+                        }
+                    };
+                }
+            };
+            try (SeekableInputStream input = new RemoteReadCountingFileIO(delegate, bytes)
+                    .newInputStream(unqualified)) {
+                Assertions.assertEquals(11, input.read());
+                Assertions.assertEquals("hdfs".equals(scheme) ? 1L : 0L, bytes.get(), scheme);
+            }
+        }
+    }
+
+    @Test
+    void preservesDefaultAndCustomVectoredReadsAndSkipsNonHdfs() throws Exception {
+        java.nio.file.Path file = directory.resolve("data");
+        Files.write(file, new byte[] {11, 12, 13, 14});
+        Path hdfs = new Path("hdfs://storage" + file);
+        AtomicLong bytes = new AtomicLong();
+        try (SeekableInputStream stream = new RemoteReadCountingFileIO(new TestFileIO(), bytes).newInputStream(hdfs)) {
+            Assertions.assertTrue(stream instanceof VectoredReadable);
+            FileRange range = FileRange.createFileRange(0, 2);
+            ((VectoredReadable) stream).readVectored(Collections.singletonList(range));
+            Assertions.assertArrayEquals(new byte[] {11, 12}, range.getData().get(1, TimeUnit.SECONDS));
+            Assertions.assertEquals(2L, bytes.get());
+        }
+
+        List<FileRange> pending = new ArrayList<>();
+        LocalFileIO source = new TestFileIO() {
+            @Override
+            public SeekableInputStream newInputStream(Path path) throws IOException {
+                return new LocalSeekableInputStream(file.toFile()) {
+                    @Override
+                    public int parallelismForVectorReads() {
+                        return 7;
+                    }
+
+                    @Override
+                    public void readVectored(List<? extends FileRange> ranges) {
+                        pending.addAll(ranges);
+                    }
+                };
+            }
+        };
+        try (SeekableInputStream stream = new RemoteReadCountingFileIO(source, bytes).newInputStream(hdfs)) {
+            VectoredReadable vector = (VectoredReadable) stream;
+            Assertions.assertEquals(7, vector.parallelismForVectorReads());
+            FileRange completed = FileRange.createFileRange(1, 2);
+            FileRange cancelled = FileRange.createFileRange(3, 1);
+            vector.readVectored(Arrays.asList(completed, cancelled));
+            Assertions.assertEquals(2, pending.size());
+            pending.get(0).getData().complete(new byte[] {12, 13});
+            Assertions.assertArrayEquals(new byte[] {12, 13}, completed.getData().get(1, TimeUnit.SECONDS));
+            Assertions.assertEquals(4L, bytes.get());
+            Assertions.assertTrue(cancelled.getData().cancel(false));
+            Assertions.assertTrue(pending.get(1).getData().isCancelled());
+        }
+
+        try (SeekableInputStream stream = new RemoteReadCountingFileIO(source, bytes)
+                .newInputStream(new Path("s3://storage" + file))) {
+            Assertions.assertEquals(11, stream.read());
+            Assertions.assertEquals(4L, bytes.get());
+            Assertions.assertEquals(7, ((VectoredReadable) stream).parallelismForVectorReads());
+        }
+    }
+
+    @Test
     void parquetAndOrcReturnRowsAndCountStorageReads() throws Exception {
         for (String format : Arrays.asList("parquet", "orc")) {
             Path local = new Path(directory.resolve(format).toUri());
@@ -156,8 +263,8 @@ class RemoteReadCountingFileIOTest {
         params.put("required_fields", "id");
         params.put("columns_types", "int");
         Assertions.assertTrue(new PaimonJniScanner(16, params).getStatistics().isEmpty());
-        params.put("collect_remote_scan_bytes", "true");
-        Assertions.assertEquals("0", new PaimonJniScanner(16, params).getStatistics().get("bytes:RemoteScanBytes"));
+        params.put("collect_hdfs_workload_scan_bytes", "true");
+        Assertions.assertEquals("0", new PaimonJniScanner(16, params).getStatistics().get("bytes:HdfsWorkloadScanBytes"));
     }
 
     @Test

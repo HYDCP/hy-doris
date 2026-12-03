@@ -244,6 +244,10 @@ Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* byte
 }
 #endif
 
+bool HdfsFileReader::reads_hdfs_storage() const {
+    return is_hdfs(_fs_name);
+}
+
 void HdfsFileReader::_collect_profile_before_close() {
     if (_profile != nullptr && is_hdfs(_fs_name)) {
 #ifdef USE_HADOOP_HDFS

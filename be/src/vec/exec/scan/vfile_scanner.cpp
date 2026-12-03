@@ -166,6 +166,10 @@ Status VFileScanner::prepare(RuntimeState* state, const VExprContextSPtrs& conju
     _io_ctx->file_cache_stats = _file_cache_statistics.get();
     _io_ctx->file_reader_stats = _file_reader_stats.get();
     _io_ctx->remote_scan_bytes = std::make_shared<std::atomic<int64_t>>(0);
+    if (_params->__isset.track_hdfs_workload_scan_bytes &&
+        _params->track_hdfs_workload_scan_bytes) {
+        _io_ctx->hdfs_workload_scan_bytes = std::make_shared<std::atomic<int64_t>>(0);
+    }
 
     if (_is_load) {
         _src_row_desc.reset(new RowDescriptor(_state->desc_tbl(),
@@ -1592,7 +1596,7 @@ void VFileScanner::try_stop() {
 }
 
 Status VFileScanner::_close_reader() {
-    auto reader_bytes = _cur_reader->take_remote_read_bytes();
+    auto reader_bytes = _cur_reader->take_hdfs_read_bytes();
     auto status = _cur_reader->close();
     _cur_reader.reset();
     _update_remote_scan_bytes(reader_bytes);
@@ -1600,6 +1604,14 @@ Status VFileScanner::_close_reader() {
 }
 
 void VFileScanner::_update_remote_scan_bytes(int64_t reader_bytes) {
+    if (_io_ctx->hdfs_workload_scan_bytes) {
+        // The JNI count already includes only Paimon's HDFS reads.
+        const auto hdfs_bytes = reader_bytes + _io_ctx->hdfs_workload_scan_bytes->exchange(
+                                                       0, std::memory_order_relaxed);
+        if (_query_statistics && hdfs_bytes > 0) {
+            _query_statistics->add_hdfs_workload_scan_bytes(hdfs_bytes);
+        }
+    }
     int64_t bytes =
             reader_bytes + _io_ctx->remote_scan_bytes->exchange(0, std::memory_order_relaxed);
     if (bytes == 0) {
@@ -1630,7 +1642,7 @@ void VFileScanner::update_realtime_counters() {
         _query_statistics->add_scan_bytes_from_local_storage(local_bytes);
     }
     DorisMetrics::instance()->query_scan_bytes_from_local->increment(local_bytes);
-    _update_remote_scan_bytes(_cur_reader ? _cur_reader->take_remote_read_bytes() : 0);
+    _update_remote_scan_bytes(_cur_reader ? _cur_reader->take_hdfs_read_bytes() : 0);
 
     COUNTER_UPDATE(_file_read_bytes_counter, _file_reader_stats->read_bytes);
 

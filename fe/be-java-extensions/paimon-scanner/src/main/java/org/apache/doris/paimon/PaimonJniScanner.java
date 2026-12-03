@@ -52,7 +52,7 @@ public class PaimonJniScanner extends JniScanner {
     private final Map<String, String> hadoopOptionParams;
     private final String paimonSplit;
     private final String paimonPredicate;
-    private final AtomicLong remoteBytes;
+    private final AtomicLong hdfsBytes;
     private Table table;
     private RecordReader<InternalRow> reader;
     private final PaimonColumnValue columnValue = new PaimonColumnValue();
@@ -68,7 +68,7 @@ public class PaimonJniScanner extends JniScanner {
             LOG.debug("params:{}", params);
         }
         this.params = params;
-        remoteBytes = Boolean.parseBoolean(params.get("collect_remote_scan_bytes")) ? new AtomicLong() : null;
+        hdfsBytes = Boolean.parseBoolean(params.get("collect_hdfs_workload_scan_bytes")) ? new AtomicLong() : null;
         String[] requiredFields = params.get("required_fields").split(",");
         String[] requiredTypes = params.get("columns_types").split("#");
         ColumnType[] columnTypes = new ColumnType[requiredTypes.length];
@@ -223,15 +223,15 @@ public class PaimonJniScanner extends JniScanner {
 
     @Override
     public Map<String, String> getStatistics() {
-        return remoteBytes == null ? Collections.emptyMap()
-                : Collections.singletonMap("bytes:RemoteScanBytes", Long.toString(remoteBytes.get()));
+        return hdfsBytes == null ? Collections.emptyMap()
+                : Collections.singletonMap("bytes:HdfsWorkloadScanBytes", Long.toString(hdfsBytes.get()));
     }
 
     private void initTable() throws IOException, ClassNotFoundException {
         Preconditions.checkState(params.containsKey("serialized_table"));
         String serialized = params.get("serialized_table");
-        table = remoteBytes == null ? PaimonUtils.deserialize(serialized)
-                : PaimonUtils.deserializeTable(serialized, remoteBytes);
+        table = hdfsBytes == null ? PaimonUtils.deserialize(serialized)
+                : PaimonUtils.deserializeTable(serialized, hdfsBytes);
         paimonAllFieldNames = PaimonUtils.getFieldNames(this.table.rowType());
         if (LOG.isDebugEnabled()) {
             LOG.debug("paimonAllFieldNames:{}", paimonAllFieldNames);

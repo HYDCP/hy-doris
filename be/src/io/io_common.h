@@ -93,6 +93,8 @@ struct IOContext {
     FileReaderStats* file_reader_stats = nullptr;    // Ref
     // A blocking storage read may finish on a prefetch thread during scanner shutdown.
     std::shared_ptr<std::atomic<int64_t>> remote_scan_bytes = nullptr;
+    // Set once for Hive and Paimon scan nodes and written only by HDFS readers.
+    std::shared_ptr<std::atomic<int64_t>> hdfs_workload_scan_bytes = nullptr;
     bool is_inverted_index = false;
     // if is_dryrun, read IO will download data to cache but return no data to reader
     // useful to skip cache data read from local disk to accelarate warm up

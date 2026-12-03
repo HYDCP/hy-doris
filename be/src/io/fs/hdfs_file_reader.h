@@ -59,6 +59,7 @@ public:
 
 protected:
     bool reads_remote_storage() const override { return true; }
+    bool reads_hdfs_storage() const override;
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const IOContext* io_ctx) override;
 
