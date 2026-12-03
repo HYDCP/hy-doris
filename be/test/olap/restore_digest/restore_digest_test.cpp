@@ -1665,6 +1665,51 @@ TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithoutSequenceColumn)
     run(false);
 }
 
+// The whole digest of a unique MoR tablet is one scan on the calling thread (an agent or a MOVE
+// worker), outside run_tasks(): an exception of it is an error too. Before, it left the thread and
+// terminated the BE. The decomposed digest scans its prefixes in run_tasks().
+TEST_F(RestoreDigestMorTest, ExceptionOfTheScanIsAnError) {
+    auto schema = make_schema(UNIQUE_KEYS, mor_cols(false), -1);
+    auto tablet = make_meta_tablet(UNIQUE_KEYS, schema);
+    std::vector<MRow> first;
+    for (int k = 1; k <= 10; ++k) {
+        first.push_back({k, k * 10, "a" + std::to_string(k), 1, 0});
+    }
+    const std::vector<MRow> second = {{3, 31, "b3", 2, 0}, {7, 0, "", 2, 1}};
+    auto rs2 = write_rowset(schema, rows_of(false, first), 2, 4, false);
+    auto rs3 = write_rowset(schema, rows_of(false, second), 3, 4, true);
+    const RestoreDigest expected = mor_digest(schema, {rs2, rs3}, tablet, 3);
+    ASSERT_EQ(9U, expected.rows);
+    RestoreDigestInput in;
+    in.rowsets = {rs2, rs3};
+    in.schema = schema;
+    in.keys_type = UNIQUE_KEYS;
+    in.enable_mow = false;
+    in.version = 3;
+    in.tablet = tablet;
+    in.threads = 2;
+    config::enable_debug_points = true;
+    Defer defer([]() {
+        DebugPoints::instance()->clear();
+        config::enable_debug_points = false;
+    });
+    DebugPoints::instance()->add("RestoreDigest.run_scan.throw");
+    RestoreDigest d;
+    Status st = compute_restore_digest(in, &d);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_ALLOC_FAILED>()) << st;
+    RestoreDigestDecomposed dec;
+    st = decompose_restore_digest(in, 1, &dec);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_ALLOC_FAILED>()) << st;
+    DebugPoints::instance()->clear();
+    DebugPoints::instance()->add_with_params("RestoreDigest.run_scan.throw", {{"std", "true"}});
+    st = compute_restore_digest(in, &d);
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("the scan of the unique MoR tablet")) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("injected std exception")) << st;
+    DebugPoints::instance()->clear();
+    EXPECT_TRUE(same_digest(expected, mor_digest(schema, {rs2, rs3}, tablet, 3)));
+}
+
 // ===== 8. types added in P2 ==================================================================
 
 class RestoreDigestTypesTest : public RestoreDigestTest {

@@ -609,6 +609,18 @@ struct ScanView {
     std::vector<RowsetMetaSharedPtr> delete_metas;
 };
 
+// Debug point: a scan throws, as an allocation that fails does (param code: an ErrorCode of
+// doris::Exception, default MEM_ALLOC_FAILED; param std: a std::runtime_error instead).
+void inject_scan_exception() {
+    DBUG_EXECUTE_IF("RestoreDigest.run_scan.throw", {
+        if (dp->param<bool>("std", false)) {
+            throw std::runtime_error("injected std exception in the restore digest scan");
+        }
+        throw Exception(dp->param<int>("code", ErrorCode::MEM_ALLOC_FAILED),
+                        "injected exception in the restore digest scan");
+    });
+}
+
 // Reads the visible rows of a part of one rowset (no merge) and hashes them.
 Status run_scan(const RowsetSharedPtr& rowset, const TabletSchemaSPtr& schema, int batch_size,
                 bool enable_mow, const ColumnPlan& plan, const ScanView& view, int64_t seg_begin,
@@ -643,15 +655,7 @@ Status run_scan(const RowsetSharedPtr& rowset, const TabletSchemaSPtr& schema, i
     splits.segment_offsets = {seg_begin, seg_end};
     RETURN_IF_ERROR(reader->init(&ctx, splits));
 
-    // Debug point: the scan throws, as an allocation that fails does (param code: an ErrorCode of
-    // doris::Exception, default MEM_ALLOC_FAILED; param std: a std::runtime_error instead).
-    DBUG_EXECUTE_IF("RestoreDigest.run_scan.throw", {
-        if (dp->param<bool>("std", false)) {
-            throw std::runtime_error("injected std exception in the restore digest scan");
-        }
-        throw Exception(dp->param<int>("code", ErrorCode::MEM_ALLOC_FAILED),
-                        "injected exception in the restore digest scan");
-    });
+    inject_scan_exception();
     BlockHasher hasher(plan);
     while (true) {
         vectorized::Block block = scan_schema->create_block_by_cids(read_cids);
@@ -715,6 +719,7 @@ Status run_mor(const RestoreDigestInput& input, const ColumnPlan& plan, RestoreD
     vectorized::BlockReader reader;
     reader.set_batch_size(input.batch_size);
     RETURN_IF_ERROR(reader.init(params));
+    inject_scan_exception();
     // By cids: create_block() skips the dropped columns by name and could shift the positions.
     vectorized::Block block = merge_tablet_schema->create_block_by_cids(params.return_columns);
     const std::vector<uint32_t> digest_cids = make_read_cids(plan);
@@ -736,19 +741,28 @@ Status run_mor(const RestoreDigestInput& input, const ColumnPlan& plan, RestoreD
     return Status::OK();
 }
 
-// Runs one task. A scan allocates and may throw (Allocator::throw_bad_alloc throws a
-// doris::Exception): the exception is returned as a Status, it must not leave a worker thread,
-// where it would terminate the process, and the caller falls back on a whole download.
-template <typename Fn>
-Status run_task(Fn& fn, const DigestScanTask& task, RestoreDigest* acc) {
+// Runs a scan. A scan allocates and may throw (Allocator::throw_bad_alloc throws a
+// doris::Exception): the exception is returned as a Status. It must not leave the thread, a worker
+// of run_tasks() or the agent / MOVE thread that scans a unique MoR tablet itself, where it would
+// terminate the process; the caller falls back on a whole download. `what` names the scan for
+// the message of a std::exception.
+template <typename Scan, typename What>
+Status catch_scan_exception(Scan&& scan, What&& what) {
     try {
-        return fn(task, acc);
+        return scan();
     } catch (const Exception& e) {
         return e.to_status();
     } catch (const std::exception& e) {
-        return Status::InternalError("restore digest: the scan of rowset {} threw: {}",
-                                     task.rowset_idx, e.what());
+        return Status::InternalError("restore digest: {} threw: {}", what(), e.what());
     }
+}
+
+// Runs one task of run_tasks().
+template <typename Fn>
+Status run_task(Fn& fn, const DigestScanTask& task, RestoreDigest* acc) {
+    return catch_scan_exception(
+            [&] { return fn(task, acc); },
+            [&] { return fmt::format("the scan of rowset {}", task.rowset_idx); });
 }
 
 // Runs `fn` for every task on up to `threads` workers. Each worker accumulates into its own
@@ -925,7 +939,10 @@ Status compute_restore_digest(const RestoreDigestInput& input, RestoreDigest* di
 
     if (is_mor) {
         total.threads = 1;
-        RETURN_IF_ERROR(run_mor(input, plan, &total));
+        // one scan on the calling thread, not in run_tasks()
+        RETURN_IF_ERROR(catch_scan_exception(
+                [&] { return run_mor(input, plan, &total); },
+                [] { return std::string("the scan of the unique MoR tablet"); }));
     } else {
         const int threads = std::max(1, input.threads);
         std::vector<DigestScanTask> tasks;
