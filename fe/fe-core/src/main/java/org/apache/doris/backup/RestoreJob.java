@@ -3487,7 +3487,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 judgeCandidate(candidate, false);
             }
         }
-        AgentTaskExecutor.submit(batchTask);
+        submitBatchTask(batchTask);
         verifyRoundStartMs = System.currentTimeMillis();
         state = RestoreJobState.VERIFYING;
         // No log here, a restart redoes the job from PENDING
