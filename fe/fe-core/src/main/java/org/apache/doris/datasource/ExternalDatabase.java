@@ -419,18 +419,15 @@ public abstract class ExternalDatabase<T extends ExternalTable>
 
         // Step 2: Check if the table exists in the system, if the `checkExists` flag is enabled
         if (checkExists && (!FeConstants.runningUnitTest || this instanceof TestExternalDatabase)) {
+            // Only the object loader checks the existence of a table. It passes the generation that owns the cache
+            // entry it loads, so it stays in that generation without re-entering the DB.
+            Preconditions.checkState(state != null, "checking table existence needs the cache generation");
             try {
-                // The object loader already owns its cache entry. Stay in that generation without re-entering the DB.
-                Collection<String> tblNames = state == null ? getTableNamesWithLock() : state.cache.listNames();
+                Collection<String> tblNames = state.cache.listNames();
                 if (!tblNames.contains(localTableName)) {
                     // reset the table name list to ensure it is up-to-date
-                    if (state == null) {
-                        resetMetaCacheNames();
-                        tblNames = getTableNamesWithLock();
-                    } else {
-                        state.cache.resetNames();
-                        tblNames = state.cache.listNames();
-                    }
+                    state.cache.resetNames();
+                    tblNames = state.cache.listNames();
                     if (!tblNames.contains(localTableName)) {
                         LOG.warn("Table {} does not exist in the remote database {}. Skipping initialization.",
                                 localTableName, this.name);
@@ -458,11 +455,13 @@ public abstract class ExternalDatabase<T extends ExternalTable>
 
         // Step 3: Resolve remote table name if using meta cache and it is not provided
         if (remoteTableName == null && extCatalog.useMetaCache.get()) {
+            // Every other caller passes a remote table name. Only the object loader resolves it, in the generation
+            // that owns the names of the table.
+            Preconditions.checkState(state != null, "resolving the remote table name needs the cache generation");
             if (Boolean.parseBoolean(extCatalog.getLowerCaseMetaNames())
                     || !Strings.isNullOrEmpty(extCatalog.getMetaNamesMapping())
                     || this.isStoredTableNamesLowerCase()) {
-                TableCacheState namesState = state == null ? tableCacheState : state;
-                remoteTableName = namesState == null ? null : namesState.cache.getRemoteName(localTableName);
+                remoteTableName = state.cache.getRemoteName(localTableName);
                 if (remoteTableName == null) {
                     LOG.warn("Could not resolve remote table name for local table: {}", localTableName);
                     return null;
