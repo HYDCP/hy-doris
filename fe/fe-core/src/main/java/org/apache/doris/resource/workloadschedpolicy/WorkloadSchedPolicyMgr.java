@@ -200,8 +200,12 @@ public class WorkloadSchedPolicyMgr extends MasterDaemon implements Writable, Gs
                 if (cm.op != WorkloadConditionOperator.EQUAL) {
                     throw new UserException("username only support EQUAL operator");
                 }
-                if (cm.value == null || cm.value.trim().isEmpty()) {
+                String trimmedUsername = cm.value == null ? "" : cm.value.trim();
+                if (trimmedUsername.isEmpty()) {
                     throw new UserException("username can not be empty");
+                }
+                if (!trimmedUsername.equals(cm.value)) {
+                    throw new UserException("username cannot start or end with whitespace");
                 }
             }
             WorkloadCondition cond = WorkloadCondition.createWorkloadCondition(cm);
