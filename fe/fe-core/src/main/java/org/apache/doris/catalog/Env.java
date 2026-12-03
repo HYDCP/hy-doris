@@ -867,16 +867,25 @@ public class Env {
     public void registerTempTableAndSession(long dbId, Table table) {
         String sessionId = Util.getTempTableSessionId(table.getName());
         ConnectContext context = ConnectContext.get();
-        if (context != null && sessionId.equals(context.getSessionId())) {
-            context.addTemporaryTable(dbId, table.getId());
+        if (context != null) {
+            if (Config.isCloudMode()) {
+                context.addLegacyCloudTemporaryTable(table.getQualifiedDbName(), table.getName());
+            } else if (sessionId.equals(context.getSessionId())) {
+                context.addTemporaryTable(dbId, table.getId());
+            }
         }
 
         refreshSession(sessionId);
     }
 
     public void unregisterTempTable(Table table) {
-        if (ConnectContext.get() != null) {
-            ConnectContext.get().removeTemporaryTable(table.getId());
+        ConnectContext context = ConnectContext.get();
+        if (context != null) {
+            if (Config.isCloudMode()) {
+                context.removeLegacyCloudTemporaryTable(table.getQualifiedDbName(), table.getName());
+            } else {
+                context.removeTemporaryTable(table.getId());
+            }
         }
     }
 

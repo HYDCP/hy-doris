@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -112,6 +113,8 @@ class ValuesTemporaryTableResetTest {
         Mockito.when(env.isReady()).thenReturn(true);
         Mockito.when(env.getMasterHost()).thenReturn("master");
         Mockito.when(env.getMasterRpcPort()).thenReturn(9020);
+        Mockito.when(env.getClusterId()).thenReturn(9);
+        Mockito.when(env.getToken()).thenReturn("test-cluster-token");
         Mockito.when(catalog.getName()).thenReturn("internal");
         Mockito.when(catalog.getDbNullable(10L)).thenReturn(db);
         Mockito.when(catalog.getDbOrDdlException(10L)).thenReturn(db);
@@ -172,6 +175,9 @@ class ValuesTemporaryTableResetTest {
             Assertions.assertEquals(10L, request.getDbId());
             Assertions.assertEquals(19L, request.getTxnId());
             Assertions.assertEquals("test-token", request.getToken());
+            Assertions.assertEquals(9, request.getTemporaryTableResetClusterId());
+            Assertions.assertEquals("test-cluster-token", request.getTemporaryTableResetClusterToken());
+            Assertions.assertTrue(request.isSetTemporaryTableResetLockTimeoutMs());
             boolean wasMaster = master.getAndSet(true);
             try {
                 return frontendService.loadTxnRollback(request);
@@ -226,7 +232,11 @@ class ValuesTemporaryTableResetTest {
     }
 
     private void replayTransaction(TransactionStatus status) throws Exception {
-        TransactionState state = new TransactionState(10L, Collections.emptyList(), 19L, "values_reset", null,
+        replayTransaction(status, Collections.emptyList());
+    }
+
+    private void replayTransaction(TransactionStatus status, List<Long> tableIds) throws Exception {
+        TransactionState state = new TransactionState(10L, tableIds, 19L, "values_reset", null,
                 LoadJobSourceType.INSERT_STREAMING, new TxnCoordinator(TxnSourceType.FE, 0L, "localhost", 0L), -1L, 1L);
         state.setTransactionStatus(status);
         if (status.isFinalStatus()) {
@@ -396,6 +406,59 @@ class ValuesTemporaryTableResetTest {
         transaction = new TransactionEntry(params, db, null);
         transaction.setLabel("values_reset");
         context.setTxnEntry(transaction);
+    }
+
+    @ParameterizedTest
+    @MethodSource("resetModes")
+    void alreadyAbortedUnstartedValuesSkipsUnrelatedTableLock(boolean follower, boolean changeUser) throws Exception {
+        replaceWithUnstartedValuesTransaction();
+        OlapTable permanentTable = Mockito.mock(OlapTable.class);
+        Mockito.when(permanentTable.getId()).thenReturn(101L);
+        Mockito.when(permanentTable.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(permanentTable.getName()).thenReturn("permanent_target");
+        Assertions.assertTrue(db.registerTable(permanentTable));
+        replayTransaction(TransactionStatus.ABORTED, Collections.singletonList(101L));
+        master.set(!follower);
+        context.addTemporaryTable(10L, 11L);
+        assertTwoSuccessfulResets(changeUser);
+        Mockito.verify(permanentTable, Mockito.never())
+                .tryWriteLockOrMetaException(Mockito.anyLong(), Mockito.any(TimeUnit.class));
+        Mockito.verifyNoInteractions(backend);
+    }
+
+    @ParameterizedTest
+    @MethodSource("resetModes")
+    void cloudResetKeepsBaselineProtocolWithoutTransactionRecovery(boolean follower, boolean changeUser)
+            throws Exception {
+        replaceWithUnstartedValuesTransaction();
+        context.addTemporaryTable(10L, 11L);
+        master.set(!follower);
+        String originalDeployMode = Config.deploy_mode;
+        try {
+            Config.deploy_mode = "cloud";
+            reset(changeUser);
+            Assertions.assertEquals(MysqlStateType.OK, context.getState().getStateType());
+            Assertions.assertSame(transaction, context.getTxnEntry());
+            Assertions.assertEquals(owner, context.getSessionId());
+            Mockito.verifyNoInteractions(masterClient, backend);
+            Mockito.verify(transactions, Mockito.never()).getTransactionState(Mockito.anyLong(), Mockito.anyLong());
+            Mockito.verify(catalog, Mockito.never()).dropTemporaryTable(Mockito.any(), Mockito.anyLong(),
+                    Mockito.anyString());
+        } finally {
+            Config.deploy_mode = originalDeployMode;
+        }
+    }
+
+    @Test
+    void scopedRollbackRejectsIncompleteOrInvalidClusterCredentials() throws Exception {
+        replayTransaction(TransactionStatus.PREPARE);
+        TLoadTxnRollbackRequest request = new TLoadTxnRollbackRequest("", "", "", "", 19L)
+                .setDbId(10L).setToken("test-token").setTemporaryTableResetClusterId(9);
+        Assertions.assertNotEquals(TStatusCode.OK, frontendService.loadTxnRollback(request).getStatus().getStatusCode());
+        request.setTemporaryTableResetLockTimeoutMs(500).setTemporaryTableResetClusterToken("wrong-token");
+        Assertions.assertNotEquals(TStatusCode.OK, frontendService.loadTxnRollback(request).getStatus().getStatusCode());
+        Assertions.assertEquals(TransactionStatus.PREPARE,
+                transactions.getTransactionState(10L, 19L).getTransactionStatus());
     }
 
     @ParameterizedTest

@@ -951,6 +951,10 @@ struct TLoadTxnRollbackRequest {
     13: optional list<string> tbls
     14: optional string auth_code_uuid // deprecated, use token instead
     15: optional string label
+    // FE-to-FE rollback of a VALUES transaction whose fragment was never dispatched.
+    5001: optional i32 temporaryTableResetLockTimeoutMs;
+    5002: optional string temporaryTableResetClusterToken;
+    5003: optional i32 temporaryTableResetClusterId;
 }
 
 struct TLoadTxnRollbackResult {

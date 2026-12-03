@@ -20,7 +20,6 @@ package org.apache.doris.qe;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.planner.StreamLoadPlanner;
@@ -170,10 +169,7 @@ public class InsertStreamTxnExecutor {
         TTxnParams txnConf = txnEntry.getTxnConf();
         long txnId = txnConf.getTxnId();
         int lockTimeoutMs = MasterOpExecutor.limitToTemporaryTableResetDeadline(5000, deadline);
-        if (Config.isCloudMode()) {
-            Env.getCurrentGlobalTransactionMgr().abortTransaction(
-                    dbId, txnId, "connection reset before VALUES stream startup");
-        } else if (Env.getCurrentEnv().isMaster()) {
+        if (Env.getCurrentEnv().isMaster()) {
             ((GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr())
                     .abortUnstartedValuesTransactionForTemporaryTableReset(dbId, txnId, lockTimeoutMs);
         } else {

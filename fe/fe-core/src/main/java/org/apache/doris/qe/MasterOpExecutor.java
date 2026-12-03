@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TDropSessionTemporaryTableRequest;
@@ -140,10 +141,13 @@ public class MasterOpExecutor extends FEOpExecutor {
     }
 
     public void abortUnstartedValuesTransaction(long dbId, long txnId, String token) throws Exception {
+        int timeoutMs = Math.min(5000, getThriftTimeoutMs());
+        Env env = ctx.getEnv();
         TLoadTxnRollbackRequest request = new TLoadTxnRollbackRequest("", "", "", "", txnId)
-                .setDbId(dbId).setToken(token).setReason("connection reset before VALUES stream startup");
-        FrontendService.Client client = ClientPool.frontendPool.borrowObject(feAddr,
-                Math.min(5000, getThriftTimeoutMs()));
+                .setDbId(dbId).setToken(token).setReason("connection reset before VALUES stream startup")
+                .setTemporaryTableResetLockTimeoutMs(timeoutMs).setTemporaryTableResetClusterToken(env.getToken())
+                .setTemporaryTableResetClusterId(env.getClusterId());
+        FrontendService.Client client = ClientPool.frontendPool.borrowObject(feAddr, timeoutMs);
         boolean transportOk = false;
         try {
             TLoadTxnRollbackResult reply = client.loadTxnRollback(request);
@@ -228,6 +232,11 @@ public class MasterOpExecutor extends FEOpExecutor {
 
     @Override
     public void cancel() throws Exception {
+        if (Config.isCloudMode()) {
+            super.cancel();
+            waitOnReplaying();
+            return;
+        }
         TMasterOpResult cancelResult = sendCancel();
         if (cancelResult != null) {
             ctx.getEnv().getJournalObservable().waitOn(cancelResult.getMaxJournalId(), journalWaitTimeoutMs);

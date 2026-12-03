@@ -82,6 +82,7 @@ import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -256,6 +257,7 @@ public class ConnectContext {
 
     // These fields are guarded by this context's monitor. Match temporary tables by ID across replay and cleanup.
     private final Map<Long, Long> temporaryTableIdsToDbIds = new HashMap<>();
+    private final Map<String, Set<String>> legacyCloudTemporaryTableNames = new HashMap<>();
     private int activeStatements;
     private long temporaryTableJournalId;
     private long temporaryTableDropJournalId;
@@ -903,7 +905,9 @@ public class ConnectContext {
      * kill connection by self
      */
     public void cleanup() {
-        setKilled();
+        if (!Config.isCloudMode()) {
+            setKilled();
+        }
         closeChannel();
         threadLocalInfo.remove();
         returnRows = 0;
@@ -912,7 +916,7 @@ public class ConnectContext {
     }
 
     public void resetTemporaryTables() throws DdlException {
-        if (!hasPendingTemporaryTables()) {
+        if (Config.isCloudMode() || !hasPendingTemporaryTables()) {
             return;
         }
         long deadline = MasterOpExecutor.temporaryTableResetDeadline(this);
@@ -941,10 +945,43 @@ public class ConnectContext {
     }
 
     protected void deleteTempTable() {
+        if (Config.isCloudMode()) {
+            deleteLegacyCloudTemporaryTables();
+            return;
+        }
         try {
             cleanupTemporaryTables(false, 0);
         } catch (DdlException e) {
             LOG.warn("Temporary table cleanup failed for session {}", sessionId, e);
+        }
+    }
+
+    private void deleteLegacyCloudTemporaryTables() {
+        if (isProxy) {
+            return;
+        }
+        ImmutableListMultimap<String, String> tables = snapshotLegacyCloudTemporaryTables();
+        if (tables.isEmpty()) {
+            return;
+        }
+        Env env = Env.getCurrentEnv();
+        boolean isMaster = env.isMaster();
+        RedirectStatus redirectStatus = new RedirectStatus(true, false);
+        for (Map.Entry<String, String> entry : tables.entries()) {
+            String dbName = entry.getKey();
+            String tableName = entry.getValue();
+            try {
+                if (isMaster) {
+                    InternalCatalog catalog = env.getInternalCatalog();
+                    Database db = catalog.getDb(dbName).get();
+                    catalog.dropTableWithoutCheck(db, db.getTable(tableName).get(), false, true);
+                } else {
+                    String dropSql = String.format("drop table `%s`.`%s`", dbName, tableName);
+                    new MasterOpExecutor(new OriginStatement(dropSql, 0), this, redirectStatus, false).execute();
+                }
+            } catch (Exception e) {
+                LOG.error("Failed to drop temporary table {}.{} on disconnect", dbName, tableName, e);
+            }
         }
     }
 
@@ -1176,6 +1213,9 @@ public class ConnectContext {
     }
 
     public synchronized void onConnectionUnregistering() {
+        if (Config.isCloudMode()) {
+            return;
+        }
         isKilled = true;
         if (activeStatements != 0 && connectScheduler != null) {
             connectScheduler.retainClosingConnection(this);
@@ -1873,6 +1913,23 @@ public class ConnectContext {
 
     public synchronized void addTemporaryTable(long dbId, long tableId) {
         temporaryTableIdsToDbIds.put(tableId, dbId);
+    }
+
+    public synchronized void addLegacyCloudTemporaryTable(String dbName, String tableName) {
+        legacyCloudTemporaryTableNames.computeIfAbsent(dbName, key -> Sets.newHashSet()).add(tableName);
+    }
+
+    public synchronized void removeLegacyCloudTemporaryTable(String dbName, String tableName) {
+        Set<String> tables = legacyCloudTemporaryTableNames.get(dbName);
+        if (tables != null) {
+            tables.remove(tableName);
+        }
+    }
+
+    private synchronized ImmutableListMultimap<String, String> snapshotLegacyCloudTemporaryTables() {
+        ImmutableListMultimap.Builder<String, String> snapshot = ImmutableListMultimap.builder();
+        legacyCloudTemporaryTableNames.forEach(snapshot::putAll);
+        return snapshot.build();
     }
 
     synchronized void addForwardedTemporaryTables(Map<Long, Long> tableDbIds, long journalId,

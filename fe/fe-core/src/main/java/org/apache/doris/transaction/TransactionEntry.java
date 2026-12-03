@@ -374,6 +374,9 @@ public class TransactionEntry {
     }
 
     public void abortTransactionForTemporaryTableReset(long deadline) throws Exception {
+        if (Config.isCloudMode()) {
+            throw new DdlException("Temporary table transaction recovery requires shared-nothing mode");
+        }
         if (!isTransactionBegan && isInsertValuesTxnBegan()) {
             if (!valuesFragmentDispatchAttempted) {
                 abortUnstartedValuesTransactionForTemporaryTableReset(deadline);
@@ -387,9 +390,9 @@ public class TransactionEntry {
             }
             return;
         }
-        if (!isTransactionBegan || Env.getCurrentEnv().isMaster() || Config.isCloudMode()) {
+        if (!isTransactionBegan || Env.getCurrentEnv().isMaster()) {
             try {
-                if (isTransactionBegan && transactionState == null && !Config.isCloudMode()) {
+                if (isTransactionBegan && transactionState == null) {
                     // A connection retained on a promoted Follower has transaction IDs but no local state.
                     GlobalTransactionMgr txnManager = (GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr();
                     TransactionStatus status = txnManager.getTransactionStatusForTemporaryTableReset(dbId,
@@ -449,7 +452,7 @@ public class TransactionEntry {
                     ? timeoutTimestamp > 0 && timeoutTimestamp <= System.currentTimeMillis()
                     : valuesTxnDeadlineNanos.isPresent()
                             && System.nanoTime() - valuesTxnDeadlineNanos.getAsLong() >= 0);
-            if (Env.getCurrentEnv().isMaster() || Config.isCloudMode()) {
+            if (Env.getCurrentEnv().isMaster()) {
                 GlobalTransactionMgrIface txnManager = Env.getCurrentGlobalTransactionMgr();
                 if (!isTransactionBegan && txnManager instanceof GlobalTransactionMgr) {
                     TransactionStatus status = ((GlobalTransactionMgr) txnManager)

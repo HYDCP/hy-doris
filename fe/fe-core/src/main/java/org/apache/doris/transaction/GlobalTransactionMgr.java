@@ -385,9 +385,17 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     public void abortUnstartedValuesTransactionForTemporaryTableReset(long dbId, long transactionId, int lockTimeoutMs)
             throws UserException {
-        if (!env.isMaster() || !env.isReady() || env.getInternalCatalog().getDbNullable(dbId) == null) {
+        TransactionStatus status = getTransactionStatusForTemporaryTableReset(dbId, transactionId);
+        if (status == TransactionStatus.ABORTED) {
+            // The target table may be independently locked; a terminal transaction needs no write lock.
+            return;
+        }
+        if (status == null) {
+            throw new TransactionNotFoundException("transaction not found", transactionId);
+        }
+        if (status != TransactionStatus.PREPARE && status != TransactionStatus.PRECOMMITTED) {
             throw new AnalysisException("Cannot roll back VALUES transaction " + transactionId
-                    + " in database " + dbId + " on the current FE");
+                    + " in state " + status);
         }
         abortTransactionById(dbId, transactionId, "connection reset before VALUES stream startup", lockTimeoutMs);
     }

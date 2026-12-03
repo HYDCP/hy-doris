@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.ClientPool;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeNameFormat;
@@ -65,6 +66,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 class ConnectContextTempTableTest {
     private static final GenericPool<FrontendService.Client> FRONTEND_POOL = ClientPool.frontendPool;
@@ -93,6 +95,38 @@ class ConnectContextTempTableTest {
                 minTimes = 0;
             }
         };
+    }
+
+    @Test
+    void cloudDisconnectKeepsNameBasedTemporaryTableDrop(@Mocked Table table) throws Exception {
+        mockLocalCatalog(true);
+        String previousMode = Config.deploy_mode;
+        Config.deploy_mode = "cloud";
+        try {
+            ConnectContext ctx = new ConnectContext();
+            String name = ctx.getSessionId() + FeNameFormat.TEMPORARY_TABLE_SIGN + "test_temp";
+            ctx.addLegacyCloudTemporaryTable("db", name);
+            new Expectations() {
+                {
+                    catalog.getDb("db");
+                    result = Optional.of(db);
+                    db.getTable(name);
+                    result = Optional.of(table);
+                    catalog.dropTableWithoutCheck(db, table, false, true);
+                    times = 1;
+                }
+            };
+            ctx.cleanup();
+
+            new Verifications() {
+                {
+                    catalog.dropTemporaryTable(db, anyLong, anyString);
+                    times = 0;
+                }
+            };
+        } finally {
+            Config.deploy_mode = previousMode;
+        }
     }
 
     @Test

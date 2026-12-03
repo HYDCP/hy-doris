@@ -1077,7 +1077,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
 
         Env env = Env.getCurrentEnv();
-        long catalogId = table.isTemporary() ? getId() : env.getCurrentCatalog().getId();
+        long catalogId = table.isTemporary() && !Config.isCloudMode() ? getId() : env.getCurrentCatalog().getId();
         env.getQueryStats().clear(catalogId, db.getId(), table.getId());
         Env.getCurrentEnv().getMtmvService().dropTable(table);
         if (Config.isCloudMode()) {

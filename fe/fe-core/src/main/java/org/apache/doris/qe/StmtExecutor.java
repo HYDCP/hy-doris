@@ -638,7 +638,7 @@ public class StmtExecutor {
     }
 
     public void execute(TUniqueId queryId) throws Exception {
-        if (context.isProxy() || context.getConnectType() != ConnectType.MYSQL) {
+        if (Config.isCloudMode() || context.isProxy() || context.getConnectType() != ConnectType.MYSQL) {
             executeStatement(queryId);
             return;
         }
@@ -1335,6 +1335,16 @@ public class StmtExecutor {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
         }
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
+        if (Config.isCloudMode()) {
+            masterOpExecutor.execute();
+            recordLegacyCloudTemporaryTableDdl();
+        } else {
+            forwardWithTemporaryTableTracking();
+        }
+        applyForwardedSessionVariables();
+    }
+
+    private void forwardWithTemporaryTableTracking() throws Exception {
         TableName tempTableTarget = getForwardedTemporaryTableTarget();
         Database originalDb = null;
         if (tempTableTarget != null) {
@@ -1380,6 +1390,9 @@ public class StmtExecutor {
                 context.removeDroppedTemporaryTables(db);
             }
         }
+    }
+
+    private void applyForwardedSessionVariables() throws Exception {
         if (parsedStmt instanceof SetStmt) {
             SetStmt setStmt = (SetStmt) parsedStmt;
             setStmt.modifySetVarsForExecute();
@@ -1405,6 +1418,36 @@ public class StmtExecutor {
                 }
             }
         }
+    }
+
+    private void recordLegacyCloudTemporaryTableDdl() {
+        if (masterOpExecutor.getStatusCode() != 0) {
+            return;
+        }
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+            if (plan instanceof CreateTableCommand) {
+                CreateTableInfo info = ((CreateTableCommand) plan).getCreateTableInfo();
+                if (info.isTemp()) {
+                    context.addLegacyCloudTemporaryTable(info.getDbName(),
+                            Util.generateTempTableInnerName(info.getTableName()));
+                }
+            }
+        } else if (parsedStmt instanceof CreateTableStmt) {
+            CreateTableStmt create = (CreateTableStmt) parsedStmt;
+            if (create.isTemp()) {
+                context.addLegacyCloudTemporaryTable(getForwardedDdlDbName(create.getDbName()),
+                        Util.generateTempTableInnerName(create.getTableName()));
+            }
+        } else if (parsedStmt instanceof DropTableStmt) {
+            DropTableStmt drop = (DropTableStmt) parsedStmt;
+            context.removeLegacyCloudTemporaryTable(getForwardedDdlDbName(drop.getDbName()),
+                    Util.generateTempTableInnerName(drop.getTableName()));
+        }
+    }
+
+    private String getForwardedDdlDbName(String dbName) {
+        return Strings.isNullOrEmpty(dbName) ? context.getDatabase() : dbName;
     }
 
     // The owner is the originating FE connection even though the Master executes the DDL.
@@ -2448,10 +2491,15 @@ public class StmtExecutor {
             MasterTxnExecutor masterTxnExecutor = new MasterTxnExecutor(context);
             TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
             request.setDb(txnConf.getDb()).setTbl(txnConf.getTbl()).setToken(token)
-                    .setLabel(label).setUser("").setUserIp("").setPasswd("").setReturnTxnRemainingTimeout(true);
+                    .setLabel(label).setUser("").setUserIp("").setPasswd("");
+            if (!Config.isCloudMode()) {
+                request.setReturnTxnRemainingTimeout(true);
+            }
             TLoadTxnBeginResult result = masterTxnExecutor.beginTxn(request);
             txnConf.setTxnId(result.getTxnId());
-            txnEntry.recordForwardedInsertValuesBegin(result);
+            if (request.isReturnTxnRemainingTimeout()) {
+                txnEntry.recordForwardedInsertValuesBegin(result);
+            }
             txnConf.setToken(token);
         }
 

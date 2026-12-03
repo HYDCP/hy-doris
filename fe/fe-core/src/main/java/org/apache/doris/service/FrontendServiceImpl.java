@@ -1273,7 +1273,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             proxyQueryIdToConnCtx.put(params.getQueryId(), context);
             clearCallback = () -> proxyQueryIdToConnCtx.remove(params.getQueryId());
         }
-        boolean checkTemporaryTableOrigin = params.isSetTempTableOriginConnectionId();
+        boolean checkTemporaryTableOrigin = !Config.isCloudMode() && params.isSetTempTableOriginConnectionId();
         Map<Long, Long> createdTemporaryTables = Collections.emptyMap();
         TMasterOpResult result;
         try {
@@ -2124,8 +2124,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TLoadTxnRollbackResult loadTxnRollback(TLoadTxnRollbackRequest request) throws TException {
         String clientAddr = getClientAddrAsString();
+        boolean temporaryTableReset = request.isSetTemporaryTableResetLockTimeoutMs()
+                || request.isSetTemporaryTableResetClusterToken() || request.isSetTemporaryTableResetClusterId();
         if (LOG.isDebugEnabled()) {
-            LOG.debug("receive txn rollback request: {}, backend: {}", request, clientAddr);
+            if (temporaryTableReset) {
+                LOG.debug("receive temporary table reset rollback, dbId: {}, txnId: {}, frontend: {}",
+                        request.getDbId(), request.getTxnId(), clientAddr);
+            } else {
+                LOG.debug("receive txn rollback request: {}, backend: {}", request, clientAddr);
+            }
         }
         TLoadTxnRollbackResult result = new TLoadTxnRollbackResult();
         TStatus status = checkMaster();
@@ -2137,7 +2144,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             if (DebugPointUtil.isEnable("FrontendServiceImpl.loadTxnRollback.error")) {
                 throw new UserException("FrontendServiceImpl.loadTxnRollback.error");
             }
-            loadTxnRollbackImpl(request);
+            loadTxnRollbackImpl(request, temporaryTableReset);
         } catch (MetaNotFoundException e) {
             LOG.warn("failed to rollback txn, id: {}, label: {}", request.getTxnId(), request.getLabel(), e);
             status.setStatusCode(TStatusCode.NOT_FOUND);
@@ -2156,7 +2163,29 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
-    private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request) throws UserException {
+    private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request, boolean temporaryTableReset)
+            throws UserException {
+        if (temporaryTableReset) {
+            if (Config.isCloudMode()) {
+                throw new UserException("Temporary table transaction recovery requires shared-nothing mode");
+            }
+            Env env = Env.getCurrentEnv();
+            // The rotating stream-load token belongs to the original BEGIN and may have expired.
+            String clusterToken = request.getTemporaryTableResetClusterToken();
+            if (!request.isSetTemporaryTableResetClusterId()
+                    || request.getTemporaryTableResetClusterId() != env.getClusterId()
+                    || Strings.isNullOrEmpty(clusterToken) || !clusterToken.equals(env.getToken())) {
+                throw new AuthenticationException("Invalid FE cluster credentials");
+            }
+            int lockTimeoutMs = request.getTemporaryTableResetLockTimeoutMs();
+            if (request.getDbId() <= 0 || request.getTxnId() <= 0 || lockTimeoutMs <= 0 || lockTimeoutMs > 5000) {
+                throw new UserException("Invalid temporary table transaction recovery request");
+            }
+            ((GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr())
+                    .abortUnstartedValuesTransactionForTemporaryTableReset(request.getDbId(), request.getTxnId(),
+                            lockTimeoutMs);
+            return;
+        }
         if (request.isSetAuthCode()) {
             // TODO: deprecated, removed in 3.1, use token instead.
         } else if (request.isSetToken()) {
@@ -2528,7 +2557,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (status.getStatusCode() != TStatusCode.OK) {
             return result;
         }
-        if (!env.isReady()) {
+        if (Config.isCloudMode()) {
+            status.setStatusCode(TStatusCode.NOT_IMPLEMENTED_ERROR);
+            status.addToErrorMsgs("Session temporary table cleanup requires shared-nothing mode");
+        } else if (!env.isReady()) {
             status.setStatusCode(TStatusCode.ILLEGAL_STATE);
             status.addToErrorMsgs("Master catalog is not ready");
         } else if (request.getClusterId() != env.getClusterId() || Strings.isNullOrEmpty(request.getToken())
@@ -2573,7 +2605,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.setMsg("invalid token: " + Env.getCurrentEnv().getToken());
             } else {
                 result.setMsg("success");
-                if (request.isSetConnectionId()) {
+                if (!Config.isCloudMode() && request.isSetConnectionId()) {
                     ConnectContext context = ExecuteEnv.getInstance().getScheduler()
                             .getConnectionForTemporaryTableCheck(request.getConnectionId());
                     result.setCheckedConnectionId(request.getConnectionId());
@@ -2706,7 +2738,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     private TWaitingTxnStatusResult checkExpiredTxnForTemporaryTableReset(TWaitingTxnStatusRequest request) {
         TWaitingTxnStatusResult result = new TWaitingTxnStatusResult();
         GlobalTransactionMgrIface txnManager = Env.getCurrentGlobalTransactionMgr();
-        if (!(txnManager instanceof GlobalTransactionMgr) || request.getDbId() <= 0 || request.getTxnId() <= 0) {
+        if (Config.isCloudMode() || !(txnManager instanceof GlobalTransactionMgr)
+                || request.getDbId() <= 0 || request.getTxnId() <= 0) {
             return result.setStatus(new TStatus(TStatusCode.INVALID_ARGUMENT));
         }
         try {

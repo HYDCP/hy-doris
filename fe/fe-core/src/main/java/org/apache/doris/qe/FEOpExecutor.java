@@ -108,7 +108,10 @@ public class FEOpExecutor {
     }
 
     public void cancel() throws Exception {
-        sendCancel();
+        TMasterOpResult cancelResult = sendCancel();
+        if (Config.isCloudMode() && cancelResult != null) {
+            result = cancelResult;
+        }
     }
 
     protected TMasterOpResult sendCancel() throws Exception {
@@ -148,7 +151,7 @@ public class FEOpExecutor {
 
         boolean isReturnToPool = false;
         try {
-            if (!params.isCancelQeury()) {
+            if (!Config.isCloudMode() && !params.isCancelQeury()) {
                 statementRpcAttempted = true;
             }
             final TMasterOpResult result = client.forward(params);
