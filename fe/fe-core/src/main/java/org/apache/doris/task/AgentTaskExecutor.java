@@ -31,12 +31,18 @@ public class AgentTaskExecutor {
     public AgentTaskExecutor() {
     }
 
-    public static void submit(AgentBatchTask task) {
+    /**
+     * @return false if the task is not submitted, e.g. rejected because the pool is full. A task which is not
+     *         submitted never runs, and its tasks are marked as failed, except the resend type tasks which are
+     *         already in AgentTaskQueue.
+     */
+    public static boolean submit(AgentBatchTask task) {
         if (task == null) {
-            return;
+            return false;
         }
         try {
             EXECUTOR.submit(task);
+            return true;
         } catch (RejectedExecutionException e) {
             String msg = "Task is rejected, because the agent-task-pool is full, "
                     + "consider increasing the max_agent_task_threads_num config";
@@ -48,6 +54,7 @@ public class AgentTaskExecutor {
                 }
                 t.failedWithMsg(msg);
             }
+            return false;
         }
     }
 
