@@ -67,7 +67,6 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DbUtil;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
-import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
@@ -1831,22 +1830,33 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * either, as before the job serialized itself. Objects changed without the write lock of a table, like a
      * restored resource, are not protected by it.
      *
+     * If clearsTaint, the taint of the partitions to download is cleared with the journal, see
+     * clearTaintOfDownloadedPartitions(). A job that has such a taint to clear leaves the journal to the flusher, so
+     * that the journal carries the partitions whose taint has been cleared under the locks, which are then held until
+     * the journal has been written. The journal of a job that has none, or serialized here, clears no taint: a taint
+     * that comes after the check is kept on every frontend.
+     *
      * If a restored object has been dropped, the journal is not logged and the status tells run() to cancel the job.
+     * No taint is cleared then.
      */
-    protected void logDownloadJournal() {
-        logDownloadJournalUnlessDropped();
+    protected void logDownloadJournal(boolean clearsTaint) {
+        logDownloadJournalUnlessDropped(clearsTaint);
         isDownloadJournalSkipped = !status.ok();
     }
 
-    private void logDownloadJournalUnlessDropped() {
+    private void logDownloadJournalUnlessDropped(boolean clearsTaint) {
         Preconditions.checkState(state == RestoreJobState.DOWNLOAD, state);
+        // Filled only right before the journal left to the flusher is logged. A journal serialized here carries none.
+        taintClearedPartitionIds.clear();
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (db == null) {
             status = new Status(ErrCode.NOT_FOUND, "database " + dbId + " has been dropped");
             return;
         }
 
-        for (int i = 0; i < MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM; i++) {
+        int preSerializeNum = clearsTaint && !getTablesToClearTaint(db).isEmpty()
+                ? 0 : MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM;
+        for (int i = 0; i < preSerializeNum; i++) {
             List<Table> tables = getCatalogTablesOfDownloadJournal(db);
             if (!status.ok()) {
                 return;
@@ -1867,13 +1877,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // ReportHandler deleting a replica from the list that is being written. It takes the write lock of the
             // table, so the job is serialized again, as if the serialization had completed with outdated bytes.
             SerializedJournalEntity journal = SerializedJournalEntity.serialize(OperationType.OP_RESTORE_JOB, this);
-            if (journal != null && logDownloadJournalIfUnchanged(db, journal, tables, writeLockCounts)) {
+            if (journal != null && logDownloadJournalIfUnchanged(db, journal, tables, writeLockCounts, false)) {
                 return;
             }
             LOG.info("the DOWNLOAD journal is outdated or failed to be serialized, times: {}. {}", i + 1, this);
         }
 
-        boolean logged = logDownloadJournalIfUnchanged(db, this, null, null);
+        boolean logged = logDownloadJournalIfUnchanged(db, this, null, null, clearsTaint);
         Preconditions.checkState(logged, "the DOWNLOAD journal serialized by the flusher can not be outdated");
     }
 
@@ -1926,14 +1936,19 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     /**
-     * Returns the tables that are locked to log the DOWNLOAD journal, ordered by id: the tables of the journal, and
-     * the tables in fileMapping, which checkIfNeedCancel() read locks one by one. They are all locked at once in the
-     * order of ids, like every thread that locks several tables, such as a load that commits into them. Locking a
-     * table of fileMapping after the others, out of that order, could deadlock with such a thread.
+     * Returns the tables that are locked to log the DOWNLOAD journal, ordered by id: the tables of the journal, the
+     * tables whose taint is cleared, and the tables in fileMapping, which checkIfNeedCancel() read locks one by one.
+     * They are all locked at once in the order of ids, like every thread that locks several tables, such as a load
+     * that commits into them. Locking a table of fileMapping after the others, out of that order, could deadlock with
+     * such a thread.
      */
-    private List<Table> getTablesToLockForDownloadJournal(Database db, List<Table> tables) {
+    private List<Table> getTablesToLockForDownloadJournal(Database db, List<Table> tables,
+            List<Table> tablesToClearTaint) {
         Map<Long, Table> tablesToLock = Maps.newTreeMap();
         for (Table table : tables) {
+            tablesToLock.put(table.getId(), table);
+        }
+        for (Table table : tablesToClearTaint) {
             tablesToLock.put(table.getId(), table);
         }
         for (IdChain idChain : fileMapping.getMapping().keySet()) {
@@ -1953,16 +1968,29 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * writeLockCounts were taken, which was before the journal was serialized. They are null if the journal is the
      * job itself, to be serialized by the flusher.
      *
+     * If clearsTaint, which needs the journal to be the job itself, the tables that have a tainted partition to
+     * download are write locked instead of read locked, and their taint is cleared right before the journal is
+     * logged, see clearTaintOfDownloadedPartitions().
+     *
      * Returns false if the journal is outdated. Returns true if it has been logged, or if a restored object has
      * been dropped, which is told by the status.
      */
     private boolean logDownloadJournalIfUnchanged(Database db, Writable journal, List<Table> serializedTables,
-            List<Long> writeLockCounts) {
+            List<Long> writeLockCounts, boolean clearsTaint) {
+        Preconditions.checkState(!clearsTaint || serializedTables == null, "a taint is cleared with the job only");
         List<Table> lockedTables = Lists.newArrayList();
+        Set<Table> writeLockedTables = Sets.newIdentityHashSet();
         AtomicBoolean locked = new AtomicBoolean(true);
         Runnable unlock = () -> {
             if (locked.compareAndSet(true, false)) {
-                MetaLockUtils.readUnlockTables(lockedTables);
+                for (int i = lockedTables.size() - 1; i >= 0; i--) {
+                    Table table = lockedTables.get(i);
+                    if (writeLockedTables.contains(table)) {
+                        table.writeUnlock();
+                    } else {
+                        table.readUnlock();
+                    }
+                }
                 db.readUnlock();
             }
         };
@@ -1972,9 +2000,17 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             if (!status.ok()) {
                 return true;
             }
-            List<Table> tablesToLock = getTablesToLockForDownloadJournal(db, tables);
-            MetaLockUtils.readLockTables(tablesToLock);
-            lockedTables.addAll(tablesToLock);
+            // Under the db read lock, a table can not be dropped until the journal has been written.
+            List<Table> tablesToClearTaint = clearsTaint ? getTablesToClearTaint(db) : Lists.newArrayList();
+            writeLockedTables.addAll(tablesToClearTaint);
+            for (Table table : getTablesToLockForDownloadJournal(db, tables, tablesToClearTaint)) {
+                if (writeLockedTables.contains(table)) {
+                    table.writeLock();
+                } else {
+                    table.readLock();
+                }
+                lockedTables.add(table);
+            }
 
             // It read locks the tables in fileMapping again, which only reenters the locks taken above.
             checkIfNeedCancel();
@@ -2001,7 +2037,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     }
                 }
             }
-            // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal().
+            if (clearsTaint) {
+                clearTaintOfDownloadedPartitions(tablesToClearTaint);
+            }
+            // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal(), and
+            // so do the write locks of the tables whose taint has been cleared, which only such a journal has.
             env.getEditLog().logRestoreJob(journal, serializedTables != null ? unlock : () -> { });
             return true;
         } finally {
@@ -2018,17 +2058,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // From now on, backupMeta is only read to replay restoredPartitions.
             backupMeta.retainTables(restoredPartitions.stream().map(entry -> entry.first).collect(Collectors.toSet()));
 
-            // the taint of the partitions to download is cleared with the log: the tables of the partitions whose
-            // taint is cleared stay write locked until it is written. A job without a taint to clear locks none.
-            List<Table> locked = Lists.newArrayList();
-            try {
-                clearTaintOfDownloadedPartitions(locked);
-                logDownloadJournal();
-            } finally {
-                for (int i = locked.size() - 1; i >= 0; i--) {
-                    locked.get(i).writeUnlock();
-                }
-            }
+            // the taint of the partitions to download is cleared with the journal
+            logDownloadJournal(true);
             LOG.info("finished making snapshots. {}", this);
             return;
         }
@@ -2755,33 +2786,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * the DOWNLOAD state is logged, and on the replay of that log. If the job is cancelled from then on, the
      * partitions are tainted again (taintOverwrittenPartitions), as their tablets may be in part moved.
      *
-     * <p>An operation that taints holds the write lock of the table and logs under it. The master write locks, in
-     * the order of the table ids, the tables that have a tainted partition to download, clears the taints, records
-     * the partitions in taintClearedPartitionIds and adds the tables to locked: the caller holds these locks until
-     * the log is written, so an operation that taints such a partition is ordered before or after the clear the same
-     * way on every frontend. The replay clears the recorded partitions only (replayClearTaintOfDownloadedPartitions):
-     * a partition not tainted when the master looked is cleared on no frontend, also if an operation taints it before
-     * the log is written. So a job without a taint to clear holds no table lock while it logs.
+     * <p>An operation that taints holds the write lock of the table and logs under it. Where the master logs the
+     * DOWNLOAD journal (logDownloadJournalIfUnchanged), it write locks the tables of getTablesToClearTaint() together
+     * with the other tables it locks there, in the order of the table ids and after the db read lock. Under these
+     * locks it clears the taints and records the partitions in taintClearedPartitionIds right before the journal is
+     * logged, and it holds them until the journal has been written, so an operation that taints such a partition is
+     * ordered before or after the clear the same way on every frontend. The journal is then the job itself, which
+     * is serialized after the clear and so carries taintClearedPartitionIds: a job with a taint to clear does not
+     * serialize its journal itself (logDownloadJournal). The replay clears the recorded partitions only
+     * (replayClearTaintOfDownloadedPartitions): a partition not tainted when the master looked is cleared on no
+     * frontend, also if an operation taints it before the log is written. So a job without a taint to clear holds no
+     * table write lock while it logs.
      */
     @VisibleForTesting
-    void clearTaintOfDownloadedPartitions(List<Table> locked) {
-        taintClearedPartitionIds.clear();
-        if (!restoresData()) {
-            // nothing is downloaded: the replicas are not made from the backup
-            return;
-        }
-        Database db = env.getInternalCatalog().getDbNullable(dbId);
-        if (db == null) {
-            return;
-        }
-        for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
-            Table tbl = db.getTableNullable(tblId);
-            if (!(tbl instanceof OlapTable) || !hasTaintedPartitionToDownload((OlapTable) tbl)
-                    || !tbl.writeLockIfExist()) {
-                continue;
-            }
-            locked.add(tbl);
-            for (long partId : restoredVersionInfo.row(tblId).keySet()) {
+    void clearTaintOfDownloadedPartitions(List<Table> writeLockedTables) {
+        for (Table tbl : writeLockedTables) {
+            Preconditions.checkState(tbl.isWriteLockHeldByCurrentThread(), tbl.getName());
+            for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = ((OlapTable) tbl).getPartition(partId);
                 if (part != null && PartitionStateToken.isTainted(part)) {
                     part.setStateToken(PartitionStateToken.invalid());
@@ -2793,6 +2814,25 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             LOG.info("restore job {} downloads the tainted partitions {}, their taint is cleared", jobId,
                     taintClearedPartitionIds);
         }
+    }
+
+    /**
+     * Returns the tables that have a tainted partition to download, ordered by id, see
+     * clearTaintOfDownloadedPartitions(). Empty if the job downloads no data.
+     */
+    private List<Table> getTablesToClearTaint(Database db) {
+        List<Table> tables = Lists.newArrayList();
+        if (!restoresData()) {
+            // nothing is downloaded: the replicas are not made from the backup
+            return tables;
+        }
+        for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
+            Table tbl = db.getTableNullable(tblId);
+            if (tbl instanceof OlapTable && hasTaintedPartitionToDownload((OlapTable) tbl)) {
+                tables.add(tbl);
+            }
+        }
+        return tables;
     }
 
     // whether a partition of the table in restoredVersionInfo is tainted, under the read lock of the table
@@ -2873,9 +2913,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 jobId, restoredVersionInfo.cellSet().size());
     }
 
-    private static boolean isAfterDownloadLogged(RestoreJobState state) {
-        return state == RestoreJobState.DOWNLOAD || state == RestoreJobState.DOWNLOADING
-                || state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING;
+    // A DOWNLOAD journal that logDownloadJournal() has skipped has not been logged: nothing has been downloaded, and
+    // the followers have the job in an earlier state.
+    private boolean isAfterDownloadLogged() {
+        return (state == RestoreJobState.DOWNLOAD || state == RestoreJobState.DOWNLOADING
+                || state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING) && !isDownloadJournalSkipped;
     }
 
     private String getRestoreObjs() {
@@ -2949,7 +2991,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
         }
 
-        if (isAfterDownloadLogged(state)) {
+        if (isAfterDownloadLogged()) {
             Database db = env.getInternalCatalog().getDbNullable(dbId);
             if (db != null) {
                 taintOverwrittenPartitions(db);

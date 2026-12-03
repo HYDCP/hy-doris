@@ -240,7 +240,8 @@ public class CloudRestoreJob extends RestoreJob {
     public void waitingAllSnapshotsFinished() {
         snapshotFinishedTime = System.currentTimeMillis();
         state = RestoreJobState.DOWNLOAD;
-        logDownloadJournal();
+        // a cloud restore does not clear the taint of the partitions it downloads
+        logDownloadJournal(false);
         LOG.info("finished making snapshots. {}", this);
     }
 

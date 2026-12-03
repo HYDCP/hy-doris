@@ -33,6 +33,7 @@ import org.apache.doris.catalog.OdbcTable;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionStateToken;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
@@ -96,6 +97,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1219,6 +1221,114 @@ public class RestoreJobTest {
         Assert.assertNull(db.getTableNullable(expectedRestoreTbl.getId()));
         Assert.assertNull(db.getTableNullable(restoredView.getId()));
         Assert.assertSame(restoredOdbcTable, db.getTableNullable(restoredOdbcTable.getId()));
+    }
+
+    // test_tbl exists locally, and the job overwrites its partition, which is tainted if tainted is true
+    private Partition prepareDownloadOfOverwrittenPartition(boolean tainted) {
+        OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
+        Partition localPart = localTbl.getPartitions().iterator().next();
+        putFileMappingOfFirstReplica(localTbl);
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo
+                = Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(localTbl.getId(), localPart.getId(), localPart.getVisibleVersion());
+        if (tainted) {
+            PartitionStateToken.taint(localPart);
+        }
+        return localPart;
+    }
+
+    private boolean canWriteLockTable(Table table) throws InterruptedException {
+        AtomicBoolean locked = new AtomicBoolean(false);
+        Thread session = new Thread(() -> {
+            if (table.tryWriteLock(10, TimeUnit.MILLISECONDS)) {
+                table.writeUnlock();
+                locked.set(true);
+            }
+        });
+        session.start();
+        session.join();
+        return locked.get();
+    }
+
+    @Test
+    public void testDownloadJournalKeepsTableWriteLockedFromTaintClearUntilWritten() throws Exception {
+        prepareDownloadOfRestoredTable();
+        Partition localPart = prepareDownloadOfOverwrittenPartition(true);
+        OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
+
+        // Like the EditLog: the journal has its place in the log once it is queued, then the flusher serializes it,
+        // which is what a follower replays, and writes it. An operation that taints the partition write locks the
+        // table and logs under it: it must not be able to log between the clear and the DOWNLOAD journal.
+        List<Writable> journals = Lists.newArrayList();
+        List<RestoreJob> replayedJobs = Lists.newArrayList();
+        List<Boolean> couldWriteLockWhileWritten = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                result = new Delegate() {
+                    public void logRestoreJob(Writable journal, Runnable afterQueued) throws Exception {
+                        journals.add(journal);
+                        afterQueued.run();
+                        replayedJobs.add(readDownloadJournal(journal));
+                        couldWriteLockWhileWritten.add(canWriteLockTable(localTbl));
+                    }
+                };
+            }
+        };
+
+        job.waitingAllSnapshotsFinished();
+        Assert.assertTrue(job.getStatus().ok());
+        Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, job.getState());
+        // a job with a taint to clear leaves its journal to the flusher, so the journal is serialized after the clear
+        Assert.assertEquals(1, journals.size());
+        Assert.assertSame(job, journals.get(0));
+        Assert.assertEquals(Lists.newArrayList(false), couldWriteLockWhileWritten);
+        Assert.assertTrue(canWriteLockTable(localTbl));
+        Assert.assertFalse(PartitionStateToken.isTainted(localPart));
+
+        RestoreJob replayedJob = replayedJobs.get(0);
+        Assert.assertEquals(Sets.newHashSet(localPart.getId()),
+                Deencapsulation.getField(replayedJob, "taintClearedPartitionIds"));
+        // a follower replays the operation that tainted the partition, then the DOWNLOAD journal
+        PartitionStateToken.taint(localPart);
+        replayedJob.replayClearTaintOfDownloadedPartitions(db);
+        Assert.assertFalse(PartitionStateToken.isTainted(localPart));
+    }
+
+    @Test
+    public void testSkippedDownloadJournalClearsNoTaint() throws Exception {
+        prepareDownloadOfRestoredTable();
+        View restoredView = prepareDownloadOfRestoredView();
+        Partition localPart = prepareDownloadOfOverwrittenPartition(true);
+        List<Writable> journals = logDownloadJournals();
+
+        db.unregisterTable(restoredView.getName());
+        job.waitingAllSnapshotsFinished();
+        Assert.assertEquals(Status.ErrCode.NOT_FOUND, job.getStatus().getErrCode());
+        Assert.assertTrue(journals.isEmpty());
+        // no FE replays a clear, so the master keeps the taint too
+        Assert.assertTrue(PartitionStateToken.isTainted(localPart));
+        Set<Long> taintClearedPartitionIds = Deencapsulation.getField(job, "taintClearedPartitionIds");
+        Assert.assertTrue(taintClearedPartitionIds.isEmpty());
+    }
+
+    @Test
+    public void testCancelAfterSkippedDownloadJournalTaintsNoPartition() throws Exception {
+        prepareDownloadOfRestoredTable();
+        View restoredView = prepareDownloadOfRestoredView();
+        Partition localPart = prepareDownloadOfOverwrittenPartition(false);
+        List<Writable> journals = logDownloadJournals();
+        logCancelledJob();
+
+        db.unregisterTable(restoredView.getName());
+        job.waitingAllSnapshotsFinished();
+        Assert.assertEquals(Status.ErrCode.NOT_FOUND, job.getStatus().getErrCode());
+        Assert.assertTrue(journals.isEmpty());
+
+        // Nothing has been downloaded, and the followers replay the cancel of a job that has not logged DOWNLOAD,
+        // which taints nothing: so does the master.
+        Assert.assertTrue(job.cancel().ok());
+        Assert.assertFalse(PartitionStateToken.isTainted(localPart));
     }
 
     @Test
