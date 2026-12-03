@@ -267,6 +267,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // clearTaintOfDownloadedPartitions. Persisted with that log: its replay clears these partitions only.
     @SerializedName("ctp")
     private Set<Long> taintClearedPartitionIds = Sets.newHashSet();
+    // The tablets whose logical digests jobInfo keeps after releaseJobInfoDigests(), null if it has not been called.
+    // Not persisted: the DOWNLOAD state change carries it for the replay to release the same digests. A restart
+    // redoes the job from PENDING, with the job info of the creation journal.
+    private Set<Long> keptLogicalDigestTablets;
 
     // The ids of the staging partitions of an atomic restore whose data is loaded from a local source (kept or
     // incrementally appended partitions): the tablet scheduler must not repair their replicas by clone while the job
@@ -813,6 +817,122 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     @Override
     public synchronized void replayCancel() {
         cancelInternal(true /* is replay */);
+    }
+
+    // Whether the job writes OP_RESTORE_JOB_STATE instead of the whole job when it enters DOWNLOAD and COMMIT.
+    private boolean isStateJournalEnabled() {
+        // CloudRestoreJob has its own persisted fields and its own DOWNLOAD journal, it keeps writing the whole job.
+        return Config.enable_restore_job_state_journal && !Config.isCloudMode();
+    }
+
+    // The journal of the DOWNLOAD or COMMIT state the job has just entered, with only what changed since the
+    // previous journal of the job.
+    private RestoreJobStateChange newStateChange() {
+        // Same as AbstractJob.write, in the same order
+        Map<Long, String> savedTaskErrMsg = Maps.newLinkedHashMap();
+        taskErrMsg.entrySet().stream().limit(3).forEach(e -> savedTaskErrMsg.put(e.getKey(), e.getValue()));
+
+        RestoreJobStateChange stateChange = new RestoreJobStateChange(dbId, label, state, jobId, metaPreparedTime,
+                snapshotFinishedTime, downloadFinishedTime, savedTaskErrMsg);
+        // These are the objects of the job, not copies, so the journal carries the same objects as the whole job,
+        // as they are when it is serialized.
+        if (state == RestoreJobState.DOWNLOAD) {
+            // Everything checkAndPrepareMeta, the reuse decision and the snapshot tasks produced. jobInfo is not
+            // included: they only release digests of it, which the replay releases the same way.
+            stateChange.backupMeta = backupMeta;
+            stateChange.fileMapping = fileMapping;
+            stateChange.restoredPartitions = restoredPartitions;
+            stateChange.restoredTbls = restoredTbls;
+            stateChange.restoredResources = restoredResources;
+            stateChange.restoredVersionInfo = restoredVersionInfo;
+            stateChange.snapshotInfos = snapshotInfos;
+            stateChange.reuseShadowStats = reuseShadowStats;
+            stateChange.downloadStats = downloadStats;
+            stateChange.reuseResult = reuseResult;
+            // filled right before the journal left to the flusher is logged, see clearTaintOfDownloadedPartitions
+            stateChange.taintClearedPartitionIds = taintClearedPartitionIds;
+            stateChange.keptLogicalDigestTablets = keptLogicalDigestTablets;
+        } else {
+            // Between DOWNLOAD and COMMIT, backupMeta is dropped, the manifest roots of jobInfo are released, which
+            // the replay does as well, and the result of the download is fixed.
+            Preconditions.checkState(state == RestoreJobState.COMMIT, state);
+            stateChange.manifestCheck = manifestCheck;
+            stateChange.downloadStats = downloadStats;
+        }
+        return stateChange;
+    }
+
+    // Log the COMMIT state the job has just entered. The DOWNLOAD state is logged in logDownloadJournal().
+    private void logCommitJournal() {
+        Preconditions.checkState(state == RestoreJobState.COMMIT, state);
+        if (isStateJournalEnabled()) {
+            env.getEditLog().logRestoreJobStateChange(newStateChange());
+        } else {
+            env.getEditLog().logRestoreJob(this);
+        }
+    }
+
+    // Releases the digests of jobInfo that are no longer needed, and records it for the DOWNLOAD state change.
+    @VisibleForTesting
+    void releaseJobInfoDigests(Set<Long> keepLogicalDigestTablets) {
+        jobInfo.releaseDigests(keepLogicalDigestTablets);
+        // Releasing with one set and then another keeps the logical digests of the tablets in both.
+        if (keptLogicalDigestTablets == null) {
+            keptLogicalDigestTablets = Sets.newHashSet(keepLogicalDigestTablets);
+        } else {
+            keptLogicalDigestTablets.retainAll(keepLogicalDigestTablets);
+        }
+    }
+
+    /**
+     * Apply the journal of entering the DOWNLOAD or COMMIT state to this job, which is in the state of
+     * its previous journal. This leaves the job the same as replaying an OP_RESTORE_JOB written at the
+     * same point, except that the job is not replaced, so restoredTbls and restoredPartitions stay the
+     * objects that replayCheckAndPrepareMeta has put into the catalog.
+     */
+    public synchronized void replayStateChange(RestoreJobStateChange stateChange) {
+        Preconditions.checkState(label.equals(stateChange.label), "%s, %s", stateChange, this);
+        if (stateChange.state == RestoreJobState.DOWNLOAD) {
+            Preconditions.checkState(state == RestoreJobState.PENDING, "%s, %s", stateChange, this);
+        } else {
+            Preconditions.checkState(stateChange.state == RestoreJobState.COMMIT, "%s, %s", stateChange, this);
+            Preconditions.checkState(state == RestoreJobState.DOWNLOAD, "%s, %s", stateChange, this);
+        }
+
+        // First: the job id, set in checkAndPrepareMeta, is how the backup handler keeps the job, see
+        // setLocalSourceStagingPartitions.
+        jobId = stateChange.jobId;
+        metaPreparedTime = stateChange.metaPreparedTime;
+        snapshotFinishedTime = stateChange.snapshotFinishedTime;
+        downloadFinishedTime = stateChange.downloadFinishedTime;
+        taskErrMsg = stateChange.taskErrMsg;
+        state = stateChange.state;
+
+        if (stateChange.state == RestoreJobState.DOWNLOAD) {
+            backupMeta = stateChange.backupMeta;
+            fileMapping = stateChange.fileMapping;
+            restoredPartitions = stateChange.restoredPartitions;
+            restoredTbls = stateChange.restoredTbls;
+            restoredResources = stateChange.restoredResources;
+            restoredVersionInfo = stateChange.restoredVersionInfo;
+            snapshotInfos = stateChange.snapshotInfos;
+            reuseShadowStats = stateChange.reuseShadowStats;
+            downloadStats = stateChange.downloadStats;
+            reuseResult = stateChange.reuseResult;
+            taintClearedPartitionIds = stateChange.taintClearedPartitionIds;
+            if (stateChange.keptLogicalDigestTablets != null) {
+                jobInfo.releaseDigests(stateChange.keptLogicalDigestTablets);
+            }
+            // Like gsonPostProcess of a job that is not done, which a replaced job would have run.
+            setLocalSourceStagingPartitions(computeLocalSourceStagingPartitions(reuseResult));
+        } else {
+            backupMeta = null;
+            jobInfo.releaseManifestRoots();
+            manifestCheck = stateChange.manifestCheck;
+            downloadStats = stateChange.downloadStats;
+        }
+
+        replayRun();
     }
 
     @Override
@@ -2255,10 +2375,18 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      *
      * If a restored object has been dropped, the journal is not logged and the status tells run() to cancel the job.
      * No taint is cleared then.
+     *
+     * With enable_restore_job_state_journal, the journal is the state change of the job instead of the job, see
+     * newStateChange(). It carries the same objects, so all of the above applies to it in the same way.
      */
     protected void logDownloadJournal(boolean clearsTaint) {
         logDownloadJournalUnlessDropped(clearsTaint);
         isDownloadJournalSkipped = !status.ok();
+    }
+
+    // The DOWNLOAD journal: the state change if stateJournal, see isStateJournalEnabled(), otherwise the whole job.
+    private Writable newDownloadJournal(boolean stateJournal) {
+        return stateJournal ? newStateChange() : this;
     }
 
     private void logDownloadJournalUnlessDropped(boolean clearsTaint) {
@@ -2270,6 +2398,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             status = new Status(ErrCode.NOT_FOUND, "database " + dbId + " has been dropped");
             return;
         }
+        // Decided once, the config may be changed in the meantime.
+        boolean stateJournal = isStateJournalEnabled();
 
         int preSerializeNum = clearsTaint && !getTablesToClearTaint(db).isEmpty()
                 ? 0 : MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM;
@@ -2293,14 +2423,18 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // Null if another thread has changed a restored object in the middle of the serialization, like
             // ReportHandler deleting a replica from the list that is being written. It takes the write lock of the
             // table, so the job is serialized again, as if the serialization had completed with outdated bytes.
-            SerializedJournalEntity journal = SerializedJournalEntity.serialize(OperationType.OP_RESTORE_JOB, this);
-            if (journal != null && logDownloadJournalIfUnchanged(db, journal, tables, writeLockCounts, false)) {
+            SerializedJournalEntity journal = SerializedJournalEntity.serialize(
+                    stateJournal ? OperationType.OP_RESTORE_JOB_STATE : OperationType.OP_RESTORE_JOB,
+                    newDownloadJournal(stateJournal));
+            if (journal != null
+                    && logDownloadJournalIfUnchanged(db, stateJournal, journal, tables, writeLockCounts, false)) {
                 return;
             }
             LOG.info("the DOWNLOAD journal is outdated or failed to be serialized, times: {}. {}", i + 1, this);
         }
 
-        boolean logged = logDownloadJournalIfUnchanged(db, this, null, null, clearsTaint);
+        boolean logged = logDownloadJournalIfUnchanged(db, stateJournal, newDownloadJournal(stateJournal), null, null,
+                clearsTaint);
         Preconditions.checkState(logged, "the DOWNLOAD journal serialized by the flusher can not be outdated");
     }
 
@@ -2382,18 +2516,18 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     /**
      * Logs the DOWNLOAD journal unless a table it carries has been written since serializedTables and
-     * writeLockCounts were taken, which was before the journal was serialized. They are null if the journal is the
-     * job itself, to be serialized by the flusher.
+     * writeLockCounts were taken, which was before the journal was serialized. They are null if the journal is not
+     * serialized yet, see newDownloadJournal(), and is left to the flusher. stateJournal tells which journal it is.
      *
-     * If clearsTaint, which needs the journal to be the job itself, the tables that have a tainted partition to
+     * If clearsTaint, which needs the journal not to be serialized yet, the tables that have a tainted partition to
      * download are write locked instead of read locked, and their taint is cleared right before the journal is
      * logged, see clearTaintOfDownloadedPartitions().
      *
      * Returns false if the journal is outdated. Returns true if it has been logged, or if a restored object has
      * been dropped, which is told by the status.
      */
-    private boolean logDownloadJournalIfUnchanged(Database db, Writable journal, List<Table> serializedTables,
-            List<Long> writeLockCounts, boolean clearsTaint) {
+    private boolean logDownloadJournalIfUnchanged(Database db, boolean stateJournal, Writable journal,
+            List<Table> serializedTables, List<Long> writeLockCounts, boolean clearsTaint) {
         Preconditions.checkState(!clearsTaint || serializedTables == null, "a taint is cleared with the job only");
         List<Table> lockedTables = Lists.newArrayList();
         Set<Table> writeLockedTables = Sets.newIdentityHashSet();
@@ -2459,7 +2593,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
             // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal(), and
             // so do the write locks of the tables whose taint has been cleared, which only such a journal has.
-            env.getEditLog().logRestoreJob(journal, serializedTables != null ? unlock : () -> { });
+            Runnable afterQueued = serializedTables != null ? unlock : () -> { };
+            if (stateJournal) {
+                env.getEditLog().logRestoreJobStateChange(journal, afterQueued);
+            } else {
+                env.getEditLog().logRestoreJob(journal, afterQueued);
+            }
             return true;
         } finally {
             unlock.run();
@@ -2883,7 +3022,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // job info in the edit log below) do not need to carry them.
             jobInfo.releaseManifestRoots();
 
-            env.getEditLog().logRestoreJob(this);
+            logCommitJournal();
             LOG.info("finished to download, manifest check: {}. {}", manifestCheck, this);
         }
 
@@ -3368,7 +3507,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
             }
         }
-        jobInfo.releaseDigests(keep);
+        releaseJobInfoDigests(keep);
     }
 
     private void clearReuseWorkingState() {
@@ -3485,7 +3624,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
             }
             reuseResult = result;
-            jobInfo.releaseDigests(Collections.emptySet());
+            releaseJobInfoDigests(Collections.emptySet());
             LOG.info("restore reuse: the backup has {} tablets, more than restore_reuse_max_tablets {}, download all. "
                     + "job: {}", tooManyTablets, Config.restore_reuse_max_tablets, jobId);
             return keys;
