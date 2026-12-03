@@ -506,8 +506,8 @@ public class RestoreManifestTest {
         Assertions.assertEquals(RestoreJob.RestoreJobState.DOWNLOADING, other.getState());
         Assertions.assertTrue(other.getStatus().ok());
 
-        // a late report after the job is done changes nothing
-        Assertions.assertFalse(job.finishTabletDownloadTask(task,
+        // a late report after the job is done changes nothing, and is removed from AgentTaskQueue
+        Assertions.assertTrue(job.finishTabletDownloadTask(task,
                 downloadFailed(TStatusCode.INTERNAL_ERROR, errMsg)));
         Assertions.assertEquals(RestoreJob.RestoreJobState.CANCELLED, job.getState());
     }
