@@ -65,6 +65,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentBoundedBatchTask;
 import org.apache.doris.task.AgentTask;
 import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.DirMoveTask;
@@ -2156,6 +2157,33 @@ public class RestoreReuseTest {
         Assertions.assertTrue(job.finishRestoreDigestTask(new RestoreDigestTask(CatalogMocker.BACKEND1_ID, 1,
                 job.getJobId(), db.getId(), tbl2.getId(), p1().getId(), tbl2.getId(), tabletOf(p1()), 1, V1, 0),
                 okReport(ROOT_P1, SIG, 1)));
+    }
+
+    // The digest batch is kept by the job like the other batches of a restore, so that a cancel stops it and no
+    // digest task is registered to AgentTaskQueue after the job is cancelled.
+    @Test
+    public void testCancelWhileVerifyingStopsTheDigestBatch() {
+        List<AgentBatchTask> batches = Lists.newArrayList();
+        mockedExecutor.when(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class)))
+                .thenAnswer(inv -> {
+                    AgentBatchTask batch = inv.getArgument(0);
+                    batches.add(batch);
+                    submitted.addAll(batch.getAllTasks());
+                    return true;
+                });
+        RestoreJob job = prepareJob("full");
+        batches.clear();
+        toVerifying(job);
+        Assertions.assertFalse(newDigestTasks().isEmpty());
+        Assertions.assertEquals(1, batches.size());
+        AgentBoundedBatchTask digestBatch = (AgentBoundedBatchTask) batches.get(0);
+        List<AgentBoundedBatchTask> submittedBatchTasks = Deencapsulation.getField(job, "submittedBatchTasks");
+        Assertions.assertTrue(submittedBatchTasks.contains(digestBatch));
+
+        Assertions.assertTrue(job.cancel().ok());
+        Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+        Assertions.assertTrue((boolean) Deencapsulation.getField(digestBatch, "cancelled"));
+        Assertions.assertTrue(submittedBatchTasks.isEmpty());
     }
 
     @Test
