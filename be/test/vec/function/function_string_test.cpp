@@ -24,6 +24,9 @@
 #include "function_test_util.h"
 #include "gutil/integral_types.h"
 #include "util/encryption_util.h"
+#include "vec/columns/column_const.h"
+#include "vec/columns/column_string.h"
+#include "vec/columns/columns_number.h"
 #include "vec/core/field.h"
 #include "vec/core/types.h"
 #include "vec/data_types/data_type_number.h"
@@ -3445,6 +3448,70 @@ TEST(function_string_test, function_xpath_string_test) {
             {{Null(), Null()}, Null()}};
 
     check_function_all_arg_comb<DataTypeString, true>(func_name, input_types, data_set);
+}
+
+namespace {
+// sha2's digest length decides the algorithm for the whole block, so it must be a constant column.
+Status execute_sha2(ColumnPtr str_col, ColumnPtr len_col, size_t rows, ColumnPtr* result) {
+    ColumnsWithTypeAndName args {{str_col, std::make_shared<DataTypeString>(), "str"},
+                                 {len_col, std::make_shared<DataTypeInt32>(), "len"}};
+    auto return_type = std::make_shared<DataTypeString>();
+    auto func = SimpleFunctionFactory::instance().get_function("sha2", args, return_type);
+    EXPECT_TRUE(func != nullptr);
+    Block block(args);
+    block.insert({nullptr, return_type, "result"});
+    RETURN_IF_ERROR(func->execute(nullptr, block, {0, 1}, 2, rows));
+    *result = block.get_by_position(2).column->convert_to_full_column_if_const();
+    EXPECT_EQ(rows, (*result)->size());
+    return Status::OK();
+}
+
+ColumnPtr sha2_str_column(size_t rows) {
+    auto col = ColumnString::create();
+    for (size_t i = 0; i < rows; ++i) {
+        col->insert_data("abc", 3);
+    }
+    return col;
+}
+
+ColumnPtr sha2_len_column(const std::vector<int32_t>& lens) {
+    auto col = ColumnInt32::create();
+    for (auto len : lens) {
+        col->insert_value(len);
+    }
+    return col;
+}
+} // namespace
+
+TEST(function_string_test, function_sha2_constant_length) {
+    const std::string sha512_abc =
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c"
+            "23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+    const size_t rows = 3;
+    ColumnPtr const_str = ColumnConst::create(sha2_str_column(1), rows);
+    ColumnPtr const_len = ColumnConst::create(sha2_len_column({512}), rows);
+
+    for (const auto& str_col : {const_str, sha2_str_column(rows)}) {
+        ColumnPtr result;
+        ASSERT_TRUE(execute_sha2(str_col, const_len, rows, &result).ok());
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(sha512_abc, result->get_data_at(i).to_string());
+        }
+    }
+}
+
+TEST(function_string_test, function_sha2_non_constant_length) {
+    const size_t rows = 2;
+    ColumnPtr const_str = ColumnConst::create(sha2_str_column(1), rows);
+    // mixed lengths would otherwise all be hashed with the length of row 0
+    for (const auto& lens : {std::vector<int32_t> {256, 512}, std::vector<int32_t> {256, 256}}) {
+        for (const auto& str_col : {const_str, sha2_str_column(rows)}) {
+            ColumnPtr result;
+            auto st = execute_sha2(str_col, sha2_len_column(lens), rows, &result);
+            EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+            EXPECT_NE(st.to_string().find("must be constant"), std::string::npos) << st;
+        }
+    }
 }
 
 } // namespace doris::vectorized
