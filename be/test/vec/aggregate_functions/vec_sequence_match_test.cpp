@@ -19,12 +19,18 @@
 #include <gtest/gtest-test-part.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
+#include "common/exception.h"
 #include "gtest/gtest_pred_impl.h"
+#include "util/defer_op.h"
 #include "vec/aggregate_functions/aggregate_function.h"
+#include "vec/aggregate_functions/aggregate_function_sequence_match.h"
 #include "vec/aggregate_functions/aggregate_function_simple_factory.h"
 #include "vec/columns/column_string.h"
 #include "vec/columns/column_vector.h"
+#include "vec/columns/columns_number.h"
 #include "vec/common/string_buffer.hpp"
 #include "vec/core/types.h"
 #include "vec/data_types/data_type_date_time.h"
@@ -62,6 +68,65 @@ public:
     }
 
     void TearDown() {}
+
+    // Adds one row per event, row i only satisfying event i + 1, then returns the result. A pattern
+    // that BE cannot parse must throw from add() instead of matching the prefix parsed so far.
+    template <typename ResultColumn>
+    typename ResultColumn::value_type add_and_get_result(const std::string& function_name,
+                                                         const std::string& pattern,
+                                                         size_t event_count) {
+        AggregateFunctionSimpleFactory factory = AggregateFunctionSimpleFactory::instance();
+        DataTypes data_types = {std::make_shared<DataTypeString>(),
+                                std::make_shared<DataTypeDateTime>()};
+        for (size_t i = 0; i < event_count; ++i) {
+            data_types.push_back(std::make_shared<DataTypeUInt8>());
+        }
+        auto agg_function = factory.get(function_name, data_types, false, -1);
+        EXPECT_NE(agg_function, nullptr);
+
+        auto column_pattern = ColumnString::create();
+        auto column_timestamp = ColumnVector<Int64>::create();
+        std::vector<ColumnUInt8::MutablePtr> event_columns(event_count);
+        for (size_t i = 0; i < event_count; ++i) {
+            event_columns[i] = ColumnUInt8::create();
+        }
+        for (size_t row = 0; row < event_count; ++row) {
+            column_pattern->insert_data(pattern.data(), pattern.size());
+            VecDateTimeValue time_value;
+            time_value.unchecked_set_time(2022, 11, 2, 0, 0, row);
+            column_timestamp->insert_data((char*)&time_value, 0);
+            for (size_t i = 0; i < event_count; ++i) {
+                event_columns[i]->insert(i == row ? 1 : 0);
+            }
+        }
+        std::vector<const IColumn*> columns = {column_pattern.get(), column_timestamp.get()};
+        for (const auto& column_event : event_columns) {
+            columns.push_back(column_event.get());
+        }
+
+        std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
+        AggregateDataPtr place = memory.get();
+        agg_function->create(place);
+        Defer defer {[&]() { agg_function->destroy(place); }};
+        for (size_t row = 0; row < event_count; ++row) {
+            agg_function->add(place, columns.data(), row, nullptr);
+        }
+        ResultColumn column_result;
+        agg_function->insert_result_into(place, column_result);
+        return column_result.get_data()[0];
+    }
+
+    template <typename ResultColumn>
+    void expect_invalid_pattern(const std::string& function_name, const std::string& pattern,
+                                size_t event_count, const std::string& error) {
+        try {
+            add_and_get_result<ResultColumn>(function_name, pattern, event_count);
+            FAIL() << function_name << " accepted pattern " << pattern;
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::INVALID_ARGUMENT) << e.to_string();
+            EXPECT_NE(e.to_string().find(error), std::string::npos) << e.to_string();
+        }
+    }
 };
 
 TEST_F(VSequenceMatchTest, testMatchEmpty) {
@@ -120,6 +185,33 @@ TEST_F(VSequenceMatchTest, testCountEmpty) {
 
     agg_function_sequence_count->destroy(place);
     agg_function_sequence_count->destroy(place2);
+}
+
+TEST_F(VSequenceMatchTest, testMatchInvalidEventNumber) {
+    EXPECT_EQ(add_and_get_result<ColumnUInt8>("sequence_match", "(?1)(?2)", 2), 1);
+    EXPECT_EQ(add_and_get_result<ColumnUInt8>("sequence_match", "(?32)", MAX_EVENTS), 1);
+    // the valid prefix (?1) matches, so a parser that stops at (?3) would return true
+    expect_invalid_pattern<ColumnUInt8>("sequence_match", "(?1)(?3)", 2,
+                                        "Event number 3 is out of range");
+    expect_invalid_pattern<ColumnUInt8>("sequence_match", "(?1)(?0)", 2,
+                                        "Event number 0 is out of range");
+    expect_invalid_pattern<ColumnUInt8>("sequence_match", "(?33)", MAX_EVENTS,
+                                        "Event number 33 is out of range");
+    expect_invalid_pattern<ColumnUInt8>("sequence_match", "(?1)(?", 2, "Could not parse number");
+    expect_invalid_pattern<ColumnUInt8>("sequence_match", "(?1)x", 2,
+                                        "Could not parse pattern, unexpected starting symbol");
+}
+
+TEST_F(VSequenceMatchTest, testCountInvalidEventNumber) {
+    EXPECT_EQ(add_and_get_result<ColumnInt64>("sequence_count", "(?1)(?2)", 2), 1);
+    EXPECT_EQ(add_and_get_result<ColumnInt64>("sequence_count", "(?32)", MAX_EVENTS), 1);
+    // the valid prefix (?1) is counted once, so a parser that stops at (?3) would return 1
+    expect_invalid_pattern<ColumnInt64>("sequence_count", "(?1)(?3)", 2,
+                                        "Event number 3 is out of range");
+    expect_invalid_pattern<ColumnInt64>("sequence_count", "(?1)(?0)", 2,
+                                        "Event number 0 is out of range");
+    expect_invalid_pattern<ColumnInt64>("sequence_count", "(?33)", MAX_EVENTS,
+                                        "Event number 33 is out of range");
 }
 
 TEST_F(VSequenceMatchTest, testMatchSerialize) {
