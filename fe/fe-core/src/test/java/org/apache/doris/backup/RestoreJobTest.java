@@ -186,6 +186,11 @@ public class RestoreJobTest {
                 minTimes = 0;
                 result = db;
 
+                // the cancel of a job gets the resource manager by Env.getCurrentEnv()
+                Env.getCurrentEnv();
+                minTimes = 0;
+                result = env;
+
                 Env.getCurrentEnvJournalVersion();
                 minTimes = 0;
                 result = FeConstants.meta_version;
@@ -722,7 +727,9 @@ public class RestoreJobTest {
         Assert.assertEquals(Lists.newArrayList(job.getJobId()), backupHandler.nudgedJobIds);
         Assert.assertEquals(RestoreJobState.FINISHED, job.getState());
 
-        Assert.assertFalse(job.finishDirMoveTask(moves.get(1), ok()));
+        // a duplicate report after the job is finished: a late task of a done job, removed from AgentTaskQueue,
+        // no nudge
+        Assert.assertTrue(job.finishDirMoveTask(moves.get(1), ok()));
         drainNudges();
         Assert.assertEquals(1, backupHandler.nudgedJobIds.size());
     }
