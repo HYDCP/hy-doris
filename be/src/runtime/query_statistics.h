@@ -65,6 +65,10 @@ public:
         _scan_bytes_from_remote_storage += scan_bytes_from_remote_storage;
     }
 
+    void add_hdfs_workload_scan_bytes(int64_t delta) {
+        _hdfs_workload_scan_bytes.fetch_add(delta, std::memory_order_relaxed);
+    }
+
     void add_returned_rows(int64_t num_rows) { returned_rows += num_rows; }
 
     void set_max_peak_memory_bytes(int64_t max_peak_memory_bytes) {
@@ -82,6 +86,9 @@ public:
 
     int64_t get_scan_rows() { return scan_rows; }
     int64_t get_scan_bytes() { return scan_bytes; }
+    int64_t get_hdfs_workload_scan_bytes() const {
+        return _hdfs_workload_scan_bytes.load(std::memory_order_relaxed);
+    }
     int64_t get_current_used_memory_bytes() { return current_used_memory_bytes; }
 
 private:
@@ -90,6 +97,8 @@ private:
     std::atomic<int64_t> cpu_nanos;
     std::atomic<int64_t> _scan_bytes_from_local_storage;
     std::atomic<int64_t> _scan_bytes_from_remote_storage;
+    // BE-local workload policy counter. The remote audit counter also includes other storage.
+    std::atomic<int64_t> _hdfs_workload_scan_bytes {0};
     // number rows returned by query.
     // only set once by result sink when closing.
     std::atomic<int64_t> returned_rows;

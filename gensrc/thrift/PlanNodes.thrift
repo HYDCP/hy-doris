@@ -482,6 +482,9 @@ struct TFileScanRangeParams {
     // Paimon predicate from FE, used for jni scanner
     // Set at ScanNode level to avoid redundant serialization in each split
     27: optional string paimon_predicate
+
+    // The scan is for a Hive or Paimon table. The BE counts only HDFS reads for this policy.
+    5001: optional bool track_hdfs_workload_scan_bytes
 }
 
 struct TFileRangeDesc {

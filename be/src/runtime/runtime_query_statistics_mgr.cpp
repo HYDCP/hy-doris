@@ -535,6 +535,14 @@ void RuntimeQueryStatisticsMgr::get_metric_map(
     metric_map.emplace(WorkloadMetricType::QUERY_TIME, std::to_string(query_time_ms));
     metric_map.emplace(WorkloadMetricType::SCAN_ROWS, std::to_string(ret_qs.get_scan_rows()));
     metric_map.emplace(WorkloadMetricType::SCAN_BYTES, std::to_string(ret_qs.get_scan_bytes()));
+    const auto hdfs_bytes = ret_qs.get_hdfs_workload_scan_bytes();
+    // An unsupported query must not match conditions such as "= 0" or "< 100".
+    if (hdfs_bytes > 0) {
+        metric_map.insert_or_assign(WorkloadMetricType::SCAN_BYTES_FROM_REMOTE_STORAGE,
+                                    std::to_string(hdfs_bytes));
+    } else {
+        metric_map.erase(WorkloadMetricType::SCAN_BYTES_FROM_REMOTE_STORAGE);
+    }
     metric_map.emplace(WorkloadMetricType::QUERY_MEMORY_BYTES,
                        std::to_string(ret_qs.get_current_used_memory_bytes()));
 }
