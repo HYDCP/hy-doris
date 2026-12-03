@@ -25,6 +25,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.backup.BackupJob;
 import org.apache.doris.backup.Repository;
 import org.apache.doris.backup.RestoreJob;
+import org.apache.doris.backup.RestoreJobStateChange;
 import org.apache.doris.binlog.AddPartitionRecord;
 import org.apache.doris.binlog.CreateTableRecord;
 import org.apache.doris.binlog.DropTableRecord;
@@ -482,6 +483,11 @@ public class EditLog {
                     RestoreJob job = (RestoreJob) journal.getData();
                     job.setEnv(env);
                     env.getBackupHandler().replayAddJob(job);
+                    break;
+                }
+                case OperationType.OP_RESTORE_JOB_STATE: {
+                    RestoreJobStateChange stateChange = (RestoreJobStateChange) journal.getData();
+                    env.getBackupHandler().replayRestoreJobStateChange(stateChange);
                     break;
                 }
                 case OperationType.OP_DROP_ROLLUP: {
@@ -1505,6 +1511,10 @@ public class EditLog {
      * This method blocks until the log is written and returns the logId.
      */
     public long logEditWithQueue(short op, Writable writable) {
+        return logEditWithQueue(op, writable, () -> { });
+    }
+
+    private long logEditWithQueue(short op, Writable writable, Runnable afterQueued) {
         EditLogItem req = new EditLogItem(op, writable);
         if (LOG.isDebugEnabled()) {
             LOG.debug("logEditWithQueue: op = {}, uid = {}", op, req.uid);
@@ -1522,6 +1532,8 @@ public class EditLog {
                 }
             }
         }
+        // The flusher writes the queue in order, so the place of this journal in the log is fixed from here on.
+        afterQueued.run();
         synchronized (req.lock) {
             while (!req.finished) {
                 try {
@@ -1536,7 +1548,10 @@ public class EditLog {
         return req.logId;
     }
 
-    private synchronized long logEditDirectly(short op, Writable writable) {
+    private synchronized long logEditDirectly(short op, Writable writable, Runnable afterQueued) {
+        // Journals are written here one at a time, in the order the threads get the lock of this EditLog, so the
+        // place of this journal in the log is fixed from here on, before it is written.
+        afterQueued.run();
         long logId = -1;
         try {
             logId = journal.write(op, writable);
@@ -1567,6 +1582,18 @@ public class EditLog {
      * Write an operation to the edit log. Do not sync to persistent store yet.
      */
     private long logEdit(short op, Writable writable) {
+        return logEdit(op, writable, () -> { });
+    }
+
+    /**
+     * Writes an operation to the edit log, and runs afterQueued as soon as the place of the journal in the log is
+     * fixed, before it is written. With enable_batch_editlog that is when the journal is queued for the flusher;
+     * otherwise it is when the thread has got the lock of this EditLog to write the journal itself.
+     *
+     * A caller that has to order its journal with the journals of other threads holds the lock that does so until
+     * afterQueued, and releases it there instead of holding it until the journal is written.
+     */
+    private long logEdit(short op, Writable writable, Runnable afterQueued) {
         if (this.getNumEditStreams() == 0) {
             LOG.error("Fatal Error : no editLog stream", new Exception());
             throw new Error("Fatal Error : no editLog stream");
@@ -1589,9 +1616,9 @@ public class EditLog {
         }
         long logId = -1;
         if (Config.enable_batch_editlog && op != OperationType.OP_TIMESTAMP) {
-            logId = logEditWithQueue(op, writable);
+            logId = logEditWithQueue(op, writable, afterQueued);
         } else {
-            logId = logEditDirectly(op, writable);
+            logId = logEditDirectly(op, writable, afterQueued);
         }
 
         // update statistics
@@ -1936,6 +1963,23 @@ public class EditLog {
 
     public void logRestoreJob(RestoreJob job) {
         logEdit(OperationType.OP_RESTORE_JOB, job);
+    }
+
+    /**
+     * Logs a state change of a restore job. Like the whole job, it is serialized when the journal is written, after
+     * it has got its place in the log.
+     */
+    public void logRestoreJobStateChange(RestoreJobStateChange stateChange) {
+        logEdit(OperationType.OP_RESTORE_JOB_STATE, stateChange);
+    }
+
+    /**
+     * Logs a state change of a restore job whose journal has to be ordered with the journals of other threads, see
+     * {@link RestoreJob#logDownloadStateChange}. afterQueued runs once the journal has its place in the log, see
+     * {@link #logEdit(short, Writable, Runnable)}; the caller releases its locks there.
+     */
+    public void logRestoreJobStateChange(RestoreJobStateChange stateChange, Runnable afterQueued) {
+        logEdit(OperationType.OP_RESTORE_JOB_STATE, stateChange, afterQueued);
     }
 
     public void logUpdateUserProperty(UserPropertyInfo propertyInfo) {

@@ -23,6 +23,7 @@ import org.apache.doris.analysis.CreateResourceStmt;
 import org.apache.doris.analysis.DropResourceStmt;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.EditLog;
@@ -148,5 +149,23 @@ public class ResourceMgrTest {
         Assert.assertEquals(0, mgr.getResourceNum());
         DropResourceStmt stmt = new DropResourceStmt(false, s3ResName);
         mgr.dropResource(stmt);
+    }
+
+    @Test
+    public void testDropResourceIfSameKeepsResourceCreatedWithSameName() throws DdlException {
+        // like a resource restored by a restore job that is cancelled later
+        ResourceMgr mgr = new ResourceMgr();
+        OdbcCatalogResource restored = new OdbcCatalogResource("odbc_res");
+        Assert.assertTrue(mgr.createResource(restored, false));
+
+        // DROP RESOURCE, then CREATE RESOURCE with the same name
+        mgr.dropResourceIfSame(restored);
+        Assert.assertNull(mgr.getResource("odbc_res"));
+        OdbcCatalogResource created = new OdbcCatalogResource("odbc_res");
+        Deencapsulation.setField(created, "id", 10002L);
+        Assert.assertTrue(mgr.createResource(created, false));
+
+        mgr.dropResourceIfSame(restored);
+        Assert.assertSame(created, mgr.getResource("odbc_res"));
     }
 }

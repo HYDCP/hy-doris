@@ -114,6 +114,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -215,6 +216,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     private boolean isCleanPartitions = false;
     // Whether to restore the data into a temp table, and then replace the origin one.
     protected boolean isAtomicRestore = false;
+
+    // Whether the master has not logged the DOWNLOAD state change because a restored object has been dropped, and the
+    // job is to be cancelled in state DOWNLOAD. Not persisted: the state of a job that is replayed or loaded from an
+    // image is the state of a journal that has been logged.
+    private boolean isDownloadJournalSkipped = false;
     // Whether to restore the table by replacing the exists but conflicted table.
     protected boolean isForceReplace = false;
 
@@ -400,6 +406,137 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     @Override
     public synchronized void replayCancel() {
         cancelInternal(true /* is replay */);
+    }
+
+    // Whether the job writes OP_RESTORE_JOB_STATE instead of the whole job when it enters DOWNLOAD and COMMIT.
+    private boolean isStateJournalEnabled() {
+        // CloudRestoreJob has its own persisted fields and its own DOWNLOAD journal, it keeps writing the whole job.
+        return Config.enable_restore_job_state_journal && !Config.isCloudMode();
+    }
+
+    // The journal of the DOWNLOAD or COMMIT state the job has just entered, with only what changed since the
+    // previous journal of the job.
+    private RestoreJobStateChange newStateChange() {
+        // Same as AbstractJob.write, in the same order
+        Map<Long, String> savedTaskErrMsg = Maps.newLinkedHashMap();
+        taskErrMsg.entrySet().stream().limit(3).forEach(e -> savedTaskErrMsg.put(e.getKey(), e.getValue()));
+
+        RestoreJobStateChange stateChange = new RestoreJobStateChange(dbId, label, state, jobId, metaPreparedTime,
+                snapshotFinishedTime, downloadFinishedTime, savedTaskErrMsg);
+        if (state == RestoreJobState.DOWNLOAD) {
+            // Everything checkAndPrepareMeta and the snapshot tasks produced. jobInfo is not included,
+            // because it is not modified before the job is done. These are the objects of the job, not copies, so
+            // the journal carries the same catalog objects as the whole job.
+            stateChange.backupMeta = backupMeta;
+            stateChange.fileMapping = fileMapping;
+            stateChange.restoredPartitions = restoredPartitions;
+            stateChange.restoredTbls = restoredTbls;
+            stateChange.restoredResources = restoredResources;
+            stateChange.restoredVersionInfo = restoredVersionInfo;
+            stateChange.snapshotInfos = snapshotInfos;
+        } else {
+            // Nothing persisted is modified between DOWNLOAD and COMMIT, except that backupMeta is dropped.
+            Preconditions.checkState(state == RestoreJobState.COMMIT, state);
+        }
+        return stateChange;
+    }
+
+    /**
+     * Logs the job entering DOWNLOAD as OP_RESTORE_JOB_STATE.
+     *
+     * The journal carries objects that have been in the catalog of the master since allReplicasCreated(), which is
+     * not logged: restoredTbls, and restoredPartitions inside tables that existed before. An FE that replays the
+     * journal registers them as they are in the journal, and has skipped every journal about them that comes
+     * earlier, because it did not know them yet. So an object that has been dropped must not be in the journal, or
+     * the replay brings it back. The objects are checked under the db read lock, which is needed to drop any of
+     * them, and the lock is released only once the journal has its place in the log, so a drop is either seen here
+     * or logged after the journal. Like the whole job, the journal is serialized when it is written, after it has
+     * got its place in the log, so it carries every change of the objects that has been logged before it.
+     *
+     * If a restored object has been dropped, the journal is not logged and the status tells run() to cancel the job.
+     */
+    private void logDownloadStateChange() {
+        Preconditions.checkState(state == RestoreJobState.DOWNLOAD, state);
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null) {
+            status = new Status(ErrCode.NOT_FOUND, "database " + dbId + " has been dropped");
+            return;
+        }
+        RestoreJobStateChange stateChange = newStateChange();
+        AtomicBoolean locked = new AtomicBoolean(true);
+        Runnable unlock = () -> {
+            if (locked.compareAndSet(true, false)) {
+                db.readUnlock();
+            }
+        };
+        db.readLock();
+        try {
+            // the OLAP tables in fileMapping, under the read lock of each
+            checkIfNeedCancel();
+            // a restored view or another non-OLAP table can be dropped even without FORCE
+            for (Table restoredTbl : restoredTbls) {
+                if (status.ok() && db.getTableNullable(restoredTbl.getId()) != restoredTbl) {
+                    status = new Status(ErrCode.NOT_FOUND, "table " + restoredTbl.getName() + " has been dropped");
+                }
+            }
+            for (Pair<String, Partition> entry : restoredPartitions) {
+                // The replay looks up the table of a restored partition by this name, too.
+                if (status.ok() && db.getTableNullable(entry.first) == null) {
+                    status = new Status(ErrCode.NOT_FOUND, "table " + entry.first + " has been dropped");
+                }
+            }
+            if (!status.ok()) {
+                isDownloadJournalSkipped = true;
+                return;
+            }
+            env.getEditLog().logRestoreJobStateChange(stateChange, unlock);
+        } finally {
+            unlock.run();
+        }
+    }
+
+    // Log the COMMIT state the job has just entered. The DOWNLOAD state is logged in waitingAllSnapshotsFinished().
+    private void logCommitJournal() {
+        Preconditions.checkState(state == RestoreJobState.COMMIT, state);
+        if (isStateJournalEnabled()) {
+            env.getEditLog().logRestoreJobStateChange(newStateChange());
+        } else {
+            env.getEditLog().logRestoreJob(this);
+        }
+    }
+
+    /**
+     * Apply the journal of entering the DOWNLOAD or COMMIT state to this job, which is in the state of
+     * its previous journal. This leaves the job the same as replaying an OP_RESTORE_JOB written at the
+     * same point, except that the job is not replaced, so restoredTbls and restoredPartitions stay the
+     * objects that replayCheckAndPrepareMeta has put into the catalog.
+     */
+    public synchronized void replayStateChange(RestoreJobStateChange stateChange) {
+        Preconditions.checkState(label.equals(stateChange.label), "%s, %s", stateChange, this);
+
+        if (stateChange.state == RestoreJobState.DOWNLOAD) {
+            Preconditions.checkState(state == RestoreJobState.PENDING, "%s, %s", stateChange, this);
+            backupMeta = stateChange.backupMeta;
+            fileMapping = stateChange.fileMapping;
+            restoredPartitions = stateChange.restoredPartitions;
+            restoredTbls = stateChange.restoredTbls;
+            restoredResources = stateChange.restoredResources;
+            restoredVersionInfo = stateChange.restoredVersionInfo;
+            snapshotInfos = stateChange.snapshotInfos;
+        } else {
+            Preconditions.checkState(stateChange.state == RestoreJobState.COMMIT, "%s, %s", stateChange, this);
+            Preconditions.checkState(state == RestoreJobState.DOWNLOAD, "%s, %s", stateChange, this);
+            backupMeta = null;
+        }
+
+        jobId = stateChange.jobId;
+        metaPreparedTime = stateChange.metaPreparedTime;
+        snapshotFinishedTime = stateChange.snapshotFinishedTime;
+        downloadFinishedTime = stateChange.downloadFinishedTime;
+        taskErrMsg = stateChange.taskErrMsg;
+        state = stateChange.state;
+
+        replayRun();
     }
 
     @Override
@@ -1721,7 +1858,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             snapshotFinishedTime = System.currentTimeMillis();
             state = RestoreJobState.DOWNLOAD;
 
-            env.getEditLog().logRestoreJob(this);
+            if (isStateJournalEnabled()) {
+                logDownloadStateChange();
+            } else {
+                env.getEditLog().logRestoreJob(this);
+            }
             LOG.info("finished making snapshots. {}", this);
             return;
         }
@@ -2029,7 +2170,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // backupMeta is useless now
             backupMeta = null;
 
-            env.getEditLog().logRestoreJob(this);
+            logCommitJournal();
             LOG.info("finished to download. {}", this);
         }
 
@@ -2394,6 +2535,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // rollback table's state to NORMAL
             setTableStateToNormalAndUpdateProperties(db, false, isReplay);
 
+            // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
+            // been logged, every FE removes them by name, as older FEs do when they replay the cancel. Before that, the
+            // master is the only FE that has them, and a restored object may have been dropped, its name taken by
+            // another object that this job must not touch: the master removes a restored partition or resource only if
+            // it is still the one in the catalog. A restored table is left alone only if the DOWNLOAD journal has been
+            // skipped, because before DOWNLOAD one that is not registered yet still has its tablets to be removed.
+            boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
+                    && !isDownloadJournalSkipped;
+
             // remove restored tbls
             for (Table restoreTbl : restoredTbls) {
                 if (isAtomicRestore
@@ -2403,9 +2553,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     // otherwise, it has not been registered and can be ignored here.
                     continue;
                 }
-                LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
                 if (db.writeLockIfExist()) {
                     try {
+                        // Checked under the db write lock, which a drop and a create take, so the name still belongs
+                        // to the restored table when it is unregistered by name.
+                        if (isDownloadJournalSkipped && db.getTableNullable(restoreTbl.getId()) != restoreTbl) {
+                            continue;
+                        }
+                        LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
                         if (restoreTbl.getType() == TableType.OLAP) {
                             OlapTable restoreOlapTable = (OlapTable) restoreTbl;
                             restoreOlapTable.writeLock();
@@ -2438,17 +2593,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
             // remove restored partitions
             for (Pair<String, Partition> entry : restoredPartitions) {
-                OlapTable restoreTbl = (OlapTable) db.getTableNullable(entry.first);
-                if (restoreTbl == null) {
+                Table tbl = db.getTableNullable(entry.first);
+                if (tbl == null || tbl.getType() != TableType.OLAP) {
                     continue;
                 }
+                OlapTable restoreTbl = (OlapTable) tbl;
                 if (!restoreTbl.writeLockIfExist()) {
                     continue;
                 }
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
+                    if (isRestoredObjectsLogged || restoreTbl.getPartition(entry.second.getId()) != null) {
+                        restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
+                    }
                     for (MaterializedIndex index : entry.second.getMaterializedIndices(IndexExtState.ALL)) {
                         for (Tablet tablet : index.getTablets()) {
                             Env.getCurrentInvertedIndex().deleteTablet(tablet.getId());
@@ -2466,7 +2624,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             ResourceMgr resourceMgr = Env.getCurrentEnv().getResourceMgr();
             for (Resource resource : restoredResources) {
                 LOG.info("remove restored resource when cancelled: {}", resource.getName());
-                resourceMgr.dropResource(resource);
+                if (isRestoredObjectsLogged) {
+                    resourceMgr.dropResource(resource);
+                } else {
+                    resourceMgr.dropResourceIfSame(resource);
+                }
             }
         }
     }
