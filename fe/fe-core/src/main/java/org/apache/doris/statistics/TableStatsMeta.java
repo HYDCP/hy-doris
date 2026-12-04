@@ -167,7 +167,7 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         if (analyzedJob.userInject) {
             userInjected = true;
         }
-        boolean fullPartitionSnapshot = analyzedJob.isForcedFullAutoAnalyze() && analyzedJob.enablePartition
+        boolean fullPartitionSnapshot = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
                 && tableIf != null && tableIf.isPartitionedTable();
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);

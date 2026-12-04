@@ -53,6 +53,20 @@ suite("test_auto_analyze_mode", "nonConcurrent") {
         assertTrue(sql('SHOW CREATE TABLE auto_analyze_mode_test')[0][1].contains('"auto_analyze_mode" = "sample"'))
         sql "CREATE TABLE auto_analyze_mode_like LIKE auto_analyze_mode_test"
         assertTrue(sql('SHOW CREATE TABLE auto_analyze_mode_like')[0][1].contains('"auto_analyze_mode" = "sample"'))
+        sql "DROP TEMPORARY TABLE IF EXISTS auto_analyze_mode_temp_from_sample"
+        sql "CREATE TEMPORARY TABLE auto_analyze_mode_temp_from_sample LIKE auto_analyze_mode_test"
+        def tempFromSample = sql("SHOW CREATE TABLE auto_analyze_mode_temp_from_sample")[0][1]
+        assertTrue(tempFromSample.contains("CREATE TEMPORARY TABLE"))
+        assertFalse(tempFromSample.contains('"auto_analyze_mode"'))
+
+        test {
+            sql """
+                CREATE TEMPORARY TABLE auto_analyze_mode_temp_explicit (id INT)
+                DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1", "auto_analyze_mode" = "sample")
+            """
+            exception "auto_analyze_mode is only supported on permanent internal OLAP tables"
+        }
 
         test {
             sql """ALTER TABLE auto_analyze_mode_test SET ("auto_analyze_mode" = "invalid")"""
@@ -103,6 +117,11 @@ suite("test_auto_analyze_mode", "nonConcurrent") {
         assertEquals(1, sql('SHOW AUTO ANALYZE auto_analyze_mode_test').size())
 
         sql """ALTER TABLE auto_analyze_mode_test SET ("auto_analyze_mode" = "full")"""
+        sql "DROP TEMPORARY TABLE IF EXISTS auto_analyze_mode_temp_from_full"
+        sql "CREATE TEMPORARY TABLE auto_analyze_mode_temp_from_full LIKE auto_analyze_mode_test"
+        def tempFromFull = sql("SHOW CREATE TABLE auto_analyze_mode_temp_from_full")[0][1]
+        assertTrue(tempFromFull.contains("CREATE TEMPORARY TABLE"))
+        assertFalse(tempFromFull.contains('"auto_analyze_mode"'))
         sql """ANALYZE TABLE auto_analyze_mode_test (belong_rk) PROPERTIES ("use.auto.analyzer" = "true")"""
         def full = sql('SHOW COLUMN CACHED STATS auto_analyze_mode_test (belong_rk)')[0]
         assertEquals("FULL", full[9])

@@ -1154,6 +1154,10 @@ public class StatisticsUtil {
         if (tableStatsStatus.partitionChanged != null && tableStatsStatus.partitionChanged.get()) {
             return true;
         }
+        // Legacy jobs may have copied update counters for large partitions they did not scan.
+        if (includeHugePartitions && !columnStatsMeta.fullPartitionSnapshot) {
+            return true;
+        }
         ConcurrentMap<Long, Long> partitionUpdateRows = columnStatsMeta.partitionUpdateRows;
         if (partitionUpdateRows == null) {
             return true;

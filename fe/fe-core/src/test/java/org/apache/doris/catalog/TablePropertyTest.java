@@ -48,6 +48,14 @@ import java.util.Map;
 public class TablePropertyTest {
 
     @Test
+    public void testAutoAnalyzeModeDefaultsWithMissingProperties() {
+        OlapTable table = new OlapTable();
+        Assert.assertEquals(AutoAnalyzeMode.DEFAULT, table.getAutoAnalyzeMode());
+        table.setTableProperty(new TableProperty(null));
+        Assert.assertEquals(AutoAnalyzeMode.DEFAULT, table.getAutoAnalyzeMode());
+    }
+
+    @Test
     public void testAutoAnalyzeModeReplayAndImage() throws Exception {
         PartitionInfo partitionInfo = new PartitionInfo(PartitionType.UNPARTITIONED);
         OlapTable table = new OlapTable(2, "t", Collections.emptyList(), KeysType.DUP_KEYS, partitionInfo, null);

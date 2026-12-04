@@ -313,7 +313,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Will do full collection for column {}", col.getName());
         }
-        boolean enablePartition = info.isForcedFullAutoAnalyze()
+        boolean enablePartition = info.requiresFullPartitionCoverage()
                 ? info.enablePartition : StatisticsUtil.enablePartitionAnalyze();
         if (enablePartition && tbl.isPartitionedTable()) {
             doPartitionTable();

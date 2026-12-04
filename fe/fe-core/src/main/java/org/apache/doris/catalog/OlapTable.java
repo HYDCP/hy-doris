@@ -3559,8 +3559,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public AutoAnalyzeMode getAutoAnalyzeMode() {
         readLock();
         try {
-            String value = tableProperty == null ? null
-                    : tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE);
+            Map<String, String> properties = tableProperty == null ? null : tableProperty.getProperties();
+            String value = properties == null ? null : properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE);
             return value == null ? AutoAnalyzeMode.DEFAULT : AutoAnalyzeMode.fromPropertyValue(value);
         } finally {
             readUnlock();

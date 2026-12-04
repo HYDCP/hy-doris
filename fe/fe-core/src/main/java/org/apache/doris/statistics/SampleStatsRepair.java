@@ -36,15 +36,31 @@ final class SampleStatsRepair {
     private final int schemaVersion;
     private final int columnId;
     private final ColStatsData sample;
+    final long createdNanos = System.nanoTime();
+    // Written only by the collector thread while the request is out of the queue.
+    int retries;
 
-    SampleStatsRepair(ColStatsData sample, OlapTable table, Column column) {
+    SampleStatsRepair(ColStatsData sample, long indexId, int schemaVersion, int columnId) {
         StatsId id = sample.statsId;
         this.key = new StatisticsCacheKey(id.catalogId, id.dbId, id.tblId, id.idxId, id.colId);
-        this.indexId = id.idxId == -1 ? table.getBaseIndexId() : id.idxId;
-        MaterializedIndexMeta index = table.getIndexMetaByIndexId(indexId);
-        this.schemaVersion = index == null ? -1 : index.getSchemaVersion();
-        this.columnId = column.getUniqueId();
+        this.indexId = indexId;
+        this.schemaVersion = schemaVersion;
+        this.columnId = columnId;
         this.sample = sample;
+    }
+
+    static SampleStatsRepair forSample(ColStatsData sample, OlapTable table) {
+        StatsId id = sample.statsId;
+        table.readLock();
+        try {
+            long indexId = id.idxId == -1 ? table.getBaseIndexId() : id.idxId;
+            MaterializedIndexMeta index = table.getIndexMetaByIndexId(indexId);
+            Column column = index == null ? null : index.getColumnByName(id.colId);
+            return column == null ? null
+                    : new SampleStatsRepair(sample, indexId, index.getSchemaVersion(), column.getUniqueId());
+        } finally {
+            table.readUnlock();
+        }
     }
 
     static boolean supports(TableIf table) {
@@ -52,18 +68,8 @@ final class SampleStatsRepair {
     }
 
     boolean isCurrent(TableIf table, AnalysisManager manager) {
-        if (!supports(table) || !Env.getCurrentEnv().isMaster() || !table.autoAnalyzeEnabled()) {
-            return false;
-        }
-        OlapTable olapTable = (OlapTable) table;
-        if (olapTable.getAutoAnalyzeMode() != AutoAnalyzeMode.DEFAULT
-                || (key.idxId == -1 && olapTable.getBaseIndexId() != indexId)) {
-            return false;
-        }
-        MaterializedIndexMeta index = olapTable.getIndexMetaByIndexId(indexId);
-        Column column = index == null || index.getSchemaVersion() != schemaVersion
-                ? null : index.getColumnByName(key.colName);
-        if (column == null || column.getUniqueId() != columnId || StatisticsUtil.isUnsupportedType(column.getType())) {
+        if (!StatisticsUtil.enableAutoAnalyzeSampleRepair() || !supports(table)
+                || !Env.getCurrentEnv().isMaster() || !hasSameColumn((OlapTable) table)) {
             return false;
         }
         TableStatsMeta tableStats = manager.findTableStatsStatus(key.tableId);
@@ -72,7 +78,25 @@ final class SampleStatsRepair {
         }
         List<ResultRow> rows = StatisticsRepository.loadColStats(key.catalogId, key.dbId, key.tableId,
                 key.idxId, key.colName);
-        return rows.size() == 1 && matches(new ColStatsData(rows.get(0)));
+        return rows.size() == 1 && matches(new ColStatsData(rows.get(0))) && hasSameColumn((OlapTable) table)
+                && StatisticsUtil.enableAutoAnalyzeSampleRepair();
+    }
+
+    private boolean hasSameColumn(OlapTable table) {
+        table.readLock();
+        try {
+            if (!table.autoAnalyzeEnabled() || table.getAutoAnalyzeMode() != AutoAnalyzeMode.DEFAULT
+                    || (key.idxId == -1 && table.getBaseIndexId() != indexId)) {
+                return false;
+            }
+            MaterializedIndexMeta index = table.getIndexMetaByIndexId(indexId);
+            Column column = index == null || index.getSchemaVersion() != schemaVersion
+                    ? null : index.getColumnByName(key.colName);
+            return column != null && column.getUniqueId() == columnId
+                    && !StatisticsUtil.isUnsupportedType(column.getType());
+        } finally {
+            table.readUnlock();
+        }
     }
 
     boolean matches(ColStatsData current) {

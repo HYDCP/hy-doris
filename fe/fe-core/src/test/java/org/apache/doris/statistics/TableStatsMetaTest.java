@@ -69,6 +69,27 @@ class TableStatsMetaTest {
     }
 
     @Test
+    void testManualFullPartitionSnapshotRequiresAllPartitions() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        Pair<String, String> column = Pair.of("t", "v");
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
+                .setJobColumns(Collections.singleton(column)).setAnalysisMethod(AnalysisMethod.FULL)
+                .setEnablePartition(true);
+
+        tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
+        ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+
+        tableMeta.update(builder.setPartitionNames(Collections.emptySet()).build(), table);
+        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+
+        tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+    }
+
+    @Test
     void testClearStaleIndexRowCount() {
         TableStatsMeta meta = new TableStatsMeta();
         meta.addIndexRowForTest(1, 1);

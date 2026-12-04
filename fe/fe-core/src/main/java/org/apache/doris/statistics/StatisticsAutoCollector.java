@@ -52,23 +52,33 @@ import java.util.StringJoiner;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 public class StatisticsAutoCollector extends MasterDaemon {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsAutoCollector.class);
-    private static final int SAMPLE_REPAIR_QUEUE_CAPACITY = 100;
+    private static final long SAMPLE_REPAIR_MAX_AGE_NANOS = TimeUnit.DAYS.toNanos(1);
+    private static final int SAMPLE_REPAIR_MAX_RETRIES = 2;
 
     protected final AnalysisTaskExecutor analysisTaskExecutor;
     private final Map<StatisticsCacheKey, SampleStatsRepair> sampleRepairs = new LinkedHashMap<>();
-    private long nextSampleRepairNanos = System.nanoTime();
+    private final LongSupplier nanoTime;
+    private long nextSampleRepairNanos;
     // Waited flag. Wait once when FE started for TabletStatMgr has received BE report at least once.
     // This couldn't guarantee getRowCount will return up-to-date value,
     // but could reduce the chance to get wrong row count. e.g. 0 after FE restart.
     private boolean waited = false;
 
     public StatisticsAutoCollector() {
+        this(System::nanoTime);
+    }
+
+    @VisibleForTesting
+    StatisticsAutoCollector(LongSupplier nanoTime) {
         super("Automatic Analyzer", TimeUnit.MINUTES.toMillis(Config.auto_check_statistics_in_minutes));
+        this.nanoTime = nanoTime;
+        nextSampleRepairNanos = nanoTime.getAsLong();
         this.analysisTaskExecutor = new AnalysisTaskExecutor(Config.auto_analyze_simultaneously_running_task_num,
                 StatisticConstants.TASK_QUEUE_CAP, "Auto Analysis Job Executor");
     }
@@ -98,11 +108,17 @@ public class StatisticsAutoCollector extends MasterDaemon {
     }
 
     protected void collect() {
+        synchronized (sampleRepairs) {
+            long now = nanoTime.getAsLong();
+            sampleRepairs.values().removeIf(repair -> now - repair.createdNanos >= SAMPLE_REPAIR_MAX_AGE_NANOS);
+        }
         while (StatisticsUtil.canCollect()) {
-            tryRunSampleRepair();
             Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job = getJob();
             if (job == null) {
-                // No more job to process, break and sleep.
+                if (tryRunSampleRepair()) {
+                    // Recheck priority queues between repair candidates, including stale ones.
+                    continue;
+                }
                 LOG.info("No auto analyze jobs to process.");
                 break;
             }
@@ -122,38 +138,44 @@ public class StatisticsAutoCollector extends MasterDaemon {
 
     void enqueueSampleRepair(SampleStatsRepair repair) {
         synchronized (sampleRepairs) {
-            if (sampleRepairs.size() >= SAMPLE_REPAIR_QUEUE_CAPACITY && !sampleRepairs.containsKey(repair.key)) {
-                LOG.warn("Automatic sample repair queue is full, skipping {}", repair.key);
-                return;
-            }
+            // Keep at most one live candidate per index column. A wide-table batch can exceed the dispatch rate.
             sampleRepairs.put(repair.key, repair);
         }
     }
 
-    private void tryRunSampleRepair() {
-        if (System.nanoTime() - nextSampleRepairNanos < 0) {
-            return;
+    @VisibleForTesting
+    protected boolean tryRunSampleRepair() {
+        long now = nanoTime.getAsLong();
+        if (now - nextSampleRepairNanos < 0) {
+            return false;
         }
         SampleStatsRepair repair;
         synchronized (sampleRepairs) {
             Iterator<SampleStatsRepair> pending = sampleRepairs.values().iterator();
             if (!pending.hasNext() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                return;
+                return false;
             }
             repair = pending.next();
             pending.remove();
         }
+        if (now - repair.createdNanos >= SAMPLE_REPAIR_MAX_AGE_NANOS) {
+            return true;
+        }
 
-        // Full repairs share the automatic executor and at most one starts per collection interval.
-        nextSampleRepairNanos = System.nanoTime()
-                + TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes));
+        StatisticsCacheKey key = repair.key;
+        TableIf table;
+        try {
+            table = StatisticsUtil.findTable(key.catalogId, key.dbId, key.tableId);
+        } catch (RuntimeException e) {
+            // findTable throws when the catalog, database or table no longer exists.
+            LOG.info("Automatic sample repair skipped for missing table, {}", key);
+            return true;
+        }
         try {
             AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
-            StatisticsCacheKey key = repair.key;
-            TableIf table = StatisticsUtil.findTable(key.catalogId, key.dbId, key.tableId);
             if (!repair.isCurrent(table, manager)) {
                 LOG.info("Automatic sample repair skipped because the source is superseded or disabled, {}", key);
-                return;
+                return true;
             }
             OlapTable olapTable = (OlapTable) table;
             Set<Pair<String, String>> columns = new HashSet<>(
@@ -162,12 +184,37 @@ public class StatisticsAutoCollector extends MasterDaemon {
                     table.getRowCount(), manager.findTableStatsStatus(key.tableId),
                     StatisticsUtil.getOlapTableVersion(olapTable), AutoAnalyzeMode.FULL, false);
             job.sampleRepair = repair;
+            // Full repairs share the automatic executor and at most one starts per collection interval.
+            deferNextRepair();
             LOG.info("Starting automatic sample repair, job {}, {}", job.jobId, key);
             executeSystemAnalysisJob(job);
+            if (job.state != AnalysisState.FINISHED && !job.suppressSampleRepairRetry) {
+                // The task wrapper can report a failed or cancelled analysis without throwing to the collector.
+                retrySampleRepair(repair);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return false;
         } catch (Exception e) {
             LOG.warn("Automatic sample repair failed for {}", repair.key, e);
+            deferNextRepair();
+            retrySampleRepair(repair);
+        }
+        return true;
+    }
+
+    private void deferNextRepair() {
+        nextSampleRepairNanos = nanoTime.getAsLong()
+                + TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes));
+    }
+
+    private void retrySampleRepair(SampleStatsRepair repair) {
+        if (repair.retries < SAMPLE_REPAIR_MAX_RETRIES) {
+            repair.retries++;
+            synchronized (sampleRepairs) {
+                // The next attempt revalidates the source. A newly published sample takes precedence.
+                sampleRepairs.putIfAbsent(repair.key, repair);
+            }
         }
     }
 

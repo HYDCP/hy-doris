@@ -377,13 +377,15 @@ public class StatisticsRepository {
             params.put("partId", "NULL");
             AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
             Lock publishLock = manager.getStatisticsPublishLock(objects.table.getId());
+            Runnable followerUpdate;
             publishLock.lock();
             try {
                 StatisticsUtil.execUpdate(INSERT_INTO_COLUMN_STATISTICS_FOR_ALTER, params);
                 ColStatsData data = new ColStatsData(constructId(objects.table.getId(), indexId, colName),
                         objects.catalog.getId(), objects.db.getId(), objects.table.getId(), indexId, colName,
                         null, columnStatistic);
-                Env.getCurrentEnv().getStatisticsCache().syncColStats(data);
+                StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
+                cache.updateLocalColumnStats(data);
                 AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
                         .setTblUpdateTime(objects.table.getUpdateTime())
                         .setColName("")
@@ -397,9 +399,12 @@ public class StatisticsRepository {
                     mockedJobInfo.addIndexRowCount(indexId, (long) Double.parseDouble(rowCount));
                 }
                 manager.updateTableStatsForAlterStats(mockedJobInfo, objects.table);
+                followerUpdate = cache.orderFollowerUpdate(objects.table.getId(),
+                        () -> cache.sendColumnStatsToFollowers(Collections.singletonList(data)));
             } finally {
                 publishLock.unlock();
             }
+            followerUpdate.run();
         } else {
             // update partition granularity statistics
             for (Long partitionId : partitionIds) {

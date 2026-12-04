@@ -369,7 +369,7 @@ public abstract class BaseAnalysisTask {
         boolean forceFullAutoAnalyze = info.isForcedFullAutoAnalyze();
         // A legacy snapshot may contain update counters for partitions it never analyzed.
         boolean canReusePartitionStats = columnStatsMeta != null
-                && (!forceFullAutoAnalyze || columnStatsMeta.fullPartitionSnapshot);
+                && (!info.requiresFullPartitionCoverage() || columnStatsMeta.fullPartitionSnapshot);
         boolean hasHughPartition = false;
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();

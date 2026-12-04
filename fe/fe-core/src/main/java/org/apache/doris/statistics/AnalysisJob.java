@@ -75,42 +75,55 @@ public class AnalysisJob {
         this.analysisManager = Env.getCurrentEnv().getAnalysisManager();
     }
 
-    public synchronized void taskDoneWithoutData(BaseAnalysisTask task) {
-        queryingTask.remove(task);
-        queryFinished.add(task);
-        markOneTaskDone();
+    public void taskDoneWithoutData(BaseAnalysisTask task) {
+        appendBuf(task, Collections.emptyList());
     }
 
-    public synchronized void appendBuf(BaseAnalysisTask task, List<ColStatsData> statsData) {
+    public void appendBuf(BaseAnalysisTask task, List<ColStatsData> statsData) {
+        Runnable followerUpdate;
+        synchronized (this) {
+            followerUpdate = finishTask(task, statsData);
+        }
+        if (followerUpdate != null) {
+            followerUpdate.run();
+        }
+    }
+
+    public void appendColumnStats(BaseAnalysisTask task, ColStatsData stats, boolean sampled) {
+        Runnable followerUpdate;
+        synchronized (this) {
+            pendingCacheUpdates.add(stats);
+            if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
+                    && stats.isInconsistentAllNullSample()) {
+                LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
+                        jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
+                if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                    SampleStatsRepair repair = SampleStatsRepair.forSample(stats, (OlapTable) task.tbl);
+                    // The index or column may have been dropped while the sample query was running.
+                    if (repair != null) {
+                        pendingSampleRepairs.add(repair);
+                    }
+                }
+            }
+            followerUpdate = finishTask(task, Collections.singletonList(stats));
+        }
+        if (followerUpdate != null) {
+            followerUpdate.run();
+        }
+    }
+
+    private Runnable finishTask(BaseAnalysisTask task, List<ColStatsData> statsData) {
         queryingTask.remove(task);
         buf.addAll(statsData);
         queryFinished.add(task);
-        markOneTaskDone();
-    }
-
-    public synchronized void appendColumnStats(BaseAnalysisTask task, ColStatsData stats, boolean sampled) {
-        pendingCacheUpdates.add(stats);
-        if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
-                && stats.isInconsistentAllNullSample()) {
-            LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
-                    jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
-            if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                pendingSampleRepairs.add(new SampleStatsRepair(stats, (OlapTable) task.tbl, task.col));
-            }
-        }
-        appendBuf(task, Collections.singletonList(stats));
-    }
-
-    protected void markOneTaskDone() {
         if (queryingTask.isEmpty()) {
             try {
-                flushBuffer();
+                return flushBuffer();
             } finally {
                 deregisterJob();
             }
-        } else if (buf.size() >= StatisticsUtil.getInsertMergeCount()) {
-            flushBuffer();
         }
+        return buf.size() >= StatisticsUtil.getInsertMergeCount() ? flushBuffer() : null;
     }
 
     // CHECKSTYLE OFF
@@ -133,31 +146,32 @@ public class AnalysisJob {
         }
     }
 
-    protected void flushBuffer() {
+    protected Runnable flushBuffer() {
         if (killed) {
-            return;
+            return null;
         }
         // Serialize replacement of a sampled result with other publications for this table.
         Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
         publishLock.lock();
         try {
-            publishBufferedStats();
+            return publishBufferedStats();
         } finally {
             publishLock.unlock();
         }
     }
 
-    private void publishBufferedStats() {
+    private Runnable publishBufferedStats() {
         if (killed) {
-            return;
+            return null;
         }
         if (jobInfo.sampleRepair != null && !jobInfo.sampleRepair.isCurrent(jobInfo.getTable(), analysisManager)) {
+            jobInfo.suppressSampleRepairRetry = true;
             for (BaseAnalysisTask task : queryFinished) {
                 analysisManager.updateTaskStatus(task.info, AnalysisState.FAILED,
                         "Sample repair was superseded or disabled", System.currentTimeMillis());
             }
             clearBuffer();
-            return;
+            return null;
         }
         // buf could be empty when nothing need to do,r for example user submit an analysis task for table with no data
         // change
@@ -178,16 +192,20 @@ public class AnalysisJob {
             }
         }
         if (killed) {
-            return;
+            return null;
         }
+        StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
         for (ColStatsData stats : pendingCacheUpdates) {
-            Env.getCurrentEnv().getStatisticsCache().syncColStats(stats);
+            cache.updateLocalColumnStats(stats);
         }
         updateTaskState(AnalysisState.FINISHED, "");
         for (SampleStatsRepair repair : pendingSampleRepairs) {
             Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
         }
+        List<ColStatsData> published = new ArrayList<>(pendingCacheUpdates);
         clearBuffer();
+        return published.isEmpty() ? null
+                : cache.orderFollowerUpdate(jobInfo.tblId, () -> cache.sendColumnStatsToFollowers(published));
     }
 
     private void clearBuffer() {

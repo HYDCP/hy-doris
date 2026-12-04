@@ -3575,7 +3575,7 @@ public class Env {
             sb.append("\n").append(distributionInfo.toSql());
             // properties
             sb.append("\nPROPERTIES (\n");
-            addOlapTablePropertyInfo(mtmv, sb, false, false, null);
+            addOlapTablePropertyInfo(mtmv, sb, false, false, null, false);
             addMTMVPropertyInfo(mtmv, sb);
             sb.append("\n)");
             sb.append("\nAS ");
@@ -3641,7 +3641,7 @@ public class Env {
     }
 
     private static void addOlapTablePropertyInfo(OlapTable olapTable, StringBuilder sb, boolean separatePartition,
-            boolean getDdlForSync, List<Long> partitionId) {
+            boolean getDdlForSync, List<Long> partitionId, boolean isTemporary) {
         // replicationNum
         ReplicaAllocation replicaAlloc = olapTable.getDefaultReplicaAllocation();
         if (Config.isCloudMode()) {
@@ -3656,7 +3656,7 @@ public class Env {
             sb.append(olapTable.getMinLoadReplicaNum()).append("\"");
         }
 
-        AutoAnalyzeMode autoAnalyzeMode = olapTable.getAutoAnalyzeMode();
+        AutoAnalyzeMode autoAnalyzeMode = isTemporary ? AutoAnalyzeMode.DEFAULT : olapTable.getAutoAnalyzeMode();
         if (autoAnalyzeMode != AutoAnalyzeMode.DEFAULT) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE).append("\" = \"")
                     .append(autoAnalyzeMode.toPropertyValue()).append("\"");
@@ -3955,13 +3955,10 @@ public class Env {
             sb.append("EXTERNAL ");
         }
 
-        // create table like a temporary table or create temporary table like a table
-        if (ddlStmt instanceof CreateTableLikeStmt) {
-            if (((CreateTableLikeStmt) ddlStmt).isTemp()) {
-                sb.append("TEMPORARY ");
-            }
-        } else if (table.isTemporary()) {
-            // used for show create table
+        // CREATE TABLE LIKE uses the target's temporary status. SHOW CREATE TABLE uses the source's status.
+        boolean isTemporary = ddlStmt instanceof CreateTableLikeStmt
+                ? ((CreateTableLikeStmt) ddlStmt).isTemp() : table.isTemporary();
+        if (isTemporary) {
             sb.append("TEMPORARY ");
         }
         sb.append(table.getType() != TableType.MATERIALIZED_VIEW ? "TABLE " : "MATERIALIZED VIEW ");
@@ -4138,7 +4135,7 @@ public class Env {
 
             // properties
             sb.append("\nPROPERTIES (\n");
-            addOlapTablePropertyInfo(olapTable, sb, separatePartition, getDdlForSync, partitionId);
+            addOlapTablePropertyInfo(olapTable, sb, separatePartition, getDdlForSync, partitionId, isTemporary);
             sb.append("\n)");
         } else if (table.getType() == TableType.MYSQL) {
             MysqlTable mysqlTable = (MysqlTable) table;

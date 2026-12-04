@@ -393,7 +393,7 @@ class StatisticsUtilTest {
         TableStatsMeta tableMeta = new TableStatsMeta();
         tableMeta.partitionChanged.set(false);
         tableMeta.partitionUpdateRows.put(1L, 10L);
-        ColStatsMeta columnMeta = new ColStatsMeta(0, AnalysisInfo.AnalysisMethod.FULL,
+        ColStatsMeta columnMeta = new ColStatsMeta(0, AnalysisInfo.AnalysisMethod.SAMPLE,
                 AnalysisInfo.AnalysisType.FUNDAMENTALS, AnalysisInfo.JobType.SYSTEM, 0, 100, 0, 0, null);
         new MockUp<AnalysisManager>() {
             @Mock
@@ -416,6 +416,10 @@ class StatisticsUtilTest {
         Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.DEFAULT, true));
         Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
         columnMeta.partitionUpdateRows.put(1L, 10L);
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, false));
+        Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
+        columnMeta.analysisMethod = AnalysisInfo.AnalysisMethod.FULL;
+        columnMeta.fullPartitionSnapshot = true;
         Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
         columnMeta.partitionUpdateRows.put(1L, -1L);
         Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
