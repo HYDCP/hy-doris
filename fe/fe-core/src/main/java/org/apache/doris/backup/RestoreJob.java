@@ -306,6 +306,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // signature of a digest task -> the candidate it belongs to, until the candidate is decided
     private transient Map<Long, ReuseCandidate> digestSignatureToCandidate = Maps.newHashMap();
     private transient long verifyRoundStartMs = 0;
+    // The batch task of the digest round, see waitingAllDigestsFinished(): a timeout cancels it.
+    private transient AgentBoundedBatchTask digestBatchTask = null;
     // 1: the sampled partitions (or all, if there is no sampling), 2: the others, after the sample found a mismatch
     private transient int verifyRound = 0;
     private transient Random sampleRandom = new Random();
@@ -3375,6 +3377,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         digestResults = Maps.newHashMap();
         digestSignatureToCandidate = Maps.newHashMap();
         verifyRound = 0;
+        digestBatchTask = null;
     }
 
     /**
@@ -3746,6 +3749,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 judgeCandidate(candidate, false);
             }
         }
+        digestBatchTask = batchTask;
         submitBatchTask(batchTask);
         verifyRoundStartMs = System.currentTimeMillis();
         state = RestoreJobState.VERIFYING;
@@ -3924,6 +3928,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
             LOG.warn("{} digest tasks timed out after {} s, download the partitions of them. {}",
                     unfinishedSignatureToId.size(), Config.restore_digest_timeout_s, this);
+            // Stop the batch task of the round first, like cancelInternal(), so that no digest task is registered
+            // to AgentTaskQueue after it is cleaned up. A task removed from AgentTaskQueue is never reported, so it
+            // never finishes: the batch task, which sends a task of a backend only when a task sent before has
+            // finished (restore_task_concurrency_per_be), would wait for it forever and never stop.
+            digestBatchTask.cancel();
             for (Long signature : unfinishedSignatureToId.keySet()) {
                 AgentTaskQueue.removeTaskOfType(TTaskType.RESTORE_DIGEST, signature);
             }

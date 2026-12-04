@@ -2186,6 +2186,43 @@ public class RestoreReuseTest {
         Assertions.assertTrue(submittedBatchTasks.isEmpty());
     }
 
+    // A timeout of a digest round removes the unfinished digest tasks from AgentTaskQueue: they are never reported
+    // and never finish, so the batch of the round, which sends a task of a backend only when a task sent before has
+    // finished, is cancelled first, or it would wait for them forever.
+    @Test
+    public void testDigestTimeoutStopsTheDigestBatch() {
+        List<AgentBatchTask> batches = Lists.newArrayList();
+        mockedExecutor.when(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class)))
+                .thenAnswer(inv -> {
+                    AgentBatchTask batch = inv.getArgument(0);
+                    batches.add(batch);
+                    submitted.addAll(batch.getAllTasks());
+                    return true;
+                });
+        RestoreJob job = prepareJob("full");
+        batches.clear();
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        Assertions.assertEquals(1, batches.size());
+        AgentBoundedBatchTask digestBatch = (AgentBoundedBatchTask) batches.get(0);
+        // p2 is done, the tasks of p1 are not
+        reportAll(job, tasks.stream().filter(t -> t.getPartitionId() == p2().getId()).collect(Collectors.toList()),
+                Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.VERIFYING, job.getState());
+        Assertions.assertFalse((boolean) Deencapsulation.getField(digestBatch, "cancelled"));
+
+        Config.restore_digest_timeout_s = 1;
+        Deencapsulation.setField(job, "verifyRoundStartMs", System.currentTimeMillis() - 5000);
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue((boolean) Deencapsulation.getField(digestBatch, "cancelled"));
+        Assertions.assertNull(Deencapsulation.getField(job, "digestBatchTask"));
+        // the batch sends nothing more and stops
+        digestBatch.run();
+        Assertions.assertTrue(digestBatch.isStopped());
+    }
+
     @Test
     public void testPersistAndReplay() throws Exception {
         RestoreJob job = prepareJob("full");
