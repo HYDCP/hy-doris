@@ -58,6 +58,10 @@ public class ColStatsMeta {
     @SerializedName("pur")
     public ConcurrentMap<Long, Long> partitionUpdateRows = new ConcurrentHashMap<>();
 
+    // Legacy jobs can record counters for partitions whose statistics were skipped.
+    @SerializedName("fullPartitionSnapshot")
+    public volatile boolean fullPartitionSnapshot;
+
     public ColStatsMeta(long updatedTime, AnalysisMethod analysisMethod, AnalysisType analysisType,
                         JobType jobType, long queriedTimes, long rowCount, long updatedRows,
                         long tableVersion, Map<Long, Long> partitionUpdateRows) {

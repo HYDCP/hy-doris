@@ -18,6 +18,9 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.Pair;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
+import org.apache.doris.statistics.AnalysisInfo.JobType;
 
 import com.google.common.collect.Lists;
 import mockit.Mock;
@@ -25,7 +28,9 @@ import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
@@ -38,6 +43,50 @@ class TableStatsMetaTest {
                 .setJobColumns(new HashSet<>()).setColName("col1").build();
         tableStatsMeta.update(jobInfo, table);
         Assertions.assertEquals(4, tableStatsMeta.rowCount);
+    }
+
+    @Test
+    void testFullPartitionSnapshotTracksJobsThatUpdatePartitionCounters() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        Pair<String, String> column = Pair.of("t", "v");
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM)
+                .setJobColumns(Collections.singleton(column));
+
+        tableMeta.update(builder.setAnalysisMethod(AnalysisMethod.SAMPLE).setEnablePartition(true).build(), table);
+        ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+
+        tableMeta.update(builder.setForceFull(true).setAnalysisMethod(AnalysisMethod.FULL).build(), table);
+        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+
+        builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE);
+        tableMeta.update(builder.setEnablePartition(false).build(), table);
+        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        tableMeta.update(builder.setEnablePartition(true).build(), table);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+    }
+
+    @Test
+    void testManualFullPartitionSnapshotRequiresAllPartitions() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        Pair<String, String> column = Pair.of("t", "v");
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
+                .setJobColumns(Collections.singleton(column)).setAnalysisMethod(AnalysisMethod.FULL)
+                .setEnablePartition(true);
+
+        tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
+        ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+
+        tableMeta.update(builder.setPartitionNames(Collections.emptySet()).build(), table);
+        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+
+        tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
+        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
     }
 
     @Test

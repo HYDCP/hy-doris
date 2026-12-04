@@ -167,13 +167,17 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         if (analyzedJob.userInject) {
             userInjected = true;
         }
+        boolean fullPartitionSnapshot = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
+                && tableIf != null && tableIf.isPartitionedTable();
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);
             if (colStatsMeta == null) {
-                colToColStatsMeta.put(colPair, new ColStatsMeta(analyzedJob.createTime, analyzedJob.analysisMethod,
+                colStatsMeta = new ColStatsMeta(analyzedJob.createTime, analyzedJob.analysisMethod,
                         analyzedJob.analysisType, analyzedJob.jobType, 0, analyzedJob.rowCount,
                         analyzedJob.updateRows, analyzedJob.tableVersion,
-                        analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null));
+                        analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null);
+                colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
+                colToColStatsMeta.put(colPair, colStatsMeta);
             } else {
                 colStatsMeta.updatedTime = analyzedJob.createTime;
                 colStatsMeta.analysisType = analyzedJob.analysisType;
@@ -183,10 +187,12 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                 colStatsMeta.rowCount = analyzedJob.rowCount;
                 colStatsMeta.tableVersion = analyzedJob.tableVersion;
                 if (analyzedJob.enablePartition) {
+                    colStatsMeta.fullPartitionSnapshot = false;
                     if (colStatsMeta.partitionUpdateRows == null) {
                         colStatsMeta.partitionUpdateRows = new ConcurrentHashMap<>();
                     }
                     colStatsMeta.partitionUpdateRows.putAll(analyzedJob.partitionUpdateRows);
+                    colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
                 }
             }
         }

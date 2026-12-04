@@ -132,7 +132,8 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         LOG.info("Analyze param: scanFullTable {}, partitionColumnTooMany {}, keyColumnTooMany {}",
                 scanFullTable, partitionColumnSampleTooManyRows, keyColumnSampleTooManyRows);
         LOG.debug(sql);
-        runQuery(sql);
+        // A sample can use the whole table when it fits the target and no LIMIT applies.
+        runQuery(sql, !scanFullTable || !params.get("limit").isEmpty());
     }
 
     protected ResultRow collectMinMax() {
@@ -312,7 +313,9 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Will do full collection for column {}", col.getName());
         }
-        if (StatisticsUtil.enablePartitionAnalyze() && tbl.isPartitionedTable()) {
+        boolean enablePartition = info.requiresFullPartitionCoverage()
+                ? info.enablePartition : StatisticsUtil.enablePartitionAnalyze();
+        if (enablePartition && tbl.isPartitionedTable()) {
             doPartitionTable();
         } else {
             StringSubstitutor stringSubstitutor = new StringSubstitutor(buildSqlParams());

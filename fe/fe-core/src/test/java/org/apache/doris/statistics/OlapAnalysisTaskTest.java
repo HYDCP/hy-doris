@@ -52,13 +52,73 @@ import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class OlapAnalysisTaskTest {
+
+    @Test
+    public void testManualFullAnalyzeRebuildsUnverifiedPartitions() throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        Mockito.when(table.getName()).thenReturn("t");
+        Mockito.when(table.getPartitionNames()).thenReturn(Collections.singleton("p"));
+        Mockito.when(table.getPartition("p")).thenReturn(new Partition(1, "p", index, null));
+        Mockito.when(index.getRowCount()).thenReturn(Long.MAX_VALUE);
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        tableMeta.partitionUpdateRows.put(1L, 10L);
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setIndexId(-1L).setColName("v")
+                .setJobColumns(Collections.singleton(Pair.of("t", "v"))).setPartitionNames(Collections.emptySet())
+                .setEnablePartition(true).setPartitionUpdateRows(tableMeta.partitionUpdateRows);
+        tableMeta.update(builder.setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.SAMPLE).build(), table);
+
+        new MockUp<AnalysisManager>() {
+            @Mock
+            public TableStatsMeta findTableStatsStatus(long tableId) {
+                return tableMeta;
+            }
+
+            @Mock
+            public void updatePartitionStatsCache(long catalogId, long dbId, long tableId, long indexId,
+                    Set<String> partitions, String colName) {}
+        };
+        List<String> partitionScans = new ArrayList<>();
+        OlapAnalysisTask task = new OlapAnalysisTask() {
+            @Override
+            protected void deleteNotExistPartitionStats(AnalysisInfo jobInfo) {}
+
+            @Override
+            protected Map<String, String> buildSqlParams() {
+                return Maps.newHashMap();
+            }
+
+            @Override
+            protected void runInsert(String sql) {
+                partitionScans.add(sql);
+            }
+
+            @Override
+            protected void runQuery(String sql) {}
+        };
+        task.info = builder.setJobType(JobType.MANUAL).setAnalysisMethod(AnalysisMethod.FULL).build();
+        task.tbl = table;
+        task.col = new Column("v", PrimitiveType.INT);
+        task.job = new AnalysisJob(task.info, Collections.emptyList());
+        task.doFull();
+        Assertions.assertEquals(1, partitionScans.size());
+        Assertions.assertTrue(partitionScans.get(0).contains("'p' AS `part_name`"));
+
+        tableMeta.update(task.info, table);
+        task.doFull();
+        Assertions.assertEquals(1, partitionScans.size());
+    }
 
     // test manual
     @Test
@@ -138,8 +198,9 @@ public class OlapAnalysisTaskTest {
                 return true;
             }
 
-                @Mock
-            public void runQuery(String sql) {
+            @Mock
+            public void runQuery(String sql, boolean sampled) {
+                Assertions.assertTrue(sampled);
                 Assertions.assertEquals("SELECT CONCAT(30001, '-', -1, '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, "
@@ -165,7 +226,8 @@ public class OlapAnalysisTaskTest {
 
         new MockUp<OlapAnalysisTask>() {
             @Mock
-            public void runQuery(String sql) {
+            public void runQuery(String sql, boolean sampled) {
+                Assertions.assertTrue(sampled);
                 Assertions.assertEquals("SELECT CONCAT('30001', '-', '-1', '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, ${ndvFunction} as `ndv`, "

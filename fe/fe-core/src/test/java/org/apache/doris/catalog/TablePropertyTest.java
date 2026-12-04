@@ -17,22 +17,91 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.meta.MetaContext;
+import org.apache.doris.persist.ModifyTablePropertyOperationLog;
+import org.apache.doris.persist.OperationType;
+import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.Maps;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
 public class TablePropertyTest {
+
+    @Test
+    public void testAutoAnalyzeModeDefaultsWithMissingProperties() {
+        OlapTable table = new OlapTable();
+        Assert.assertEquals(AutoAnalyzeMode.DEFAULT, table.getAutoAnalyzeMode());
+        table.setTableProperty(new TableProperty(null));
+        Assert.assertEquals(AutoAnalyzeMode.DEFAULT, table.getAutoAnalyzeMode());
+    }
+
+    @Test
+    public void testAutoAnalyzeModeReplayAndImage() throws Exception {
+        PartitionInfo partitionInfo = new PartitionInfo(PartitionType.UNPARTITIONED);
+        OlapTable table = new OlapTable(2, "t", Collections.emptyList(), KeysType.DUP_KEYS, partitionInfo, null);
+        table.addPartition(new Partition(3, "p", null, null));
+        Map<String, String> tableProperties = new HashMap<>();
+        tableProperties.put(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY, "table_policy");
+        table.setTableProperty(new TableProperty(tableProperties).buildStoragePolicy());
+        partitionInfo.setStoragePolicy(3, "partition_policy");
+        partitionInfo.setDataProperty(3, new DataProperty(TStorageMedium.SSD, Long.MAX_VALUE, "partition_policy"));
+        partitionInfo.setIsInMemory(3, true);
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(db.getTableOrMetaException(2L, TableType.OLAP)).thenReturn(table);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(catalog.getDbOrMetaException(1L)).thenReturn(db);
+        new MockUp<Env>() {
+            @Mock
+            public InternalCatalog getInternalCatalog() {
+                return catalog;
+            }
+        };
+
+        Assert.assertEquals(AutoAnalyzeMode.DEFAULT, table.getAutoAnalyzeMode());
+        for (AutoAnalyzeMode mode : new AutoAnalyzeMode[] {
+                AutoAnalyzeMode.SAMPLE, AutoAnalyzeMode.FULL, AutoAnalyzeMode.DEFAULT}) {
+            Map<String, String> properties = Collections.singletonMap(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE,
+                    mode.toPropertyValue());
+            ModifyTablePropertyOperationLog log = new ModifyTablePropertyOperationLog(1, 2, "t", properties);
+            ByteArrayOutputStream logBytes = new ByteArrayOutputStream();
+            log.write(new DataOutputStream(logBytes));
+            ModifyTablePropertyOperationLog persistedLog = ModifyTablePropertyOperationLog.read(
+                    new DataInputStream(new ByteArrayInputStream(logBytes.toByteArray())));
+            Env env = Env.getCurrentEnv();
+            env.replayModifyTableProperty(OperationType.OP_MODIFY_TABLE_PROPERTIES, persistedLog);
+            env.replayModifyTableProperty(OperationType.OP_MODIFY_TABLE_PROPERTIES, persistedLog);
+
+            ByteArrayOutputStream imageBytes = new ByteArrayOutputStream();
+            table.getTableProperty().write(new DataOutputStream(imageBytes));
+            table.setTableProperty(TableProperty.read(new DataInputStream(
+                    new ByteArrayInputStream(imageBytes.toByteArray()))));
+            Assert.assertEquals(mode, table.getAutoAnalyzeMode());
+            Assert.assertEquals("table_policy", table.getStoragePolicy());
+            Assert.assertEquals("partition_policy", partitionInfo.getStoragePolicy(3));
+            Assert.assertEquals("partition_policy", partitionInfo.getDataProperty(3).getStoragePolicy());
+            Assert.assertTrue(partitionInfo.getIsInMemory(3));
+        }
+    }
 
     @Test
     public void testNormal() throws IOException {

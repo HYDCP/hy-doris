@@ -18,18 +18,107 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Lists;
 import mockit.Expectations;
+import mockit.Mock;
+import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ColStatsDataTest {
+    @Test
+    public void testInconsistentAllNullSample() {
+        List<String> values = Arrays.asList("id", "0", "1", "2", "-1", "c", null,
+                "10", "0", "10", "0", "0", "40", "2026-12-04 10:00:00");
+        ColStatsData sample = new ColStatsData(new ResultRow(values));
+        // Zero is a valid bound and proves that the scan used for MIN/MAX found a non-NULL value.
+        Assertions.assertTrue(sample.isInconsistentAllNullSample());
+        SampleStatsRepair repair = new SampleStatsRepair(sample, 1, 0, 0);
+        Assertions.assertTrue(repair.matches(new ColStatsData(new ResultRow(values))));
+        values.set(13, "2026-12-04 10:00:01");
+        Assertions.assertFalse(repair.matches(new ColStatsData(new ResultRow(values))));
+
+        values.set(10, null);
+        values.set(11, "NULL");
+        Assertions.assertFalse(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        values.set(10, "0");
+        values.set(8, "1");
+        values.set(9, "9");
+        Assertions.assertFalse(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        Assertions.assertFalse(new ColStatsData().isInconsistentAllNullSample());
+    }
+
+    @Test
+    public void testRepairUsesTargetIndexColumnAndReleasesReadLockBeforeLoad() {
+        ResultRow row = new ResultRow(Arrays.asList("id", "0", "1", "2", "4", "c", null,
+                "10", "0", "10", "0", "0", "40", "2026-12-04 10:00:00"));
+        OlapTable table = Mockito.mock(OlapTable.class);
+        MaterializedIndexMeta rollup = Mockito.mock(MaterializedIndexMeta.class);
+        Column base = Mockito.mock(Column.class);
+        Column target = Mockito.mock(Column.class);
+        Mockito.when(base.getUniqueId()).thenReturn(5);
+        Mockito.when(target.getUniqueId()).thenReturn(9, 9, 9, 10);
+        Mockito.when(target.getType()).thenReturn(Type.INT);
+        Mockito.when(table.getColumn("c")).thenReturn(base);
+        Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.DEFAULT);
+        Mockito.when(table.getIndexMetaByIndexId(4)).thenReturn(rollup);
+        AtomicBoolean locked = new AtomicBoolean();
+        Mockito.doAnswer(invocation -> locked.getAndSet(true)).when(table).readLock();
+        Mockito.doAnswer(invocation -> locked.getAndSet(false)).when(table).readUnlock();
+        Mockito.when(rollup.getColumnByName("c")).thenAnswer(invocation -> {
+            Assertions.assertTrue(locked.get());
+            return target;
+        });
+        new MockUp<Env>() {
+            @Mock
+            public boolean isMaster() {
+                return true;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return true;
+            }
+        };
+        AtomicInteger repositoryReads = new AtomicInteger();
+        new MockUp<StatisticsRepository>() {
+            @Mock
+            public List<ResultRow> loadColStats(long catalogId, long dbId, long tableId, long indexId, String colName) {
+                Assertions.assertFalse(locked.get());
+                Assertions.assertEquals(4, indexId);
+                repositoryReads.incrementAndGet();
+                return Collections.singletonList(row);
+            }
+        };
+        SampleStatsRepair repair = SampleStatsRepair.forSample(new ColStatsData(row), table);
+        Assertions.assertNotNull(repair);
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Assertions.assertTrue(repair.isCurrent(table, manager));
+        Assertions.assertFalse(repair.isCurrent(table, manager));
+        Assertions.assertEquals(1, repositoryReads.get());
+        Mockito.verify(table, Mockito.never()).getColumn("c");
+    }
+
     @Test
     public void testConstructNotNull() {
         List<String> values = Lists.newArrayList();

@@ -18,6 +18,8 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -31,7 +33,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 
 public class AnalysisJobTest {
 
@@ -49,8 +59,9 @@ public class AnalysisJobTest {
         AtomicInteger writeBufInvokeTimes = new AtomicInteger();
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void writeBuf() {
+            protected Runnable flushBuffer() {
                 writeBufInvokeTimes.incrementAndGet();
+                return null;
             }
 
             @Mock
@@ -80,8 +91,9 @@ public class AnalysisJobTest {
 
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void flushBuffer() {
+            protected Runnable flushBuffer() {
                 writeBufInvokeTimes.incrementAndGet();
+                return null;
             }
 
             @Mock
@@ -111,8 +123,9 @@ public class AnalysisJobTest {
 
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void flushBuffer() {
+            protected Runnable flushBuffer() {
                 writeBufInvokeTimes.incrementAndGet();
+                return null;
             }
 
             @Mock
@@ -180,9 +193,6 @@ public class AnalysisJobTest {
 
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         job.flushBuffer();
 
@@ -202,9 +212,6 @@ public class AnalysisJobTest {
                 // DO NOTHING
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.buf.add(new ColStatsData());
@@ -230,15 +237,154 @@ public class AnalysisJobTest {
 
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         job.buf.add(new ColStatsData());
         job.flushBuffer();
         Assertions.assertEquals(0, job.queryFinished.size());
         Assertions.assertEquals(0, job.buf.size());
         Assertions.assertEquals("d8c3a1696769a1862331eec30d2c1ecb", job.stmtExecutor.getContext().getSqlHash());
+    }
+
+    @Test
+    public void testPublishColumnStatsOnlyAfterInsert(@Mocked OlapAnalysisTask task) {
+        List<String> operations = new ArrayList<>();
+        AtomicBoolean failInsert = new AtomicBoolean();
+        new MockUp<AnalysisJob>() {
+            @Mock
+            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                operations.add("insert");
+                if (failInsert.get()) {
+                    throw new IllegalStateException("insert failed");
+                }
+            }
+
+            @Mock
+            public void updateTaskState(AnalysisState state, String message) {}
+
+            @Mock
+            public void deregisterJob() {}
+        };
+        new MockUp<StatisticsCache>() {
+            @Mock
+            public void updateLocalColumnStats(ColStatsData data) {
+                operations.add("cache");
+            }
+        };
+        AnalysisInfo info = new AnalysisInfoBuilder().build();
+        ColStatsData stats = new ColStatsData();
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
+        job.appendColumnStats(task, stats, false);
+        Assertions.assertEquals(Arrays.asList("insert", "cache"), operations);
+
+        operations.clear();
+        failInsert.set(true);
+        AnalysisJob failedJob = new AnalysisJob(info, Collections.singletonList(task));
+        Assertions.assertThrows(RuntimeException.class, () -> failedJob.appendColumnStats(task, stats, false));
+        Assertions.assertEquals(Collections.singletonList("insert"), operations);
+    }
+
+    @Test
+    public void testSlowFollowerDoesNotHoldPublishLockAndPreservesOrder() throws Exception {
+        long tableId = 15;
+        CountDownLatch slowFollower = new CountDownLatch(1);
+        CountDownLatch releaseFollower = new CountDownLatch(1);
+        CountDownLatch nextLocalUpdate = new CountDownLatch(1);
+        List<String> delivered = new ArrayList<>();
+        ColStatsData first = new ColStatsData();
+        ColStatsData second = new ColStatsData();
+        new MockUp<AnalysisJob>() {
+            @Mock
+            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {}
+
+            @Mock
+            public void updateTaskState(AnalysisState state, String msg) {}
+        };
+        new MockUp<StatisticsCache>() {
+            @Mock
+            void updateLocalColumnStats(ColStatsData data) {
+                if (data == second) {
+                    nextLocalUpdate.countDown();
+                }
+            }
+
+            @Mock
+            void sendColumnStatsToFollowers(List<ColStatsData> stats) throws InterruptedException {
+                if (stats.get(0) == first) {
+                    slowFollower.countDown();
+                    Assertions.assertTrue(releaseFollower.await(10, TimeUnit.SECONDS));
+                }
+                delivered.add(stats.get(0) == first ? "sample" : "injection");
+            }
+        };
+        // A real job repeatedly publishing batches must also release its own monitor for the next task.
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public int getInsertMergeCount() {
+                return 1;
+            }
+        };
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).build();
+        OlapAnalysisTask firstTask = new OlapAnalysisTask();
+        OlapAnalysisTask secondTask = new OlapAnalysisTask();
+        AnalysisJob job = new AnalysisJob(info, Arrays.asList(firstTask, secondTask));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> firstPublish = executor.submit(() -> job.appendColumnStats(firstTask, first, false));
+            Assertions.assertTrue(slowFollower.await(10, TimeUnit.SECONDS));
+            Lock lock = job.analysisManager.getStatisticsPublishLock(tableId);
+            Assertions.assertTrue(lock.tryLock(10, TimeUnit.SECONDS));
+            StatisticsCache.FollowerUpdate invalidation;
+            try {
+                invalidation = Env.getCurrentEnv().getStatisticsCache()
+                        .orderFollowerUpdate(tableId, () -> delivered.add("invalidation"));
+            } finally {
+                lock.unlock();
+            }
+            invalidation.dispatch();
+            Future<?> nextPublish = executor.submit(() -> job.appendColumnStats(secondTask, second, false));
+            Assertions.assertTrue(nextLocalUpdate.await(10, TimeUnit.SECONDS));
+            Assertions.assertFalse(nextPublish.isDone());
+            releaseFollower.countDown();
+            firstPublish.get(10, TimeUnit.SECONDS);
+            nextPublish.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(Arrays.asList("sample", "invalidation", "injection"), delivered);
+        } finally {
+            releaseFollower.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDisablingRepairDuringScanPreventsPublication(@Mocked OlapAnalysisTask task) {
+        AtomicBoolean enabled = new AtomicBoolean(true);
+        AtomicInteger inserts = new AtomicInteger();
+        OlapTable table = new OlapTable();
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return enabled.get();
+            }
+
+            @Mock
+            public TableIf findTable(long catalogId, long dbId, long tableId) {
+                return table;
+            }
+        };
+        new MockUp<AnalysisJob>() {
+            @Mock
+            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                inserts.incrementAndGet();
+            }
+        };
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(16).build();
+        ColStatsData sample = new ColStatsData(new StatsId("sample", 0, 1, 16, -1, "a", null));
+        info.sampleRepair = new SampleStatsRepair(sample, 1, 2, 3);
+        task.info = info;
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
+        enabled.set(false);
+        job.appendColumnStats(task, sample, false);
+        Assertions.assertEquals(0, inserts.get());
+        Assertions.assertTrue(job.buf.isEmpty());
     }
 
 }

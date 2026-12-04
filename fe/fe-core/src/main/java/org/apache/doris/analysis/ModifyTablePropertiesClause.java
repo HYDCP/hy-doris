@@ -351,6 +351,11 @@ public class ModifyTablePropertiesClause extends AlterTableClause {
             // do nothing, will be analyzed when creating alter job
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ROW_STORE_COLUMNS)) {
             // do nothing, will be analyzed when creating alter job
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)) {
+            String key = PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE;
+            properties.put(key, PropertyAnalyzer.analyzeAutoAnalyzeMode(properties.get(key)));
+            this.needTableStable = false;
+            this.opType = AlterOpType.MODIFY_TABLE_PROPERTY_SYNC;
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)) {
             String analyzePolicy = properties.getOrDefault(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY, "");
             if (analyzePolicy != null

@@ -565,6 +565,12 @@ public class Alter {
                 .getCatalogOrException(ctlName, catalog -> new DdlException("Unknown catalog " + catalog))
                 .getDbOrDdlException(dbName);
         TableIf tableIf = dbIf.getTableOrDdlException(tableName);
+        if (tableIf.getType() != TableType.OLAP && stmt.getOps().stream()
+                .filter(ModifyTablePropertiesClause.class::isInstance)
+                .anyMatch(clause -> clause.getProperties()
+                        .containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE))) {
+            throw new DdlException("auto_analyze_mode is only supported on internal OLAP tables");
+        }
         List<AlterClause> alterClauses = Lists.newArrayList();
         // some operations will take long time to process, need to be done outside the table lock
         boolean needProcessOutsideTableLock = false;
@@ -631,7 +637,18 @@ public class Alter {
                 }
             } else if (alterClause instanceof ModifyTablePropertiesClause) {
                 Map<String, String> properties = alterClause.getProperties();
-                ((SchemaChangeHandler) schemaChangeHandler).updateTableProperties(db, tableName, properties);
+                String autoAnalyzeMode = properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE);
+                if (autoAnalyzeMode != null) {
+                    OlapTable table = (OlapTable) tableIf;
+                    table.writeLockOrDdlException();
+                    try {
+                        Env.getCurrentEnv().modifyAutoAnalyzeMode(db, table, autoAnalyzeMode);
+                    } finally {
+                        table.writeUnlock();
+                    }
+                } else {
+                    ((SchemaChangeHandler) schemaChangeHandler).updateTableProperties(db, tableName, properties);
+                }
             } else if (alterClause instanceof AlterMultiPartitionClause) {
                 if (!((AlterMultiPartitionClause) alterClause).isTempPartition()) {
                     DynamicPartitionUtil.checkAlterAllowed(
