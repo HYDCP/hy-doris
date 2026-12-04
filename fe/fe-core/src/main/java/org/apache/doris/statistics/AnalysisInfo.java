@@ -171,6 +171,10 @@ public class AnalysisInfo implements Writable {
     @SerializedName("createTime")
     public final long createTime = System.currentTimeMillis();
 
+    // Only the live automatic job needs its setting and the repair's source result.
+    transient boolean sampleRepairAllowed;
+    transient SampleStatsRepair sampleRepair;
+
     @SerializedName("startTime")
     public long startTime;
 
@@ -308,6 +312,10 @@ public class AnalysisInfo implements Writable {
 
     public boolean isJob() {
         return taskId == -1;
+    }
+
+    public boolean isForcedFullAutoAnalyze() {
+        return jobType == JobType.SYSTEM && forceFull;
     }
 
     public void addTaskId(long taskId) {

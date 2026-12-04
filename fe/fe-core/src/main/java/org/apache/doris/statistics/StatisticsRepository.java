@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.locks.Lock;
 
 /**
  * All the logic that interacts with internal statistics table should be placed here.
@@ -373,26 +374,32 @@ public class StatisticsRepository {
         params.put("dataSize", String.valueOf(columnStatistic.dataSize));
 
         if (partitionIds.isEmpty()) {
-            // update table granularity statistics
             params.put("partId", "NULL");
-            StatisticsUtil.execUpdate(INSERT_INTO_COLUMN_STATISTICS_FOR_ALTER, params);
-            ColStatsData data = new ColStatsData(constructId(objects.table.getId(), indexId, colName),
-                    objects.catalog.getId(), objects.db.getId(), objects.table.getId(), indexId, colName,
-                    null, columnStatistic);
-            Env.getCurrentEnv().getStatisticsCache().syncColStats(data);
-            AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
-                    .setTblUpdateTime(objects.table.getUpdateTime())
-                    .setColName("")
-                    .setRowCount((long) Double.parseDouble(rowCount))
-                    .setJobColumns(Sets.newHashSet())
-                    .setUserInject(true)
-                    .setJobType(AnalysisInfo.JobType.MANUAL)
-                    .build();
-            if (objects.table instanceof OlapTable) {
-                indexId = indexId == -1 ? ((OlapTable) objects.table).getBaseIndexId() : indexId;
-                mockedJobInfo.addIndexRowCount(indexId, (long) Double.parseDouble(rowCount));
+            AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
+            Lock publishLock = manager.getStatisticsPublishLock(objects.table.getId());
+            publishLock.lock();
+            try {
+                StatisticsUtil.execUpdate(INSERT_INTO_COLUMN_STATISTICS_FOR_ALTER, params);
+                ColStatsData data = new ColStatsData(constructId(objects.table.getId(), indexId, colName),
+                        objects.catalog.getId(), objects.db.getId(), objects.table.getId(), indexId, colName,
+                        null, columnStatistic);
+                Env.getCurrentEnv().getStatisticsCache().syncColStats(data);
+                AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
+                        .setTblUpdateTime(objects.table.getUpdateTime())
+                        .setColName("")
+                        .setRowCount((long) Double.parseDouble(rowCount))
+                        .setJobColumns(Sets.newHashSet())
+                        .setUserInject(true)
+                        .setJobType(AnalysisInfo.JobType.MANUAL)
+                        .build();
+                if (objects.table instanceof OlapTable) {
+                    indexId = indexId == -1 ? ((OlapTable) objects.table).getBaseIndexId() : indexId;
+                    mockedJobInfo.addIndexRowCount(indexId, (long) Double.parseDouble(rowCount));
+                }
+                manager.updateTableStatsForAlterStats(mockedJobInfo, objects.table);
+            } finally {
+                publishLock.unlock();
             }
-            Env.getCurrentEnv().getAnalysisManager().updateTableStatsForAlterStats(mockedJobInfo, objects.table);
         } else {
             // update partition granularity statistics
             for (Long partitionId : partitionIds) {

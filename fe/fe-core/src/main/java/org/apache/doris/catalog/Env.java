@@ -128,6 +128,7 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.common.util.SmallFileMgr;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
@@ -3474,6 +3475,10 @@ public class Env {
     public boolean createTable(CreateTableStmt stmt) throws UserException {
         CatalogIf<?> catalogIf = catalogMgr.getCatalogOrException(stmt.getCatalogName(),
                 catalog -> new DdlException(("Unknown catalog " + catalog)));
+        if (!(catalogIf instanceof InternalCatalog) && stmt.getProperties() != null
+                && stmt.getProperties().containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)) {
+            throw new DdlException("auto_analyze_mode is only supported on permanent internal OLAP tables");
+        }
         return catalogIf.createTable(stmt);
     }
 
@@ -3649,6 +3654,12 @@ public class Env {
             // min load replica num
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_MIN_LOAD_REPLICA_NUM).append("\" = \"");
             sb.append(olapTable.getMinLoadReplicaNum()).append("\"");
+        }
+
+        AutoAnalyzeMode autoAnalyzeMode = olapTable.getAutoAnalyzeMode();
+        if (autoAnalyzeMode != AutoAnalyzeMode.DEFAULT) {
+            sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE).append("\" = \"")
+                    .append(autoAnalyzeMode.toPropertyValue()).append("\"");
         }
 
         // bloom filter
@@ -5648,6 +5659,13 @@ public class Env {
         editLog.logModifyTableProperties(info);
     }
 
+    public void modifyAutoAnalyzeMode(Database db, OlapTable table, String value) {
+        Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
+        table.setAutoAnalyzeMode(value);
+        editLog.logModifyTableProperties(new ModifyTablePropertyOperationLog(db.getId(), table.getId(),
+                table.getName(), ImmutableMap.of(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE, value)));
+    }
+
     public void updateBinlogConfig(Database db, OlapTable table, BinlogConfig newBinlogConfig) {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
 
@@ -5676,6 +5694,11 @@ public class Env {
         OlapTable olapTable = (OlapTable) db.getTableOrMetaException(tableId, TableType.OLAP);
         olapTable.writeLock();
         try {
+            if (opCode == OperationType.OP_MODIFY_TABLE_PROPERTIES && properties.size() == 1
+                    && properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)) {
+                olapTable.setAutoAnalyzeMode(properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE));
+                return;
+            }
             TableProperty tableProperty = olapTable.getTableProperty();
             if (tableProperty == null) {
                 tableProperty = new TableProperty(properties).buildProperty(opCode);

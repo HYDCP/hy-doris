@@ -18,6 +18,7 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -27,9 +28,33 @@ import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 
 public class ColStatsDataTest {
+    @Test
+    public void testInconsistentAllNullSample() {
+        List<String> values = Arrays.asList("id", "0", "1", "2", "-1", "c", null,
+                "10", "0", "10", "0", "0", "40", "2026-12-04 10:00:00");
+        ColStatsData sample = new ColStatsData(new ResultRow(values));
+        // Zero is a valid bound and proves that the scan used for MIN/MAX found a non-NULL value.
+        Assertions.assertTrue(sample.isInconsistentAllNullSample());
+        SampleStatsRepair repair = new SampleStatsRepair(sample, new OlapTable(),
+                new Column("c", PrimitiveType.INT));
+        Assertions.assertTrue(repair.matches(new ColStatsData(new ResultRow(values))));
+        values.set(13, "2026-12-04 10:00:01");
+        Assertions.assertFalse(repair.matches(new ColStatsData(new ResultRow(values))));
+
+        values.set(10, null);
+        values.set(11, "NULL");
+        Assertions.assertFalse(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        values.set(10, "0");
+        values.set(8, "1");
+        values.set(9, "9");
+        Assertions.assertFalse(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        Assertions.assertFalse(new ColStatsData().isInconsistentAllNullSample());
+    }
+
     @Test
     public void testConstructNotNull() {
         List<String> values = Lists.newArrayList();

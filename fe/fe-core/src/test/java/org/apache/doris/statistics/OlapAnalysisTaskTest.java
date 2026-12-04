@@ -138,8 +138,9 @@ public class OlapAnalysisTaskTest {
                 return true;
             }
 
-                @Mock
-            public void runQuery(String sql) {
+            @Mock
+            public void runQuery(String sql, boolean sampled) {
+                Assertions.assertTrue(sampled);
                 Assertions.assertEquals("SELECT CONCAT(30001, '-', -1, '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, "
@@ -165,7 +166,8 @@ public class OlapAnalysisTaskTest {
 
         new MockUp<OlapAnalysisTask>() {
             @Mock
-            public void runQuery(String sql) {
+            public void runQuery(String sql, boolean sampled) {
+                Assertions.assertTrue(sampled);
                 Assertions.assertEquals("SELECT CONCAT('30001', '-', '-1', '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, ${ndvFunction} as `ndv`, "

@@ -21,11 +21,14 @@ import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
@@ -36,6 +39,7 @@ import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -158,7 +162,7 @@ public class StatisticsAutoCollectorTest {
     }
 
     @Test
-    public void testCreateAnalyzeJobForTbl() {
+    public void testCreateAnalyzeJobForTbl() throws DdlException {
         StatisticsAutoCollector collector = new StatisticsAutoCollector();
         OlapTable table = Mockito.mock(OlapTable.class);
         Database db = Mockito.mock(Database.class);
@@ -169,18 +173,30 @@ public class StatisticsAutoCollectorTest {
         Mockito.when(catalog.getId()).thenReturn(10L);
 
 
-        Assertions.assertNull(collector.createAnalyzeJobForTbl(table, null, null, AnalysisMethod.SAMPLE, 100, null, 10));
+        Assertions.assertNull(collector.createAnalyzeJobForTbl(table, null, null, AnalysisMethod.SAMPLE, 100, null, 10,
+                AutoAnalyzeMode.DEFAULT, true));
 
         Set<Pair<String, String>> jobColumns = Sets.newHashSet();
         jobColumns.add(Pair.of("a", "b"));
         jobColumns.add(Pair.of("c", "d"));
-        AnalysisInfo analyzeJobForTbl = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH, AnalysisMethod.SAMPLE, 100,
-                null, 10);
+        AnalysisInfo analyzeJobForTbl = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH,
+                AnalysisMethod.SAMPLE, 100, null, 10, AutoAnalyzeMode.SAMPLE, false);
         Assertions.assertEquals("[a:b,c:d]", analyzeJobForTbl.colName);
         Assertions.assertEquals(JobPriority.HIGH, analyzeJobForTbl.priority);
         Assertions.assertEquals(AnalysisMethod.SAMPLE, analyzeJobForTbl.analysisMethod);
         Assertions.assertEquals(100, analyzeJobForTbl.rowCount);
         Assertions.assertEquals(10, analyzeJobForTbl.tableVersion);
+        Assertions.assertFalse(analyzeJobForTbl.forceFull);
+        Assertions.assertFalse(analyzeJobForTbl.enablePartition);
+        Assertions.assertTrue(analyzeJobForTbl.sampleRows > 0);
+
+        AnalysisInfo fullJob = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH,
+                AnalysisMethod.FULL, 100, null, 10, AutoAnalyzeMode.FULL, true);
+        AnalysisInfo fullTask = new AnalysisInfoBuilder(fullJob).build();
+        Assertions.assertEquals(AnalysisMethod.FULL, fullTask.analysisMethod);
+        Assertions.assertEquals(-1, fullTask.sampleRows);
+        Assertions.assertTrue(fullTask.isForcedFullAutoAnalyze());
+        Assertions.assertTrue(fullTask.enablePartition);
     }
 
     @Test
@@ -200,5 +216,84 @@ public class StatisticsAutoCollectorTest {
         // ready to sample
         Assertions.assertTrue(collector.readyToSample(table, 100, null, null, true));
 
+    }
+
+    @Test
+    public void testProcessOneJobUsesModeSnapshot() throws DdlException {
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enablePartitionAnalyze() {
+                return true;
+            }
+        };
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Database db = Mockito.mock(Database.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        MaterializedIndexMeta index = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.SAMPLE, AutoAnalyzeMode.FULL,
+                AutoAnalyzeMode.DEFAULT);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.when(table.getRowCount()).thenReturn(100L);
+        Mockito.when(table.getIndexIdByName("t")).thenReturn(1L);
+        Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(index);
+        Mockito.when(index.getColumnByName("v")).thenReturn(new Column("v", PrimitiveType.INT));
+        Mockito.when(index.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+        List<AnalysisInfo> jobs = new ArrayList<>();
+        StatisticsAutoCollector collector = new StatisticsAutoCollector() {
+            @Override
+            protected void executeSystemAnalysisJob(AnalysisInfo jobInfo) {
+                jobs.add(jobInfo);
+            }
+        };
+        Set<Pair<String, String>> columns = Sets.newHashSet(Pair.of("t", "v"));
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Assertions.assertEquals(3, jobs.size());
+        Assertions.assertEquals(AnalysisMethod.SAMPLE, jobs.get(0).analysisMethod);
+        Assertions.assertFalse(jobs.get(0).enablePartition);
+        Assertions.assertEquals(AnalysisMethod.FULL, jobs.get(1).analysisMethod);
+        Assertions.assertTrue(jobs.get(1).isForcedFullAutoAnalyze());
+        Assertions.assertTrue(jobs.get(1).enablePartition);
+        Assertions.assertEquals(AnalysisMethod.FULL, jobs.get(2).analysisMethod);
+        Assertions.assertFalse(jobs.get(2).isForcedFullAutoAnalyze());
+        Mockito.verify(table, Mockito.times(3)).getAutoAnalyzeMode();
+    }
+
+    @Test
+    public void testExplicitSampleChecksEligibilityBeforeEmptyTableCleanup() throws DdlException {
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+        };
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(1L);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.SAMPLE);
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        Mockito.when(manager.findTableStatsStatus(1L)).thenReturn(tableMeta);
+        StatisticsAutoCollector collector = new StatisticsAutoCollector();
+        Set<Pair<String, String>> columns = Sets.newHashSet(Pair.of("t", "v"));
+
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        tableMeta.userInjected = true;
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Mockito.verify(table, Mockito.never()).getRowCount();
+        Mockito.verify(manager, Mockito.never()).removeTableStats(1L);
     }
 }

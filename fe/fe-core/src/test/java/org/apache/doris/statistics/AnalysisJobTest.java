@@ -31,6 +31,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class AnalysisJobTest {
@@ -49,7 +51,7 @@ public class AnalysisJobTest {
         AtomicInteger writeBufInvokeTimes = new AtomicInteger();
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void writeBuf() {
+            protected void flushBuffer() {
                 writeBufInvokeTimes.incrementAndGet();
             }
 
@@ -180,9 +182,6 @@ public class AnalysisJobTest {
 
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         job.flushBuffer();
 
@@ -202,9 +201,6 @@ public class AnalysisJobTest {
                 // DO NOTHING
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.buf.add(new ColStatsData());
@@ -230,15 +226,50 @@ public class AnalysisJobTest {
 
             }
 
-            @Mock
-            protected void syncLoadStats() {
-            }
         };
         job.buf.add(new ColStatsData());
         job.flushBuffer();
         Assertions.assertEquals(0, job.queryFinished.size());
         Assertions.assertEquals(0, job.buf.size());
         Assertions.assertEquals("d8c3a1696769a1862331eec30d2c1ecb", job.stmtExecutor.getContext().getSqlHash());
+    }
+
+    @Test
+    public void testPublishColumnStatsOnlyAfterInsert(@Mocked OlapAnalysisTask task) {
+        List<String> operations = new ArrayList<>();
+        AtomicBoolean failInsert = new AtomicBoolean();
+        new MockUp<AnalysisJob>() {
+            @Mock
+            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                operations.add("insert");
+                if (failInsert.get()) {
+                    throw new IllegalStateException("insert failed");
+                }
+            }
+
+            @Mock
+            public void updateTaskState(AnalysisState state, String message) {}
+
+            @Mock
+            public void deregisterJob() {}
+        };
+        new MockUp<StatisticsCache>() {
+            @Mock
+            public void syncColStats(ColStatsData data) {
+                operations.add("cache");
+            }
+        };
+        AnalysisInfo info = new AnalysisInfoBuilder().build();
+        ColStatsData stats = new ColStatsData();
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
+        job.appendColumnStats(task, stats, false);
+        Assertions.assertEquals(Arrays.asList("insert", "cache"), operations);
+
+        operations.clear();
+        failInsert.set(true);
+        AnalysisJob failedJob = new AnalysisJob(info, Collections.singletonList(task));
+        Assertions.assertThrows(RuntimeException.class, () -> failedJob.appendColumnStats(task, stats, false));
+        Assertions.assertEquals(Collections.singletonList("insert"), operations);
     }
 
 }

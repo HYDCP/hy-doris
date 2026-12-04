@@ -18,6 +18,7 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -37,6 +38,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.locks.Lock;
 
 public class AnalysisJob {
 
@@ -48,9 +50,12 @@ public class AnalysisJob {
 
     protected List<ColStatsData> buf;
 
+    private final List<ColStatsData> pendingCacheUpdates = new ArrayList<>();
+    private final List<SampleStatsRepair> pendingSampleRepairs = new ArrayList<>();
+
     protected StmtExecutor stmtExecutor;
 
-    protected boolean killed;
+    protected volatile boolean killed;
 
     protected long start;
 
@@ -81,6 +86,19 @@ public class AnalysisJob {
         buf.addAll(statsData);
         queryFinished.add(task);
         markOneTaskDone();
+    }
+
+    public synchronized void appendColumnStats(BaseAnalysisTask task, ColStatsData stats, boolean sampled) {
+        pendingCacheUpdates.add(stats);
+        if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
+                && stats.isInconsistentAllNullSample()) {
+            LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
+                    jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
+            if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                pendingSampleRepairs.add(new SampleStatsRepair(stats, (OlapTable) task.tbl, task.col));
+            }
+        }
+        appendBuf(task, Collections.singletonList(stats));
     }
 
     protected void markOneTaskDone() {
@@ -119,6 +137,28 @@ public class AnalysisJob {
         if (killed) {
             return;
         }
+        // Serialize replacement of a sampled result with other publications for this table.
+        Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
+        publishLock.lock();
+        try {
+            publishBufferedStats();
+        } finally {
+            publishLock.unlock();
+        }
+    }
+
+    private void publishBufferedStats() {
+        if (killed) {
+            return;
+        }
+        if (jobInfo.sampleRepair != null && !jobInfo.sampleRepair.isCurrent(jobInfo.getTable(), analysisManager)) {
+            for (BaseAnalysisTask task : queryFinished) {
+                analysisManager.updateTaskStatus(task.info, AnalysisState.FAILED,
+                        "Sample repair was superseded or disabled", System.currentTimeMillis());
+            }
+            clearBuffer();
+            return;
+        }
         // buf could be empty when nothing need to do,r for example user submit an analysis task for table with no data
         // change
         if (!buf.isEmpty())  {
@@ -137,9 +177,24 @@ public class AnalysisJob {
                 throw new RuntimeException("Failed to analyze: " + t.getMessage());
             }
         }
+        if (killed) {
+            return;
+        }
+        for (ColStatsData stats : pendingCacheUpdates) {
+            Env.getCurrentEnv().getStatisticsCache().syncColStats(stats);
+        }
         updateTaskState(AnalysisState.FINISHED, "");
+        for (SampleStatsRepair repair : pendingSampleRepairs) {
+            Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
+        }
+        clearBuffer();
+    }
+
+    private void clearBuffer() {
         queryFinished.clear();
         buf.clear();
+        pendingCacheUpdates.clear();
+        pendingSampleRepairs.clear();
     }
 
     protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {

@@ -83,6 +83,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.reflect.TypeToken;
+import com.google.common.util.concurrent.Striped;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -120,9 +121,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
+    private final Striped<Lock> statisticsPublishLocks = Striped.lazyWeakLock(256);
+
+    Lock getStatisticsPublishLock(long tableId) {
+        return statisticsPublishLocks.get(tableId);
+    }
 
     private static final Logger LOG = LogManager.getLogger(AnalysisManager.class);
 
@@ -686,30 +693,36 @@ public class AnalysisManager implements Writable {
             return;
         }
 
-        TableStatsMeta tableStats = findTableStatsStatus(dropStatsStmt.getTblId());
-        if (tableStats == null) {
-            return;
-        }
-        Set<String> cols = dropStatsStmt.getColumnNames();
-        PartitionNames partitionNames = dropStatsStmt.getPartitionNames();
-        long catalogId = dropStatsStmt.getCatalogIdId();
-        long dbId = dropStatsStmt.getDbId();
         long tblId = dropStatsStmt.getTblId();
-        TableIf table = StatisticsUtil.findTable(catalogId, dbId, tblId);
-        // Remove tableMetaStats if drop whole table stats.
-        if (cols == null && (!table.isPartitionedTable() || partitionNames == null
-                || partitionNames.isStar() || partitionNames.getPartitionNames() == null)) {
-            removeTableStats(tblId);
-            Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tblId));
+        Lock publishLock = getStatisticsPublishLock(tblId);
+        publishLock.lock();
+        try {
+            TableStatsMeta tableStats = findTableStatsStatus(tblId);
+            if (tableStats == null) {
+                return;
+            }
+            Set<String> cols = dropStatsStmt.getColumnNames();
+            PartitionNames partitionNames = dropStatsStmt.getPartitionNames();
+            long catalogId = dropStatsStmt.getCatalogIdId();
+            long dbId = dropStatsStmt.getDbId();
+            TableIf table = StatisticsUtil.findTable(catalogId, dbId, tblId);
+            // Remove tableMetaStats if drop whole table stats.
+            if (cols == null && (!table.isPartitionedTable() || partitionNames == null
+                    || partitionNames.isStar() || partitionNames.getPartitionNames() == null)) {
+                removeTableStats(tblId);
+                Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tblId));
+            }
+            invalidateLocalStats(catalogId, dbId, tblId, cols, tableStats, partitionNames);
+            // Drop stats ddl is master only operation.
+            Set<String> partitions = null;
+            if (partitionNames != null && !partitionNames.isStar() && partitionNames.getPartitionNames() != null) {
+                partitions = new HashSet<>(partitionNames.getPartitionNames());
+            }
+            invalidateRemoteStats(catalogId, dbId, tblId, cols, partitions, false);
+            StatisticsRepository.dropStatistics(catalogId, dbId, tblId, cols, partitions);
+        } finally {
+            publishLock.unlock();
         }
-        invalidateLocalStats(catalogId, dbId, tblId, cols, tableStats, partitionNames);
-        // Drop stats ddl is master only operation.
-        Set<String> partitions = null;
-        if (partitionNames != null && !partitionNames.isStar() && partitionNames.getPartitionNames() != null) {
-            partitions = new HashSet<>(partitionNames.getPartitionNames());
-        }
-        invalidateRemoteStats(catalogId, dbId, tblId, cols, partitions, false);
-        StatisticsRepository.dropStatistics(catalogId, dbId, tblId, cols, partitions);
     }
 
     public void dropStats(TableIf table, PartitionNames partitionNames) {
@@ -745,6 +758,8 @@ public class AnalysisManager implements Writable {
 
         @Override
         public void run() {
+            Lock publishLock = getStatisticsPublishLock(tableId);
+            publishLock.lock();
             try {
                 if (isMaster) {
                     // Drop stats ddl is master only operation.
@@ -761,6 +776,8 @@ public class AnalysisManager implements Writable {
             } catch (Throwable t) {
                 LOG.info("Failed to async drop stats for table {}.{}.{}, reason: {}",
                         catalogId, dbId, tableId, t.getMessage());
+            } finally {
+                publishLock.unlock();
             }
         }
     }

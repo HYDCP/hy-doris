@@ -1239,6 +1239,12 @@ public class InternalCatalog implements CatalogIf<Database> {
      */
     public boolean createTable(CreateTableStmt stmt) throws UserException {
         String engineName = stmt.getEngineName();
+        if (stmt.getProperties() != null
+                && stmt.getProperties().containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)
+                && (!engineName.equals("olap") || stmt.isExternal() || stmt.isTemp()
+                        || OlapTableFactory.getTableType(stmt) != TableType.OLAP)) {
+            throw new DdlException("auto_analyze_mode is only supported on permanent internal OLAP tables");
+        }
         String dbName = stmt.getDbName();
         String tableName = stmt.getTableName();
         String tableShowName = tableName;
@@ -2571,6 +2577,10 @@ public class InternalCatalog implements CatalogIf<Database> {
         // set base index info to table
         // this should be done before create partition.
         Map<String, String> properties = stmt.getProperties();
+        if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)) {
+            olapTable.setAutoAnalyzeMode(PropertyAnalyzer.analyzeAutoAnalyzeMode(
+                    properties.remove(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE)));
+        }
 
         if (stmt.isTemp()) {
             properties.put("binlog.enable", "false");

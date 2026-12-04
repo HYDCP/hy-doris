@@ -50,7 +50,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.text.MessageFormat;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -367,6 +366,10 @@ public abstract class BaseAnalysisTask {
         String idxName = info.indexId == -1 ? tbl.getName() : ((OlapTable) tbl).getIndexNameById(info.indexId);
         ColStatsMeta columnStatsMeta = tableStatsStatus == null
                 ? null : tableStatsStatus.findColumnStatsMeta(idxName, col.getName());
+        boolean forceFullAutoAnalyze = info.isForcedFullAutoAnalyze();
+        // A legacy snapshot may contain update counters for partitions it never analyzed.
+        boolean canReusePartitionStats = columnStatsMeta != null
+                && (!forceFullAutoAnalyze || columnStatsMeta.fullPartitionSnapshot);
         boolean hasHughPartition = false;
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();
@@ -376,7 +379,8 @@ public abstract class BaseAnalysisTask {
             if (partition != null) {
                 // For huge partition, skip analyze it.
                 long partitionRowCount = partition.getBaseIndex().getRowCount();
-                if (partitionRowCount > hugePartitionThreshold && AnalysisInfo.JobType.SYSTEM.equals(info.jobType)) {
+                if (partitionRowCount > hugePartitionThreshold && AnalysisInfo.JobType.SYSTEM.equals(info.jobType)
+                        && !forceFullAutoAnalyze) {
                     hasHughPartition = true;
                     // -1 means it's skipped because this partition is too large.
                     jobInfo.partitionUpdateRows.putIfAbsent(partition.getId(), -1L);
@@ -391,9 +395,10 @@ public abstract class BaseAnalysisTask {
             params.put("partId", partition == null ? "-1" : String.valueOf(partition.getId()));
             // Skip partitions that not changed after last analyze.
             // External table getPartition always return null. So external table doesn't skip any partitions.
-            if (partition != null && tableStatsStatus != null && tableStatsStatus.partitionUpdateRows != null) {
+            if (canReusePartitionStats && partition != null && tableStatsStatus != null
+                    && tableStatsStatus.partitionUpdateRows != null) {
                 ConcurrentMap<Long, Long> tableUpdateRows = tableStatsStatus.partitionUpdateRows;
-                if (columnStatsMeta != null && columnStatsMeta.partitionUpdateRows != null) {
+                if (columnStatsMeta.partitionUpdateRows != null) {
                     ConcurrentMap<Long, Long> columnUpdateRows = columnStatsMeta.partitionUpdateRows;
                     long id = partition.getId();
                     if (Objects.equals(tableUpdateRows.getOrDefault(id, 0L), columnUpdateRows.get(id))) {
@@ -479,6 +484,10 @@ public abstract class BaseAnalysisTask {
     }
 
     protected void runQuery(String sql) {
+        runQuery(sql, false);
+    }
+
+    protected void runQuery(String sql, boolean sampled) {
         long startTime = System.currentTimeMillis();
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
@@ -498,9 +507,8 @@ public abstract class BaseAnalysisTask {
                 long indexId = info.indexId == -1 ? ((OlapTable) tbl).getBaseIndexId() : info.indexId;
                 jobInfo.addIndexRowCount(indexId, colStatsData.count);
             }
-            Env.getCurrentEnv().getStatisticsCache().syncColStats(colStatsData);
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());
-            job.appendBuf(this, Collections.singletonList(colStatsData));
+            job.appendColumnStats(this, colStatsData, sampled);
         } catch (Exception e) {
             LOG.warn("Failed to execute sql {}", sql);
             throw e;
