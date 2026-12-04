@@ -35,6 +35,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.StorageVaultMgr;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.cloud.catalog.CloudEnv;
@@ -43,9 +44,11 @@ import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.storage.BrokerProperties;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TSortType;
@@ -256,5 +259,33 @@ public class CloudRestoreJobTest {
         Assert.assertTrue(job.getStatus().ok());
     }
 
-}
+    @Test
+    public void testDownloadJournalIsLeftToFlusher() {
+        new MockUp<CloudSystemInfoService>() {
+            @Mock
+            public String getCloudClusterIdByName(String clusterName) {
+                return "test_cluster_id";
+            }
+        };
+        List<Writable> journals = Lists.newArrayList();
+        new MockUp<EditLog>() {
+            @Mock
+            public void logRestoreJob(Writable journal, Runnable afterQueued) {
+                journals.add(journal);
+                afterQueued.run();
+            }
+        };
+        Deencapsulation.setField(cloudEnv, "editLog", new EditLog("test_node"));
+        // the restored table has been registered since PENDING
+        db.registerTable(expectedRestoreTbl);
+        List<Table> restoredTbls = Deencapsulation.getField(job, "restoredTbls");
+        restoredTbls.add(expectedRestoreTbl);
 
+        job.waitingAllSnapshotsFinished();
+        Assert.assertTrue(job.getStatus().ok());
+        // CloudTabletRebalancer changes and logs the clusters of a CloudReplica under the read lock of a table, which
+        // the write lock counts do not see. So the job is not serialized before it is queued, but by the flusher.
+        Assert.assertEquals(1, journals.size());
+        Assert.assertSame(job, journals.get(0));
+    }
+}

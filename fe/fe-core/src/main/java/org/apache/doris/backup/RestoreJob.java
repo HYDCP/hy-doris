@@ -63,12 +63,15 @@ import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DbUtil;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.journal.SerializedJournalEntity;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
@@ -93,6 +96,7 @@ import org.apache.doris.thrift.TTaskType;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.HashMultimap;
@@ -117,6 +121,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -132,6 +137,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     private static final String ATOMIC_RESTORE_TABLE_PREFIX = "__doris_atomic_restore_prefix__";
 
     private static final Logger LOG = LogManager.getLogger(RestoreJob.class);
+
+    // How many times the job serializes its DOWNLOAD journal itself before it leaves that to the EditLog flusher.
+    // The second time is for a restored table that has been written once in the meantime.
+    @VisibleForTesting
+    static final int MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM = 2;
 
     // CHECKSTYLE OFF
     public enum RestoreJobState {
@@ -228,6 +238,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     private boolean isCleanPartitions = false;
     // Whether to restore the data into a temp table, and then replace the origin one.
     protected boolean isAtomicRestore = false;
+
+    // Whether the master has not logged the DOWNLOAD journal because a restored object has been dropped, and the job
+    // is to be cancelled in state DOWNLOAD. Not persisted: the state of a job that is replayed or loaded from an image
+    // is the state of a journal that has been logged.
+    private boolean isDownloadJournalSkipped = false;
     // Whether to restore the table by replacing the exists but conflicted table.
     protected boolean isForceReplace = false;
 
@@ -1785,22 +1800,266 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         LOG.info("replay check and prepare meta. {}", this);
     }
 
+    /**
+     * Logs the job entering DOWNLOAD.
+     *
+     * This journal carries objects that have been in the catalog of the master since allReplicasCreated(), which is
+     * not logged: restoredTbls, and restoredPartitions inside tables that existed before. An FE that replays the
+     * journal registers them as they are in the journal, and has skipped every journal about them that comes
+     * earlier, because it did not know them yet. So the journal must carry them as they are at its place in the log:
+     * 1. an object that has been dropped must not be in the journal, or the replay brings it back;
+     * 2. a change of an object that has been logged earlier must be in the journal, or the replay loses it.
+     *
+     * Serializing the job can take minutes, which is too long both for the EditLog flusher, where it blocks every
+     * other journal, and for holding the locks of the objects. So the job is serialized here without any lock, and
+     * is then logged under the db read lock and the read locks of the tables, if they prove that the bytes are still
+     * right: the tables are still registered, which a drop changes under the db write lock, and their write locks,
+     * which every other change needs, have not been taken since before the serialization. The locks are released
+     * as soon as the journal has its place in the log, without waiting for it to be written.
+     *
+     * If a table has been written in the meantime, the job is serialized again. If that happens repeatedly, the
+     * tables are being written all the time, like a table restored with allow_load, and the journal is left to the
+     * flusher, as it was before the job serialized itself: the flusher serializes the job after the journal has got
+     * its place in the log, so it meets 2 whatever has been written before. A job with objects that are changed and
+     * logged without the write lock of a table is always left to the flusher, see
+     * isEveryLoggedChangeUnderTableWriteLock(). A journal left to the flusher keeps the locks until it has been
+     * written, so the flusher does not serialize objects that another thread is changing under the write lock of a
+     * table, like ReportHandler deleting a replica, which would fail the serialization and exit the FE. This is
+     * chosen over exiting the FE, though it holds the locks for as long as the serialization takes: writers of the
+     * tables and of the db wait, and so do readers queued behind them. The flusher writes no other journal then
+     * either, as before the job serialized itself. Objects changed without the write lock of a table, like a
+     * restored resource, are not protected by it.
+     *
+     * If clearsTaint, the taint of the partitions to download is cleared with the journal, see
+     * clearTaintOfDownloadedPartitions(). A job that has such a taint to clear leaves the journal to the flusher, so
+     * that the journal carries the partitions whose taint has been cleared under the locks, which are then held until
+     * the journal has been written. The journal of a job that has none, or serialized here, clears no taint: a taint
+     * that comes after the check is kept on every frontend.
+     *
+     * If a restored object has been dropped, the journal is not logged and the status tells run() to cancel the job.
+     * No taint is cleared then.
+     */
+    protected void logDownloadJournal(boolean clearsTaint) {
+        logDownloadJournalUnlessDropped(clearsTaint);
+        isDownloadJournalSkipped = !status.ok();
+    }
+
+    private void logDownloadJournalUnlessDropped(boolean clearsTaint) {
+        Preconditions.checkState(state == RestoreJobState.DOWNLOAD, state);
+        // Filled only right before the journal left to the flusher is logged. A journal serialized here carries none.
+        taintClearedPartitionIds.clear();
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null) {
+            status = new Status(ErrCode.NOT_FOUND, "database " + dbId + " has been dropped");
+            return;
+        }
+
+        int preSerializeNum = clearsTaint && !getTablesToClearTaint(db).isEmpty()
+                ? 0 : MAX_PRE_SERIALIZE_DOWNLOAD_JOURNAL_NUM;
+        for (int i = 0; i < preSerializeNum; i++) {
+            List<Table> tables = getCatalogTablesOfDownloadJournal(db);
+            if (!status.ok()) {
+                return;
+            }
+            if (!isEveryLoggedChangeUnderTableWriteLock(tables)) {
+                break;
+            }
+            List<Long> writeLockCounts = Lists.newArrayList();
+            for (Table table : tables) {
+                table.readLock();
+                try {
+                    writeLockCounts.add(table.getWriteLockCount());
+                } finally {
+                    table.readUnlock();
+                }
+            }
+            // Null if another thread has changed a restored object in the middle of the serialization, like
+            // ReportHandler deleting a replica from the list that is being written. It takes the write lock of the
+            // table, so the job is serialized again, as if the serialization had completed with outdated bytes.
+            SerializedJournalEntity journal = SerializedJournalEntity.serialize(OperationType.OP_RESTORE_JOB, this);
+            if (journal != null && logDownloadJournalIfUnchanged(db, journal, tables, writeLockCounts, false)) {
+                return;
+            }
+            LOG.info("the DOWNLOAD journal is outdated or failed to be serialized, times: {}. {}", i + 1, this);
+        }
+
+        boolean logged = logDownloadJournalIfUnchanged(db, this, null, null, clearsTaint);
+        Preconditions.checkState(logged, "the DOWNLOAD journal serialized by the flusher can not be outdated");
+    }
+
+    /**
+     * Whether every logged change of the objects in the DOWNLOAD journal takes the write lock of one of the tables.
+     * Only then do the write lock counts of the tables prove that a serialized journal is not outdated.
+     */
+    protected boolean isEveryLoggedChangeUnderTableWriteLock(List<Table> tables) {
+        // ResourceMgr changes and logs resources without any lock.
+        if (!restoredResources.isEmpty()) {
+            return false;
+        }
+        Set<Long> restoredTblIds = restoredTbls.stream().map(Table::getId).collect(Collectors.toSet());
+        for (Table table : tables) {
+            if (table.getType() != TableType.OLAP) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            // CooldownConfHandler changes the cooldown replica of tablets with a storage policy without any lock.
+            if (!Strings.isNullOrEmpty(olapTable.getStoragePolicy())) {
+                return false;
+            }
+            // A load takes a range of auto increment ids under the lock of AutoIncrementGenerator only, even a load
+            // that can not commit into a table in RESTORE state. The generator is part of a restored table.
+            if (olapTable.getAutoIncrementGenerator() != null && restoredTblIds.contains(olapTable.getId())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns the tables in the catalog that the DOWNLOAD journal carries in whole or in part, ordered by id.
+     */
+    private List<Table> getCatalogTablesOfDownloadJournal(Database db) {
+        Map<Long, Table> tables = Maps.newTreeMap();
+        for (Table restoredTbl : restoredTbls) {
+            tables.put(restoredTbl.getId(), restoredTbl);
+        }
+        for (Pair<String, Partition> entry : restoredPartitions) {
+            // The replay looks up the table of a restored partition by this name, too.
+            Table tbl = db.getTableNullable(entry.first);
+            if (tbl == null) {
+                status = new Status(ErrCode.NOT_FOUND, "table " + entry.first + " has been dropped");
+                break;
+            }
+            tables.put(tbl.getId(), tbl);
+        }
+        return Lists.newArrayList(tables.values());
+    }
+
+    /**
+     * Returns the tables that are locked to log the DOWNLOAD journal, ordered by id: the tables of the journal, the
+     * tables whose taint is cleared, and the tables in fileMapping, which checkIfNeedCancel() read locks one by one.
+     * They are all locked at once in the order of ids, like every thread that locks several tables, such as a load
+     * that commits into them. Locking a table of fileMapping after the others, out of that order, could deadlock with
+     * such a thread.
+     */
+    private List<Table> getTablesToLockForDownloadJournal(Database db, List<Table> tables,
+            List<Table> tablesToClearTaint) {
+        Map<Long, Table> tablesToLock = Maps.newTreeMap();
+        for (Table table : tables) {
+            tablesToLock.put(table.getId(), table);
+        }
+        for (Table table : tablesToClearTaint) {
+            tablesToLock.put(table.getId(), table);
+        }
+        for (IdChain idChain : fileMapping.getMapping().keySet()) {
+            if (!tablesToLock.containsKey(idChain.getTblId())) {
+                Table tbl = db.getTableNullable(idChain.getTblId());
+                // A dropped table is told by checkIfNeedCancel().
+                if (tbl != null) {
+                    tablesToLock.put(tbl.getId(), tbl);
+                }
+            }
+        }
+        return Lists.newArrayList(tablesToLock.values());
+    }
+
+    /**
+     * Logs the DOWNLOAD journal unless a table it carries has been written since serializedTables and
+     * writeLockCounts were taken, which was before the journal was serialized. They are null if the journal is the
+     * job itself, to be serialized by the flusher.
+     *
+     * If clearsTaint, which needs the journal to be the job itself, the tables that have a tainted partition to
+     * download are write locked instead of read locked, and their taint is cleared right before the journal is
+     * logged, see clearTaintOfDownloadedPartitions().
+     *
+     * Returns false if the journal is outdated. Returns true if it has been logged, or if a restored object has
+     * been dropped, which is told by the status.
+     */
+    private boolean logDownloadJournalIfUnchanged(Database db, Writable journal, List<Table> serializedTables,
+            List<Long> writeLockCounts, boolean clearsTaint) {
+        Preconditions.checkState(!clearsTaint || serializedTables == null, "a taint is cleared with the job only");
+        List<Table> lockedTables = Lists.newArrayList();
+        Set<Table> writeLockedTables = Sets.newIdentityHashSet();
+        AtomicBoolean locked = new AtomicBoolean(true);
+        Runnable unlock = () -> {
+            if (locked.compareAndSet(true, false)) {
+                for (int i = lockedTables.size() - 1; i >= 0; i--) {
+                    Table table = lockedTables.get(i);
+                    if (writeLockedTables.contains(table)) {
+                        table.writeUnlock();
+                    } else {
+                        table.readUnlock();
+                    }
+                }
+                db.readUnlock();
+            }
+        };
+        db.readLock();
+        try {
+            List<Table> tables = getCatalogTablesOfDownloadJournal(db);
+            if (!status.ok()) {
+                return true;
+            }
+            // Under the db read lock, a table can not be dropped until the journal has been written.
+            List<Table> tablesToClearTaint = clearsTaint ? getTablesToClearTaint(db) : Lists.newArrayList();
+            writeLockedTables.addAll(tablesToClearTaint);
+            for (Table table : getTablesToLockForDownloadJournal(db, tables, tablesToClearTaint)) {
+                if (writeLockedTables.contains(table)) {
+                    table.writeLock();
+                } else {
+                    table.readLock();
+                }
+                lockedTables.add(table);
+            }
+
+            // It read locks the tables in fileMapping again, which only reenters the locks taken above.
+            checkIfNeedCancel();
+            // checkIfNeedCancel() only checks the OLAP tables in fileMapping, while a restored view or another
+            // non-OLAP table can be dropped even without FORCE.
+            for (Table restoredTbl : restoredTbls) {
+                if (status.ok() && db.getTableNullable(restoredTbl.getId()) != restoredTbl) {
+                    status = new Status(ErrCode.NOT_FOUND, "table " + restoredTbl.getName() + " has been dropped");
+                }
+            }
+            if (!status.ok()) {
+                return true;
+            }
+
+            if (serializedTables != null) {
+                // The same table objects, not equal ones: OlapTable.equals() compares the content.
+                if (tables.size() != serializedTables.size()) {
+                    return false;
+                }
+                for (int i = 0; i < tables.size(); i++) {
+                    if (tables.get(i) != serializedTables.get(i)
+                            || tables.get(i).getWriteLockCount() != writeLockCounts.get(i)) {
+                        return false;
+                    }
+                }
+            }
+            if (clearsTaint) {
+                clearTaintOfDownloadedPartitions(tablesToClearTaint);
+            }
+            // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal(), and
+            // so do the write locks of the tables whose taint has been cleared, which only such a journal has.
+            env.getEditLog().logRestoreJob(journal, serializedTables != null ? unlock : () -> { });
+            return true;
+        } finally {
+            unlock.run();
+        }
+    }
+
     protected void waitingAllSnapshotsFinished() {
         if (unfinishedSignatureToId.isEmpty()) {
             snapshotFinishedTime = System.currentTimeMillis();
             state = RestoreJobState.DOWNLOAD;
 
-            // the taint of the partitions to download is cleared with the log: the tables of the partitions whose
-            // taint is cleared stay write locked until it is written. A job without a taint to clear locks none.
-            List<Table> locked = Lists.newArrayList();
-            try {
-                clearTaintOfDownloadedPartitions(locked);
-                env.getEditLog().logRestoreJob(this);
-            } finally {
-                for (int i = locked.size() - 1; i >= 0; i--) {
-                    locked.get(i).writeUnlock();
-                }
-            }
+            // restoredTbls are the same objects as the tables in backupMeta, so this journal would carry them twice.
+            // From now on, backupMeta is only read to replay restoredPartitions.
+            backupMeta.retainTables(restoredPartitions.stream().map(entry -> entry.first).collect(Collectors.toSet()));
+
+            // the taint of the partitions to download is cleared with the journal
+            logDownloadJournal(true);
             LOG.info("finished making snapshots. {}", this);
             return;
         }
@@ -2527,33 +2786,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * the DOWNLOAD state is logged, and on the replay of that log. If the job is cancelled from then on, the
      * partitions are tainted again (taintOverwrittenPartitions), as their tablets may be in part moved.
      *
-     * <p>An operation that taints holds the write lock of the table and logs under it. The master write locks, in
-     * the order of the table ids, the tables that have a tainted partition to download, clears the taints, records
-     * the partitions in taintClearedPartitionIds and adds the tables to locked: the caller holds these locks until
-     * the log is written, so an operation that taints such a partition is ordered before or after the clear the same
-     * way on every frontend. The replay clears the recorded partitions only (replayClearTaintOfDownloadedPartitions):
-     * a partition not tainted when the master looked is cleared on no frontend, also if an operation taints it before
-     * the log is written. So a job without a taint to clear holds no table lock while it logs.
+     * <p>An operation that taints holds the write lock of the table and logs under it. Where the master logs the
+     * DOWNLOAD journal (logDownloadJournalIfUnchanged), it write locks the tables of getTablesToClearTaint() together
+     * with the other tables it locks there, in the order of the table ids and after the db read lock. Under these
+     * locks it clears the taints and records the partitions in taintClearedPartitionIds right before the journal is
+     * logged, and it holds them until the journal has been written, so an operation that taints such a partition is
+     * ordered before or after the clear the same way on every frontend. The journal is then the job itself, which
+     * is serialized after the clear and so carries taintClearedPartitionIds: a job with a taint to clear does not
+     * serialize its journal itself (logDownloadJournal). The replay clears the recorded partitions only
+     * (replayClearTaintOfDownloadedPartitions): a partition not tainted when the master looked is cleared on no
+     * frontend, also if an operation taints it before the log is written. So a job without a taint to clear holds no
+     * table write lock while it logs.
      */
     @VisibleForTesting
-    void clearTaintOfDownloadedPartitions(List<Table> locked) {
-        taintClearedPartitionIds.clear();
-        if (!restoresData()) {
-            // nothing is downloaded: the replicas are not made from the backup
-            return;
-        }
-        Database db = env.getInternalCatalog().getDbNullable(dbId);
-        if (db == null) {
-            return;
-        }
-        for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
-            Table tbl = db.getTableNullable(tblId);
-            if (!(tbl instanceof OlapTable) || !hasTaintedPartitionToDownload((OlapTable) tbl)
-                    || !tbl.writeLockIfExist()) {
-                continue;
-            }
-            locked.add(tbl);
-            for (long partId : restoredVersionInfo.row(tblId).keySet()) {
+    void clearTaintOfDownloadedPartitions(List<Table> writeLockedTables) {
+        for (Table tbl : writeLockedTables) {
+            Preconditions.checkState(tbl.isWriteLockHeldByCurrentThread(), tbl.getName());
+            for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = ((OlapTable) tbl).getPartition(partId);
                 if (part != null && PartitionStateToken.isTainted(part)) {
                     part.setStateToken(PartitionStateToken.invalid());
@@ -2565,6 +2814,25 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             LOG.info("restore job {} downloads the tainted partitions {}, their taint is cleared", jobId,
                     taintClearedPartitionIds);
         }
+    }
+
+    /**
+     * Returns the tables that have a tainted partition to download, ordered by id, see
+     * clearTaintOfDownloadedPartitions(). Empty if the job downloads no data.
+     */
+    private List<Table> getTablesToClearTaint(Database db) {
+        List<Table> tables = Lists.newArrayList();
+        if (!restoresData()) {
+            // nothing is downloaded: the replicas are not made from the backup
+            return tables;
+        }
+        for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
+            Table tbl = db.getTableNullable(tblId);
+            if (tbl instanceof OlapTable && hasTaintedPartitionToDownload((OlapTable) tbl)) {
+                tables.add(tbl);
+            }
+        }
+        return tables;
     }
 
     // whether a partition of the table in restoredVersionInfo is tainted, under the read lock of the table
@@ -2645,9 +2913,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 jobId, restoredVersionInfo.cellSet().size());
     }
 
-    private static boolean isAfterDownloadLogged(RestoreJobState state) {
-        return state == RestoreJobState.DOWNLOAD || state == RestoreJobState.DOWNLOADING
-                || state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING;
+    // A DOWNLOAD journal that logDownloadJournal() has skipped has not been logged: nothing has been downloaded, and
+    // the followers have the job in an earlier state.
+    private boolean isAfterDownloadLogged() {
+        return (state == RestoreJobState.DOWNLOAD || state == RestoreJobState.DOWNLOADING
+                || state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING) && !isDownloadJournalSkipped;
     }
 
     private String getRestoreObjs() {
@@ -2721,7 +2991,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
         }
 
-        if (isAfterDownloadLogged(state)) {
+        if (isAfterDownloadLogged()) {
             Database db = env.getInternalCatalog().getDbNullable(dbId);
             if (db != null) {
                 taintOverwrittenPartitions(db);
@@ -2770,40 +3040,47 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // rollback table's state to NORMAL
             setTableStateToNormalAndUpdateProperties(db, false, isReplay);
 
+            // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
+            // been logged, every FE removes them as older FEs do when they replay the cancel, or the FEs of different
+            // versions would differ during an upgrade: by name, and only OLAP tables and views. Before that, the
+            // master is the only FE that has them, and removes all of them by id or by the object, not by name: a
+            // restored object may have been dropped, and its name may belong to another object by now, which this job
+            // must not touch.
+            boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
+                    && !isDownloadJournalSkipped;
+
             // remove restored tbls
             for (Table restoreTbl : restoredTbls) {
-                if (isAtomicRestore
-                        && (restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW)
-                        && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
+                boolean isOlapOrView = restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW;
+                if (isAtomicRestore && isOlapOrView && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
                     // In atomic restore, a table registered to db must have a name with the prefix,
                     // otherwise, it has not been registered and can be ignored here.
+                    continue;
+                }
+                if (isRestoredObjectsLogged && !isOlapOrView) {
                     continue;
                 }
                 LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
                 if (db.writeLockIfExist()) {
                     try {
-                        if (restoreTbl.getType() == TableType.OLAP) {
-                            OlapTable restoreOlapTable = (OlapTable) restoreTbl;
-                            restoreOlapTable.writeLock();
-                            try {
-                                for (Partition part : restoreOlapTable.getPartitions()) {
+                        restoreTbl.writeLock();
+                        try {
+                            if (restoreTbl.getType() == TableType.OLAP) {
+                                for (Partition part : ((OlapTable) restoreTbl).getPartitions()) {
                                     for (MaterializedIndex idx : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
                                         for (Tablet tablet : idx.getTablets()) {
                                             Env.getCurrentInvertedIndex().deleteTablet(tablet.getId());
                                         }
                                     }
                                 }
-                                db.unregisterTable(restoreTbl.getName());
-                            } finally {
-                                restoreTbl.writeUnlock();
                             }
-                        } else if (restoreTbl.getType() == TableType.VIEW) {
-                            restoreTbl.writeLock();
-                            try {
+                            if (isRestoredObjectsLogged) {
                                 db.unregisterTable(restoreTbl.getName());
-                            } finally {
-                                restoreTbl.writeUnlock();
+                            } else {
+                                db.unregisterTable(restoreTbl.getId());
                             }
+                        } finally {
+                            restoreTbl.writeUnlock();
                         }
                     } finally {
                         db.writeUnlock();
@@ -2814,17 +3091,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
             // remove restored partitions
             for (Pair<String, Partition> entry : restoredPartitions) {
-                OlapTable restoreTbl = (OlapTable) db.getTableNullable(entry.first);
-                if (restoreTbl == null) {
+                Table tbl = db.getTableNullable(entry.first);
+                if (tbl == null || tbl.getType() != TableType.OLAP) {
                     continue;
                 }
+                OlapTable restoreTbl = (OlapTable) tbl;
                 if (!restoreTbl.writeLockIfExist()) {
                     continue;
                 }
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
+                    if (isRestoredObjectsLogged || restoreTbl.getPartition(entry.second.getId()) != null) {
+                        restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
+                    }
                     for (MaterializedIndex index : entry.second.getMaterializedIndices(IndexExtState.ALL)) {
                         for (Tablet tablet : index.getTablets()) {
                             Env.getCurrentInvertedIndex().deleteTablet(tablet.getId());
@@ -2842,7 +3122,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             ResourceMgr resourceMgr = Env.getCurrentEnv().getResourceMgr();
             for (Resource resource : restoredResources) {
                 LOG.info("remove restored resource when cancelled: {}", resource.getName());
-                resourceMgr.dropResource(resource);
+                if (isRestoredObjectsLogged) {
+                    resourceMgr.dropResource(resource);
+                } else {
+                    resourceMgr.dropResourceIfSame(resource);
+                }
             }
         }
     }
