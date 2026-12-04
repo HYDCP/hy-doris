@@ -49,6 +49,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 
 public class DBBinlog {
     private static final Logger LOG = LogManager.getLogger(BinlogManager.class);
@@ -424,7 +425,7 @@ public class DBBinlog {
         return tombstone;
     }
 
-    // remove expired binlogs and dropped partitions, used in disable db binlog gc.
+    // remove expired binlogs and the dropped resources recorded by them, used in disable db binlog gc.
     private void removeExpiredMetaData(long largestExpiredCommitSeq) {
         lock.writeLock().lock();
         try {
@@ -453,7 +454,9 @@ public class DBBinlog {
                 }
             }
 
-            gcDroppedResources(largestExpiredCommitSeq);
+            if (removed > 0) {
+                gcDroppedResourcesOfRemovedBinlogs(largestExpiredCommitSeq);
+            }
             if (lastCommitSeq != -1) {
                 dummy.setCommitSeq(lastCommitSeq);
             }
@@ -650,13 +653,51 @@ public class DBBinlog {
     private void gcDroppedResources(long commitSeq) {
         BinlogUtils.removeExpiredPrefix(droppedPartitions, entry -> entry.second < commitSeq);
         if (BinlogUtils.removeExpiredPrefix(droppedTables, entry -> entry.second < commitSeq) > 0) {
-            // keep droppedTableIds consistent with droppedTables
-            droppedTableIds.clear();
-            for (Pair<Long, Long> entry : droppedTables) {
-                droppedTableIds.add(entry.first);
-            }
+            rebuildDroppedTableIds();
         }
         BinlogUtils.removeExpiredPrefix(droppedIndexes, entry -> entry.second < commitSeq);
+    }
+
+    // Remove the dropped resources whose binlogs have been removed, used in disable db binlog gc.
+    // There each table recycles its own binlogs, and a binlog below the largest expired commit seq
+    // is kept while a table still uses it, e.g. the writes to a partition before its drop. So the
+    // dropped resources are kept as long as the binlogs recording them, which is also what an image
+    // recovers from the kept binlogs.
+    //
+    // A round only removes binlogs not after largestExpiredCommitSeq, so only the resources not after
+    // it are looked up. The resources are not assumed to be ordered by commit seq: a record is added
+    // after its edit log is written, and the drops of different tables may add their records in a
+    // different order. They are checked against allBinlogs instead of the binlogs removed in this
+    // round, so that a resource whose binlog has been removed before, e.g. by a db binlog gc before
+    // the db binlog is disabled, is removed too, as an image would.
+    private void gcDroppedResourcesOfRemovedBinlogs(long largestExpiredCommitSeq) {
+        TBinlog probe = new TBinlog();
+        Predicate<Pair<Long, Long>> isRemoved = entry -> {
+            probe.setCommitSeq(entry.second);
+            TBinlog binlog = allBinlogs.ceiling(probe);
+            return binlog == null || binlog.getCommitSeq() != entry.second
+                    || binlog.getType() == TBinlogType.DUMMY;
+        };
+        removeIfNotAfter(droppedPartitions, largestExpiredCommitSeq, isRemoved);
+        if (removeIfNotAfter(droppedTables, largestExpiredCommitSeq, isRemoved)) {
+            rebuildDroppedTableIds();
+        }
+        removeIfNotAfter(droppedIndexes, largestExpiredCommitSeq, isRemoved);
+    }
+
+    // Remove the matched resources among those not after commitSeq. Returns whether any resource is
+    // removed.
+    private static boolean removeIfNotAfter(List<Pair<Long, Long>> resources, long commitSeq,
+            Predicate<Pair<Long, Long>> filter) {
+        return resources.removeIf(entry -> entry.second <= commitSeq && filter.test(entry));
+    }
+
+    // keep droppedTableIds consistent with droppedTables
+    private void rebuildDroppedTableIds() {
+        droppedTableIds.clear();
+        for (Pair<Long, Long> entry : droppedTables) {
+            droppedTableIds.add(entry.first);
+        }
     }
 
     // not thread safety, do this without lock
