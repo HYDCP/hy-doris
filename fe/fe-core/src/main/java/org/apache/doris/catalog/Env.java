@@ -866,17 +866,28 @@ public class Env {
         return sessionReportTimeMap;
     }
 
-    public void registerTempTableAndSession(Table table) {
-        if (ConnectContext.get() != null) {
-            ConnectContext.get().addTempTableToDB(table.getQualifiedDbName(), table.getName());
+    public void registerTempTableAndSession(long dbId, Table table) {
+        String sessionId = Util.getTempTableSessionId(table.getName());
+        ConnectContext context = ConnectContext.get();
+        if (context != null) {
+            if (Config.isCloudMode()) {
+                context.addLegacyCloudTemporaryTable(table.getQualifiedDbName(), table.getName());
+            } else if (sessionId.equals(context.getSessionId())) {
+                context.addTemporaryTable(dbId, table.getId());
+            }
         }
 
-        refreshSession(Util.getTempTableSessionId(table.getName()));
+        refreshSession(sessionId);
     }
 
     public void unregisterTempTable(Table table) {
-        if (ConnectContext.get() != null) {
-            ConnectContext.get().removeTempTableFromDB(table.getQualifiedDbName(), table.getName());
+        ConnectContext context = ConnectContext.get();
+        if (context != null) {
+            if (Config.isCloudMode()) {
+                context.removeLegacyCloudTemporaryTable(table.getQualifiedDbName(), table.getName());
+            } else {
+                context.removeTemporaryTable(table.getId());
+            }
         }
     }
 

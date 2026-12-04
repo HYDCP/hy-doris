@@ -609,6 +609,8 @@ struct TMasterOpRequest {
 
     // temporary table
     1002: optional string sessionId
+    // Downstream extension. Leave upstream forwarding field IDs available for backports.
+    5001: optional i32 tempTableOriginConnectionId
 }
 
 struct TColumnDefinition {
@@ -640,6 +642,9 @@ struct TMasterOpResult {
     9: optional TTxnLoadInfo txnLoadInfo;
     10: optional i64 groupCommitLoadBeId;
     11: optional i64 affectedRows;
+    // Temporary tables registered by this forwarded statement: table ID -> database ID.
+    // Downstream extension. Leave upstream forwarding field IDs available for backports.
+    5001: optional map<i64,i64> createdTemporaryTableDbIds;
 }
 
 struct TUpdateExportTaskStatusRequest {
@@ -665,6 +670,8 @@ struct TLoadTxnBeginRequest {
     13: optional string auth_code_uuid // deprecated, use token instead
     14: optional i64 table_id
     15: optional i64 backend_id
+    // Downstream transactional VALUES requests can ask for the authoritative transaction lifetime.
+    5001: optional bool returnTxnRemainingTimeout;
 }
 
 struct TLoadTxnBeginResult {
@@ -672,6 +679,8 @@ struct TLoadTxnBeginResult {
     2: optional i64 txnId
     3: optional string job_status // if label already used, set status of existing job
     4: optional i64 db_id
+    // Remaining PREPARE lifetime on the Master (milliseconds), for temporary-table reset.
+    5001: optional i64 txnRemainingTimeoutMs;
 }
 
 struct TBeginTxnRequest {
@@ -956,6 +965,10 @@ struct TLoadTxnRollbackRequest {
     13: optional list<string> tbls
     14: optional string auth_code_uuid // deprecated, use token instead
     15: optional string label
+    // FE-to-FE rollback of a VALUES transaction whose fragment was never dispatched.
+    5001: optional i32 temporaryTableResetLockTimeoutMs;
+    5002: optional string temporaryTableResetClusterToken;
+    5003: optional i32 temporaryTableResetClusterId;
 }
 
 struct TLoadTxnRollbackResult {
@@ -981,15 +994,30 @@ struct TFrontendPingFrontendRequest {
    3: optional string deployMode
 }
 
+struct TDropSessionTemporaryTableRequest {
+   1: required i32 clusterId
+   2: required string token
+   3: required string sessionId
+   4: required i64 dbId
+   5: required i64 tableId
+}
+
+struct TDropSessionTemporaryTableResult {
+   1: required Status.TStatus status
+   2: required i64 maxJournalId
+}
+
 struct TFrontendReportAliveSessionRequest {
    1: required i32 clusterId
    2: required string token
+   3: optional i32 connectionId
 }
 
 struct TFrontendReportAliveSessionResult {
    1: required Status.TStatusCode status
    2: required string msg
    3: required list<string> sessionIdList
+   4: optional i32 checkedConnectionId
 }
 
 struct TDiskInfo {
@@ -1029,6 +1057,8 @@ struct TWaitingTxnStatusRequest {
     1: optional i64 db_id
     2: optional i64 txn_id
     3: optional string label
+    // Downstream, read-only check. NOT_FOUND requires confirmation from the ready Master.
+    5001: optional bool checkExpiredTxnForTemporaryTableReset
 }
 
 struct TWaitingTxnStatusResult {
@@ -1900,6 +1930,8 @@ service FrontendService {
     TStreamLoadMultiTablePutResult streamLoadMultiTablePut(1: TStreamLoadPutRequest request)
 
     Status.TStatus snapshotLoaderReport(1: TSnapshotLoaderReportRequest request)
+
+    TDropSessionTemporaryTableResult dropSessionTemporaryTable(1: TDropSessionTemporaryTableRequest request)
 
     TFrontendReportAliveSessionResult getAliveSessions(1: TFrontendReportAliveSessionRequest request)
 

@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.planner.StreamLoadPlanner;
 import org.apache.doris.proto.InternalService;
@@ -39,6 +40,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStreamLoadPutRequest;
 import org.apache.doris.thrift.TTxnParams;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.GlobalTransactionMgr;
 import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionState;
 
@@ -115,8 +117,11 @@ public class InsertStreamTxnExecutor {
         txnEntry.setBackend(backend);
         TNetworkAddress address = new TNetworkAddress(backend.getHost(), backend.getBrpcPort());
         try {
-            Future<InternalService.PExecPlanFragmentResult> future;
-            future = BackendServiceProxy.getInstance().execPlanFragmentsAsync(address, pipelineParamsList, false);
+            BackendServiceProxy proxy = BackendServiceProxy.getInstance();
+            // Once dispatch is attempted, an error can mean the BE started the fragment but lost its reply.
+            txnEntry.markValuesFragmentDispatchAttempted();
+            Future<InternalService.PExecPlanFragmentResult> future =
+                    proxy.execPlanFragmentsAsync(address, pipelineParamsList, false);
             InternalService.PExecPlanFragmentResult result = future.get(5, TimeUnit.SECONDS);
             TStatusCode code = TStatusCode.findByValue(result.getStatus().getStatusCode());
             if (code != TStatusCode.OK) {
@@ -152,6 +157,29 @@ public class InsertStreamTxnExecutor {
 
     public void abortTransaction() throws TException, TimeoutException,
             InterruptedException, ExecutionException {
+        abortTransaction(5000);
+    }
+
+    public void abortTransactionForTemporaryTableReset(long deadline) throws TException, TimeoutException,
+            InterruptedException, ExecutionException, DdlException {
+        abortTransaction(MasterOpExecutor.limitToTemporaryTableResetDeadline(5000, deadline));
+    }
+
+    public void abortUnstartedTransactionForTemporaryTableReset(long dbId, long deadline) throws Exception {
+        TTxnParams txnConf = txnEntry.getTxnConf();
+        long txnId = txnConf.getTxnId();
+        int lockTimeoutMs = MasterOpExecutor.limitToTemporaryTableResetDeadline(5000, deadline);
+        if (Env.getCurrentEnv().isMaster()) {
+            ((GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr())
+                    .abortUnstartedValuesTransactionForTemporaryTableReset(dbId, txnId, lockTimeoutMs);
+        } else {
+            new MasterOpExecutor(ConnectContext.get()).withTemporaryTableResetDeadline(deadline)
+                    .abortUnstartedValuesTransaction(dbId, txnId, txnConf.getToken());
+        }
+    }
+
+    private void abortTransaction(int timeoutMs) throws TException, TimeoutException,
+            InterruptedException, ExecutionException {
         TTxnParams txnConf = txnEntry.getTxnConf();
         Types.PUniqueId fragmentInstanceId = Types.PUniqueId.newBuilder()
                 .setHi(txnConf.getFragmentInstanceId().getHi())
@@ -162,7 +190,7 @@ public class InsertStreamTxnExecutor {
         try {
             Future<InternalService.PRollbackResult> future = BackendServiceProxy.getInstance().rollback(address,
                     fragmentInstanceId, this.txnEntry.getpLoadId());
-            InternalService.PRollbackResult result = future.get(5, TimeUnit.SECONDS);
+            InternalService.PRollbackResult result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
             TStatusCode code = TStatusCode.findByValue(result.getStatus().getStatusCode());
             if (code != TStatusCode.OK) {
                 throw new TException("failed to rollback txn: " + result.getStatus().getErrorMsgsList());

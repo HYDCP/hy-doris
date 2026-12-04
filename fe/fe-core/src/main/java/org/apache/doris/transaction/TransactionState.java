@@ -779,6 +779,11 @@ public class TransactionState implements Writable {
                 || sourceType == LoadJobSourceType.ROUTINE_LOAD_TASK;
     }
 
+    // Used at begin to report the remaining duration without exporting the Master's wall-clock timestamp.
+    public long getRemainingPrepareTimeoutMs() {
+        return Math.max(0, timeoutMs - Math.max(0, System.currentTimeMillis() - prepareTime));
+    }
+
     // return true if txn is running but timeout
     public boolean isTimeout(long currentMillis) {
         return (transactionStatus == TransactionStatus.PREPARE

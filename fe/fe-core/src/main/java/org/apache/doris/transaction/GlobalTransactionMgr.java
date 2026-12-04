@@ -380,6 +380,28 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public void abortTransaction(Long dbId, Long transactionId, String reason) throws UserException {
+        abortTransactionById(dbId, transactionId, reason, 5000);
+    }
+
+    public void abortUnstartedValuesTransactionForTemporaryTableReset(long dbId, long transactionId, int lockTimeoutMs)
+            throws UserException {
+        TransactionStatus status = getTransactionStatusForTemporaryTableReset(dbId, transactionId);
+        if (status == TransactionStatus.ABORTED) {
+            // The target table may be independently locked; a terminal transaction needs no write lock.
+            return;
+        }
+        if (status == null) {
+            throw new TransactionNotFoundException("transaction not found", transactionId);
+        }
+        if (status != TransactionStatus.PREPARE && status != TransactionStatus.PRECOMMITTED) {
+            throw new AnalysisException("Cannot roll back VALUES transaction " + transactionId
+                    + " in state " + status);
+        }
+        abortTransactionById(dbId, transactionId, "connection reset before VALUES stream startup", lockTimeoutMs);
+    }
+
+    private void abortTransactionById(long dbId, long transactionId, String reason, int lockTimeoutMs)
+            throws UserException {
         Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
         TransactionState transactionState = getDatabaseTransactionMgr(dbId).getTransactionState(transactionId);
         if (transactionState == null) {
@@ -387,14 +409,19 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             return;
         }
         List<Table> tableList = db.getTablesOnIdOrderIfExist(transactionState.getTableIdList());
-        abortTransaction(dbId, transactionId, reason, null, tableList);
+        abortTransactionWithLockTimeout(dbId, transactionId, reason, null, tableList, lockTimeoutMs);
     }
 
     @Override
     public void abortTransaction(Long dbId, Long txnId, String reason,
             TxnCommitAttachment txnCommitAttachment, List<Table> tableList) throws UserException {
+        abortTransactionWithLockTimeout(dbId, txnId, reason, txnCommitAttachment, tableList, 5000);
+    }
+
+    private void abortTransactionWithLockTimeout(long dbId, long txnId, String reason,
+            TxnCommitAttachment txnCommitAttachment, List<Table> tableList, int lockTimeoutMs) throws UserException {
         DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(dbId);
-        if (!MetaLockUtils.tryWriteLockTablesOrMetaException(tableList, 5000, TimeUnit.MILLISECONDS)) {
+        if (!MetaLockUtils.tryWriteLockTablesOrMetaException(tableList, lockTimeoutMs, TimeUnit.MILLISECONDS)) {
             throw new UserException("get tableList write lock timeout, tableList=("
                     + StringUtils.join(tableList, ",") + ")");
         }
@@ -721,6 +748,20 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             LOG.warn("Get transaction {} in db {} failed. msg: {}", transactionId, dbId, e.getMessage());
             return null;
         }
+    }
+
+    // Only a ready Master with the database's transaction manager can confirm an expired ID is absent.
+    public TransactionStatus getTransactionStatusForTemporaryTableReset(long dbId, long transactionId)
+            throws AnalysisException {
+        if (!env.isMaster() || !env.isReady() || env.getInternalCatalog().getDbNullable(dbId) == null) {
+            throw new AnalysisException("Cannot verify expired transaction " + transactionId + " in database " + dbId);
+        }
+        TransactionStatus status = getDatabaseTransactionMgr(dbId)
+                .getTransactionStatusForTemporaryTableReset(transactionId);
+        if (!env.isMaster() || !env.isReady()) {
+            throw new AnalysisException("Master changed while verifying expired transaction " + transactionId);
+        }
+        return status;
     }
 
     @Override

@@ -211,13 +211,15 @@ public class InsertUtils {
                                 FrontendOptions.getLocalHostAddress(),
                                 ExecuteEnv.getInstance().getStartupTime()),
                         sourceType, timeoutSecond);
+                txnEntry.recordLocalInsertValuesDeadline(txnId);
             } else {
                 MasterTxnExecutor masterTxnExecutor = new MasterTxnExecutor(ctx);
                 TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
                 request.setDb(txnConf.getDb()).setTbl(txnConf.getTbl()).setToken(token)
-                        .setLabel(label).setUser("").setUserIp("").setPasswd("");
+                        .setLabel(label).setUser("").setUserIp("").setPasswd("").setReturnTxnRemainingTimeout(true);
                 TLoadTxnBeginResult result = masterTxnExecutor.beginTxn(request);
                 txnId = result.getTxnId();
+                txnEntry.recordForwardedInsertValuesBegin(result);
             }
             txnConf.setTxnId(txnId);
             txnConf.setToken(token);

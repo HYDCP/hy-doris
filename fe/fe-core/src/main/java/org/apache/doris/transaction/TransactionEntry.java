@@ -64,7 +64,9 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 public class TransactionEntry {
@@ -83,6 +85,9 @@ public class TransactionEntry {
     private long rowsInTransaction = 0;
     private Types.PUniqueId pLoadId;
     private boolean isFirstTxnInsert = false;
+    private boolean valuesFragmentDispatchAttempted;
+    private long forwardedValuesTxnDbId;
+    private OptionalLong valuesTxnDeadlineNanos = OptionalLong.empty();
     private volatile int txnSchemaVersion = -1;
 
     // for insert into select for multi tables
@@ -151,6 +156,37 @@ public class TransactionEntry {
 
     public boolean isInsertValuesTxnIniting() {
         return isTxnModel() && txnConf.getTxnId() == -1;
+    }
+
+    public void recordLocalInsertValuesDeadline(long txnId) {
+        if (!Config.isCloudMode()) {
+            TransactionState state = Env.getCurrentGlobalTransactionMgr().getTransactionState(dbId, txnId);
+            if (state != null) {
+                recordValuesRemainingTimeout(state.getRemainingPrepareTimeoutMs());
+            }
+        }
+    }
+
+    public void recordForwardedInsertValuesBegin(TLoadTxnBeginResult result) {
+        forwardedValuesTxnDbId = result.getDbId();
+        // An older Master has not supplied a lifetime. A locally guessed timeout cannot justify NOT_FOUND.
+        if (forwardedValuesTxnDbId > 0 && result.isSetTxnRemainingTimeoutMs()) {
+            recordValuesRemainingTimeout(result.getTxnRemainingTimeoutMs());
+        }
+    }
+
+    private long getValuesTxnResetDbId() {
+        // The Master may have resolved the database name differently during a concurrent rename.
+        return forwardedValuesTxnDbId > 0 ? forwardedValuesTxnDbId : txnConf.getDbId();
+    }
+
+    private void recordValuesRemainingTimeout(long remainingMs) {
+        // Start the received duration locally. The response trip can only postpone the expiry check.
+        valuesTxnDeadlineNanos = OptionalLong.of(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remainingMs));
+    }
+
+    public void markValuesFragmentDispatchAttempted() {
+        valuesFragmentDispatchAttempted = true;
     }
 
     private boolean isInsertValuesTxnBegan() {
@@ -335,6 +371,116 @@ public class TransactionEntry {
 
     public long abortTransaction() throws Exception {
         return abortTransaction("user rollback");
+    }
+
+    public void abortTransactionForTemporaryTableReset(long deadline) throws Exception {
+        if (Config.isCloudMode()) {
+            throw new DdlException("Temporary table transaction recovery requires shared-nothing mode");
+        }
+        if (!isTransactionBegan && isInsertValuesTxnBegan()) {
+            if (!valuesFragmentDispatchAttempted) {
+                abortUnstartedValuesTransactionForTemporaryTableReset(deadline);
+                return;
+            }
+            try {
+                new InsertStreamTxnExecutor(this).abortTransactionForTemporaryTableReset(deadline);
+            } catch (Exception e) {
+                confirmTransactionFinishedForTemporaryTableReset(getValuesTxnResetDbId(), txnConf.getTxnId(),
+                        deadline, e);
+            }
+            return;
+        }
+        if (!isTransactionBegan || Env.getCurrentEnv().isMaster()) {
+            try {
+                if (isTransactionBegan && transactionState == null) {
+                    // A connection retained on a promoted Follower has transaction IDs but no local state.
+                    GlobalTransactionMgr txnManager = (GlobalTransactionMgr) Env.getCurrentGlobalTransactionMgr();
+                    TransactionStatus status = txnManager.getTransactionStatusForTemporaryTableReset(dbId,
+                            transactionId);
+                    if (status == TransactionStatus.ABORTED) {
+                        return;
+                    }
+                    if (status == null) {
+                        throw new TransactionNotFoundException("transaction not found", transactionId);
+                    }
+                    if (status != TransactionStatus.PREPARE && status != TransactionStatus.PRECOMMITTED) {
+                        throw new DdlException("Cannot roll back transaction " + transactionId + " in state " + status);
+                    }
+                    transactionState = txnManager.getTransactionState(dbId, transactionId);
+                    if (transactionState == null) {
+                        throw new TransactionNotFoundException("transaction not found", transactionId);
+                    }
+                }
+                abortTransaction();
+            } catch (TransactionNotFoundException e) {
+                if (!isTransactionBegan) {
+                    throw e;
+                }
+                confirmTransactionFinishedForTemporaryTableReset(dbId, transactionId, deadline, e);
+            }
+            return;
+        }
+        MasterOpExecutor executor = new MasterOpExecutor(new OriginStatement("rollback", 0), ConnectContext.get(),
+                RedirectStatus.NO_FORWARD, false).withTemporaryTableResetDeadline(deadline);
+        try {
+            executor.executeCheckingSqlStatus();
+        } catch (DdlException e) {
+            confirmTransactionFinishedForTemporaryTableReset(dbId, transactionId, deadline, e);
+        }
+    }
+
+    private void abortUnstartedValuesTransactionForTemporaryTableReset(long deadline) throws Exception {
+        long resetDbId = getValuesTxnResetDbId();
+        long resetTxnId = txnConf.getTxnId();
+        try {
+            new InsertStreamTxnExecutor(this).abortUnstartedTransactionForTemporaryTableReset(resetDbId, deadline);
+        } catch (Exception e) {
+            confirmTransactionFinishedForTemporaryTableReset(resetDbId, resetTxnId, deadline, e);
+            return;
+        }
+        // A successful RPC by itself does not establish the transaction's final state.
+        confirmTransactionFinishedForTemporaryTableReset(resetDbId, resetTxnId, deadline,
+                new DdlException("Could not confirm rollback of unstarted VALUES transaction " + resetTxnId
+                        + " in database " + resetDbId));
+    }
+
+    private void confirmTransactionFinishedForTemporaryTableReset(long resetDbId, long resetTxnId,
+            long deadline, Exception rollbackFailure) throws Exception {
+        try {
+            // A missing record is safe only after the original transaction deadline and a ready Master check.
+            boolean checkExpired = resetDbId > 0 && resetTxnId > 0 && (isTransactionBegan
+                    ? timeoutTimestamp > 0 && timeoutTimestamp <= System.currentTimeMillis()
+                    : valuesTxnDeadlineNanos.isPresent()
+                            && System.nanoTime() - valuesTxnDeadlineNanos.getAsLong() >= 0);
+            if (Env.getCurrentEnv().isMaster()) {
+                GlobalTransactionMgrIface txnManager = Env.getCurrentGlobalTransactionMgr();
+                if (!isTransactionBegan && txnManager instanceof GlobalTransactionMgr) {
+                    TransactionStatus status = ((GlobalTransactionMgr) txnManager)
+                            .getTransactionStatusForTemporaryTableReset(resetDbId, resetTxnId);
+                    if (status == TransactionStatus.ABORTED || (checkExpired && status == null)) {
+                        return;
+                    }
+                } else {
+                    TransactionState state = txnManager.getTransactionState(resetDbId, resetTxnId);
+                    if (state != null && state.getTransactionStatus() == TransactionStatus.ABORTED) {
+                        return;
+                    }
+                    if (checkExpired && txnManager instanceof GlobalTransactionMgr) {
+                        TransactionStatus status = ((GlobalTransactionMgr) txnManager)
+                                .getTransactionStatusForTemporaryTableReset(resetDbId, resetTxnId);
+                        if (status == null || status == TransactionStatus.ABORTED) {
+                            return;
+                        }
+                    }
+                }
+            } else if (new MasterOpExecutor(ConnectContext.get()).withTemporaryTableResetDeadline(deadline)
+                    .canResetTemporaryTableTransaction(resetDbId, resetTxnId, checkExpired)) {
+                return;
+            }
+        } catch (Exception statusFailure) {
+            rollbackFailure.addSuppressed(statusFailure);
+        }
+        throw rollbackFailure;
     }
 
     private long abortTransaction(String reason) throws Exception {
