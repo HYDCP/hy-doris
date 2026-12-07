@@ -137,7 +137,7 @@ public class ReplacePartitionOperationLog implements Writable {
         return toJson();
     }
 
-    public static RecoverInfo fromJson(String json) {
-        return GsonUtils.GSON.fromJson(json, RecoverInfo.class);
+    public static ReplacePartitionOperationLog fromJson(String json) {
+        return GsonUtils.GSON.fromJson(json, ReplacePartitionOperationLog.class);
     }
 }

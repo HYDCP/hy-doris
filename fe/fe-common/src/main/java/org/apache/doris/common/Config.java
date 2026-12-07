@@ -141,11 +141,10 @@ public class Config extends ConfigBase {
                     + "failures are reported regardless of threshold."})
     public static volatile long nereids_planning_operation_log_threshold_ms = 1000;
 
-    @ConfField(mutable = true, description = {"sql_digest 生成的时间阈值，单位为毫秒。如果一个查询的响应时间超过这个阈值，"
-            + "则会为其生成 sql_digest。",
-            "The threshold of sql_digest generation, in milliseconds. "
-                    + "If the response time of a query exceeds this threshold, "
-                    + "sql_digest will be generated for it."})
+    @ConfField(mutable = true, description = {"成功查询生成 sql_digest 的时间阈值，单位为毫秒。"
+            + "失败查询已有非空结构摘要时，生成 sql_digest 不受此阈值限制。",
+            "The threshold of sql_digest generation for successful queries, in milliseconds. "
+                    + "Failed queries with a nonempty structural digest are not subject to this threshold."})
     public static long sql_digest_generation_threshold_ms = 5000;
     @ConfField(description = {"FE 审计日志文件的切分周期", "The split cycle of the FE audit log file"},
             options = {"DAY", "HOUR"})
@@ -1754,6 +1753,35 @@ public class Config extends ConfigBase {
     @ConfField(mutable = false)
     public static long backup_handler_update_interval_millis = 3000;
 
+    @ConfField(mutable = true, masterOnly = true, description = {
+            "备份或恢复作业到达的状态不需要等待任何任务时（例如保留在本地的备份做完快照后的 UPLOAD_SNAPSHOT、"
+                    + "UPLOADING、SAVE_META、UPLOAD_INFO，恢复做完快照或下载后的 DOWNLOAD、"
+                    + "COMMIT），是否在备份处理器的同一轮里接着推进到下一个状态，而不是每隔 "
+                    + "backup_handler_update_interval_millis 一轮只推进一个状态。"
+                    + "编辑日志的内容和顺序不变。默认关闭（它会改变所有备份恢复作业的推进节奏）；为 false 时与原来一样，"
+                    + "每轮推进一个状态。",
+            "Whether a backup or restore job goes on with the next state in the same round of the backup handler when "
+                    + "the state it reached waits for nothing (for example the backup kept on local after its "
+                    + "snapshots: UPLOAD_SNAPSHOT, UPLOADING, SAVE_META, UPLOAD_INFO; the restore after its snapshots "
+                    + "or its download: DOWNLOAD, COMMIT), instead of one state per round of "
+                    + "backup_handler_update_interval_millis. The edit logs are the same, in the same order. Disabled "
+                    + "by default (it changes the pace of every backup and restore job); if false one state per round, "
+                    + "as before."})
+    public static boolean backup_restore_merge_idle_ticks = false;
+
+    @ConfField(mutable = true, masterOnly = true, description = {
+            "备份或恢复作业当前状态等待的最后一个任务由 BE 汇报完成后，是否立即再推进一次作业，而不是等备份处理器的下一轮（平均要"
+                    + "等 backup_handler_update_interval_millis 的一半）"
+                    + "。由备份处理器的一个线程在 master 上推进，只推进该数据库当前的作业。默认关闭（它会改变所有备份恢复作业的推进节奏"
+                    + "，并在第一次触发时多启动一个线程）；为 false 时与原来一样，只按轮推进。",
+            "Whether a backup or restore job is run once more as soon as the last task the state waits for is reported "
+                    + "by a backend, instead of at the next round of the backup handler "
+                    + "(backup_handler_update_interval_millis later on average half of it). The run is done by one "
+                    + "thread of the backup handler, on the master, for the current job of the database only. Disabled "
+                    + "by default (it changes the pace of every backup and restore job, and starts one more thread on "
+                    + "the first nudge); if false the job is run by the rounds only, as before."})
+    public static boolean backup_restore_run_on_task_finish = false;
+
 
     /**
      * Whether to enable cloud restore job.
@@ -2620,6 +2648,15 @@ public class Config extends ConfigBase {
         "Set the maximum byte length of binlog message"})
     public static int max_binlog_messsage_size = 1024 * 1024 * 1024;
 
+    @ConfField(mutable = true, masterOnly = true, minValue = 1, description = {
+            "单轮 binlog GC 中，一个库或一张表最多回收的 binlog 条数，剩余的过期 binlog 留到后续轮次回收，"
+                    + "避免一次回收大量 binlog 时长时间持有 binlog 锁。最小值为 1。",
+            "The max number of binlogs recycled for one db or table in a single round of binlog gc. "
+                    + "The remaining expired binlogs are recycled in later rounds, so that the binlog lock "
+                    + "is not held for a long time when a large number of binlogs expire at once. "
+                    + "The minimum value is 1."})
+    public static volatile int max_binlog_gc_num_per_round = 100000;
+
     @ConfField(mutable = true, masterOnly = true, description = {
             "是否禁止使用 WITH RESOURCE 语句创建 Catalog。",
             "Whether to disable creating catalog with WITH RESOURCE statement."})
@@ -2953,6 +2990,24 @@ public class Config extends ConfigBase {
             "一个 BE 同时执行的恢复任务的并发数",
             "The number of concurrent restore tasks per be"})
     public static int restore_task_concurrency_per_be = 5000;
+
+    @ConfField(mutable = true, masterOnly = true, description = {
+            "master 是否跟踪分区的状态令牌（见 PartitionStateToken）：可见的事务给它写的每个分区一个令牌，"
+                    + "CCR 增量在延续本地状态时沿用源版本的令牌，恢复沿用备份的令牌。只改变元数据。"
+                    + "只在 master 记录事务日志时读取，回放时不读。为 false（默认）时不写任何新的元数据"
+                    + "（没有新的日志类型，备份里没有令牌），可以回滚到没有这个功能的 FE。为 true 时，只有所有 FE"
+                    + "（包括 observer）都在线且能回放 OP_SET_PARTITION_STATE_TOKEN，备份前才给分区起名并写这种日志；"
+                    + "写过之后要回滚，先关掉它，等每个 FE 的镜像都越过最后一条这种日志，再换回旧版本。",
+            "Whether the master tracks the state token of the partitions (see PartitionStateToken): a transaction "
+                    + "made visible gives each partition it writes a token, a CCR increment adopts the token of the "
+                    + "source version when it continues the local state, and a restore adopts the token of the "
+                    + "backup. It only changes the metadata. Read only when the master logs a transaction, never on "
+                    + "replay. If false (the default) nothing new is persisted (no new kind of log, no token in a "
+                    + "backup), so the frontends can be rolled back to a version without it. If true, a backup names "
+                    + "the partitions and logs OP_SET_PARTITION_STATE_TOKEN only when every frontend, the observers "
+                    + "included, is alive and replays it. To roll back after such a log was written, switch it off "
+                    + "first and wait until the image of every frontend is past the last such log."})
+    public static boolean restore_state_token_track = false;
 
     @ConfField(mutable = true, description = {"执行 agent task 时，BE心跳超过多长时间，认为BE不可用",
             "The time after which BE is considered unavailable if the heartbeat is not received"})

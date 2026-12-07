@@ -55,4 +55,47 @@ suite("test_nereids_function") {
         SELECT sequence_match('(?1)(?t>3600)(?2)', date, number = 1, number = 7) FROM sequence_match_test1;
     """
 
+    test {
+        sql """
+            SELECT sequence_match('(?0)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Event number 0 is out of range"
+    }
+
+    test {
+        sql """
+            SELECT sequence_count('(?0)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Event number 0 is out of range"
+    }
+
+    test {
+        sql """
+            SELECT sequence_match('(?3)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Event number 3 is out of range"
+    }
+
+    test {
+        sql """
+            SELECT sequence_count('(?3)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Event number 3 is out of range"
+    }
+
+    // FE only checks the syntax of the time conditions, so BE reports this pattern it cannot parse
+    // instead of matching the prefix (?1)(?t>1).
+    test {
+        sql """
+            SELECT sequence_match('(?1)(?t>1)(?t>2)(?2)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Temporal condition should be preceded by an event condition"
+    }
+
+    test {
+        sql """
+            SELECT sequence_count('(?1)(?t>1)(?t>2)(?2)', date, number = 1, number = 7) FROM sequence_match_test1;
+        """
+        exception "Temporal condition should be preceded by an event condition"
+    }
 }

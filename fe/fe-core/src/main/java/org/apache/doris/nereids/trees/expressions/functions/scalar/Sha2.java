@@ -18,9 +18,11 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
@@ -28,6 +30,7 @@ import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 
 import java.util.List;
 
@@ -41,11 +44,43 @@ public class Sha2 extends ScalarFunction
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(VarcharType.SYSTEM_DEFAULT, IntegerType.INSTANCE),
             FunctionSignature.ret(VarcharType.SYSTEM_DEFAULT).args(StringType.INSTANCE, IntegerType.INSTANCE));
 
+    private static final List<Integer> validDigest = Lists.newArrayList(224, 256, 384, 512);
+
     /**
      * constructor with 2 arguments.
      */
     public Sha2(Expression arg0, Expression arg1) {
         super("sha2", arg0, arg1);
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        // BE picks one digest algorithm for the whole block, so the length must not vary by row.
+        // A constant expression such as 128 * 2 is folded by the rewrite and checked after it.
+        Expression digestLength = child(1);
+        if (!digestLength.isConstant()) {
+            throw new AnalysisException("the second parameter of sha2 must be a constant but got: "
+                    + digestLength.toSql());
+        }
+        // constant folding, e.g. of sha2(null, 300), may remove this function before the check after rewrite
+        if (digestLength instanceof IntegerLikeLiteral) {
+            checkDigestLength((IntegerLikeLiteral) digestLength);
+        }
+    }
+
+    @Override
+    public void checkLegalityAfterRewrite() {
+        if (!(child(1) instanceof IntegerLikeLiteral)) {
+            throw new AnalysisException("the second parameter of sha2 must be a literal but got: " + child(1).toSql());
+        }
+        checkDigestLength((IntegerLikeLiteral) child(1));
+    }
+
+    private void checkDigestLength(IntegerLikeLiteral digestLength) {
+        final int constParam = digestLength.getIntValue();
+        if (!validDigest.contains(constParam)) {
+            throw new AnalysisException("sha2 functions only support digest length of " + validDigest.toString());
+        }
     }
 
     /**

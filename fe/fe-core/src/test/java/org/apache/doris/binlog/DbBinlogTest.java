@@ -18,8 +18,11 @@
 package org.apache.doris.binlog;
 
 import org.apache.doris.common.Pair;
+import org.apache.doris.persist.DropPartitionInfo;
 import org.apache.doris.persist.RecoverInfo;
+import org.apache.doris.persist.ReplacePartitionOperationLog;
 import org.apache.doris.persist.ReplaceTableOperationLog;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
@@ -34,6 +37,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -114,7 +118,7 @@ public class DbBinlogTest {
         }
 
         // trigger gc
-        BinlogTombstone tombstone = dbBinlog.gc();
+        BinlogTombstone tombstone = dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
 
         // check binlog status
         for (TBinlog binlog : testBinlogs) {
@@ -194,7 +198,7 @@ public class DbBinlogTest {
         }
 
         // trigger gc
-        dbBinlog.gc();
+        dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
 
         // check binlog status
         long unGcTableId = baseTableId + tableNum - 1;
@@ -245,7 +249,7 @@ public class DbBinlogTest {
         }
 
         // trigger gc
-        dbBinlog.gc();
+        dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
 
         // check binlog status
         for (TBinlog binlog : testBinlogs) {
@@ -351,7 +355,7 @@ public class DbBinlogTest {
         }
 
         // trigger gc
-        BinlogTombstone tombstone = dbBinlog.gc();
+        BinlogTombstone tombstone = dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
 
         // check binlog status - all binlogs should be cleared for disabled tables
         for (TBinlog binlog : testBinlogs) {
@@ -412,7 +416,7 @@ public class DbBinlogTest {
         }
 
         // trigger gc
-        BinlogTombstone tombstone = dbBinlog.gc();
+        BinlogTombstone tombstone = dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
 
         // check binlog status - only expired binlogs should be cleared
         for (TBinlog binlog : testBinlogs) {
@@ -426,6 +430,130 @@ public class DbBinlogTest {
         // check tombstone
         Assert.assertTrue(tombstone.isDbBinlogTomstone());
         Assert.assertEquals(expiredTime, tombstone.getCommitSeq());
+    }
+
+    private DBBinlog newDbBinlogWithEnable(MockBinlogConfigCache binlogConfigCache, List<TBinlog> binlogs) {
+        DBBinlog dbBinlog = new DBBinlog(binlogConfigCache, binlogs.get(0));
+        for (TBinlog binlog : binlogs) {
+            dbBinlog.addBinlog(binlog, null);
+        }
+        return dbBinlog;
+    }
+
+    private List<TBinlog> newTestBinlogs() {
+        List<TBinlog> binlogs = Lists.newArrayList();
+        for (int i = 0; i < totalBinlogNum; ++i) {
+            long tableId = baseTableId + (i / tableNum);
+            binlogs.add(BinlogTestUtils.newBinlog(dbId, tableId, baseNum + i, baseNum + i));
+        }
+        return binlogs;
+    }
+
+    private long getDbDummyCommitSeq(DBBinlog dbBinlog) {
+        List<TBinlog> allBinlogs = Lists.newArrayList();
+        dbBinlog.getAllBinlogs(allBinlogs);
+        for (TBinlog binlog : allBinlogs) {
+            if (binlog.getType() == TBinlogType.DUMMY && binlog.getBelong() < 0) {
+                return binlog.getCommitSeq();
+            }
+        }
+        Assert.fail("db dummy binlog not found");
+        return -1;
+    }
+
+    // A syncer locks the latest binlog (e.g. before a full sync), so that all the binlogs before it
+    // become expired at once. The gc recycles at most max_binlog_gc_num_per_round binlogs in a round.
+    @Test
+    public void testDbGcLimitPerRoundAfterLockLatestBinlog() {
+        // no binlog is expired by ttl, only by the lock
+        long expiredTime = 0L;
+        Map<String, Long> ttlMap = Maps.newHashMap();
+        for (int i = 0; i < tableNum; ++i) {
+            ttlMap.put(String.format("%d_%d", dbId, baseTableId + i), expiredTime);
+        }
+        MockBinlogConfigCache binlogConfigCache = BinlogTestUtils.newMockBinlogConfigCache(ttlMap);
+        binlogConfigCache.addDbBinlogConfig(dbId, true, expiredTime);
+        for (int i = 0; i < tableNum; i++) {
+            binlogConfigCache.addTableBinlogConfig(dbId, baseTableId + i, true, expiredTime);
+        }
+
+        List<TBinlog> testBinlogs = newTestBinlogs();
+        DBBinlog dbBinlog = newDbBinlogWithEnable(binlogConfigCache, testBinlogs);
+        long lastCommitSeq = baseNum + totalBinlogNum - 1;
+        Assert.assertEquals(lastCommitSeq, (long) dbBinlog.lockBinlog(-1, "job", -1).second);
+
+        // all binlogs before the locked one are expired, they are recycled in 3 rounds: 4 + 4 + 1
+        List<BinlogTombstone> tombstones = Lists.newArrayList();
+        long[] expectedCommitSeqs = {baseNum + 3, baseNum + 7, lastCommitSeq - 1};
+        for (long expectedCommitSeq : expectedCommitSeqs) {
+            BinlogTombstone tombstone = dbBinlog.gc(4);
+            Assert.assertTrue(tombstone.isDbBinlogTomstone());
+            Assert.assertEquals(expectedCommitSeq, tombstone.getCommitSeq());
+            Assert.assertEquals(expectedCommitSeq, getDbDummyCommitSeq(dbBinlog));
+            for (TBinlog binlog : testBinlogs) {
+                Assert.assertEquals(binlog.getCommitSeq() <= expectedCommitSeq ? 0 : 1, binlog.getTableRef());
+            }
+            tombstones.add(tombstone);
+        }
+        // the locked binlog is kept
+        Assert.assertNull(dbBinlog.gc(4));
+        Assert.assertEquals(TStatusCode.OK,
+                dbBinlog.getBinlog(-1, lastCommitSeq - 1, 1).first.getStatusCode());
+
+        // the replay is not limited, it recycles exactly the binlogs in the tombstone
+        List<TBinlog> replayBinlogs = newTestBinlogs();
+        DBBinlog replayDbBinlog = newDbBinlogWithEnable(binlogConfigCache, replayBinlogs);
+        replayDbBinlog.replayGc(tombstones.get(1));
+        Assert.assertEquals(baseNum + 7, getDbDummyCommitSeq(replayDbBinlog));
+        for (TBinlog binlog : replayBinlogs) {
+            Assert.assertEquals(binlog.getCommitSeq() <= baseNum + 7 ? 0 : 1, binlog.getTableRef());
+        }
+    }
+
+    // A round that recycles only db level binlogs (e.g. CREATE_TABLE) still produces a db tombstone, so that
+    // the followers replay the gc to the same position as the master.
+    @Test
+    public void testDbGcOnlyDbLevelBinlogsInRound() {
+        long expiredTime = baseNum + totalBinlogNum;
+        Map<String, Long> ttlMap = Maps.newHashMap();
+        ttlMap.put(String.format("%d_%d", dbId, baseTableId), expiredTime);
+        MockBinlogConfigCache binlogConfigCache = BinlogTestUtils.newMockBinlogConfigCache(ttlMap);
+        binlogConfigCache.addDbBinlogConfig(dbId, true, expiredTime);
+        binlogConfigCache.addTableBinlogConfig(dbId, baseTableId, true, expiredTime);
+
+        // 3 CREATE_TABLE binlogs are only in the db binlog, then 1 table binlog, all expired
+        List<TBinlog> testBinlogs = Lists.newArrayList();
+        for (int i = 0; i < 3; ++i) {
+            TBinlog binlog = BinlogTestUtils.newBinlog(dbId, baseTableId + 1 + i, baseNum + i, baseNum + i);
+            binlog.setType(TBinlogType.CREATE_TABLE);
+            testBinlogs.add(binlog);
+        }
+        testBinlogs.add(BinlogTestUtils.newBinlog(dbId, baseTableId, baseNum + 3, baseNum + 3));
+        DBBinlog dbBinlog = newDbBinlogWithEnable(binlogConfigCache, testBinlogs);
+
+        BinlogTombstone tombstone = dbBinlog.gc(3);
+        Assert.assertTrue(tombstone.isDbBinlogTomstone());
+        Assert.assertEquals(baseNum + 2, tombstone.getCommitSeq());
+        Assert.assertTrue(tombstone.getTableCommitSeqMap().isEmpty());
+        Assert.assertEquals(baseNum + 2, getDbDummyCommitSeq(dbBinlog));
+
+        List<TBinlog> replayBinlogs = Lists.newArrayList();
+        for (TBinlog binlog : testBinlogs) {
+            replayBinlogs.add(binlog.deepCopy());
+        }
+        DBBinlog replayDbBinlog = newDbBinlogWithEnable(binlogConfigCache, replayBinlogs);
+        replayDbBinlog.replayGc(tombstone);
+        Assert.assertEquals(baseNum + 2, getDbDummyCommitSeq(replayDbBinlog));
+        // the master and the follower give the same answer to the same consumer
+        Assert.assertEquals(dbBinlog.getBinlog(-1, baseNum + 1, 1).first.getStatusCode(),
+                replayDbBinlog.getBinlog(-1, baseNum + 1, 1).first.getStatusCode());
+        Assert.assertEquals(TStatusCode.BINLOG_TOO_OLD_COMMIT_SEQ,
+                replayDbBinlog.getBinlog(-1, baseNum + 1, 1).first.getStatusCode());
+
+        // the next round recycles the table binlog
+        tombstone = dbBinlog.gc(3);
+        Assert.assertEquals(baseNum + 3, tombstone.getCommitSeq());
+        Assert.assertEquals(baseNum + 3, (long) tombstone.getTableCommitSeqMap().get(baseTableId));
     }
 
     private DBBinlog newEnabledDbBinlog(long tableId) {
@@ -606,7 +734,7 @@ public class DbBinlogTest {
         dbBinlog.addBinlog(replaceBinlog, replaceLog);
 
         // gc the binlog at commitSeq 1, the drop record at commitSeq 2 is kept
-        dbBinlog.gc();
+        dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
         Assert.assertEquals(1, dbBinlog.getDroppedTables().size());
 
         // a consumer older than the gc point gets TOO_OLD with the dummy binlog, as for a
@@ -650,9 +778,285 @@ public class DbBinlogTest {
                 dbBinlog.getBinlog(baseTableId, 3, 10).first.getStatusCode());
 
         // the drop record (commitSeq 2) is expired by gc, the signal is cleared
-        dbBinlog.gc();
+        dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
         Assert.assertTrue(dbBinlog.getDroppedTables().isEmpty());
         Assert.assertNotEquals(TStatusCode.BINLOG_NOT_FOUND_TABLE,
                 dbBinlog.getBinlog(baseTableId, -1, 10).first.getStatusCode());
+    }
+
+    // The master and the follower record the partitions replaced by a REPLACE_PARTITIONS binlog from
+    // the operation log, an image recovers them from the binlog data. Both must record them.
+    @Test
+    public void testReplacePartitionsDroppedPartitionsRecovered() {
+        MockBinlogConfigCache binlogConfigCache = BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap());
+        binlogConfigCache.addDbBinlogConfig(dbId, true, 1000);
+        binlogConfigCache.addTableBinlogConfig(dbId, baseTableId, true, 1000);
+
+        ReplacePartitionOperationLog log = GsonUtils.GSON.fromJson("{\"dbId\":" + dbId + ",\"tblId\":"
+                + baseTableId + ",\"partitionIds\":[50003,50004]}", ReplacePartitionOperationLog.class);
+        TBinlog binlog = BinlogTestUtils.newBinlog(dbId, baseTableId, 103, 103);
+        binlog.setType(TBinlogType.REPLACE_PARTITIONS);
+        binlog.setData(log.toJson());
+        List<Pair<Long, Long>> expected = Lists.newArrayList(Pair.of(50003L, 103L), Pair.of(50004L, 103L));
+
+        DBBinlog master = new DBBinlog(binlogConfigCache, binlog);
+        master.addBinlog(new TBinlog(binlog), log);
+        Assert.assertEquals(expected, master.getDroppedPartitions());
+
+        DBBinlog recovered = new DBBinlog(binlogConfigCache, binlog);
+        recovered.recoverBinlog(new TBinlog(binlog), true);
+        Assert.assertEquals(expected, recovered.getDroppedPartitions());
+    }
+
+    // Table level gc (db binlog disabled): table A drops partition P at 103 while its writes to P
+    // at 101 and 102 are not all recycled, and table B has recycled past 103. The drop marker of P
+    // must be kept while A still serves the writes to P, otherwise a consumer of A sees a write to
+    // a partition that is neither in the source meta nor in the dropped partitions.
+    @Test
+    public void testDroppedPartitionKeptUntilOwnerTableRecycled() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        long partitionId = 50000L;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableA, 101, 101),
+                BinlogTestUtils.newBinlog(dbId, tableA, 102, 102),
+                newDropPartitionBinlog(tableA, partitionId, 103),
+                BinlogTestUtils.newBinlog(dbId, tableB, 104, 104));
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        // A recycles 101 only, B recycles 104
+        BinlogTombstone tombstone = master.gc(1);
+        Assert.assertEquals(101L, (long) tombstone.getTableCommitSeqMap().get(tableA));
+        Assert.assertEquals(104L, (long) tombstone.getTableCommitSeqMap().get(tableB));
+        follower.replayGc(tombstone);
+
+        // A still serves the write to P at 102, so P is still reported as dropped at 103
+        Pair<TStatus, List<TBinlog>> result = master.getBinlog(tableA, 101, 10);
+        Assert.assertEquals(TStatusCode.OK, result.first.getStatusCode());
+        Assert.assertEquals(102, result.second.get(0).getCommitSeq());
+        Assert.assertEquals(Lists.newArrayList(Pair.of(partitionId, 103L)), master.getDroppedPartitions());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+
+        // after A recycles 102 and 103, the marker of P is recycled too
+        tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(103L, (long) tombstone.getTableCommitSeqMap().get(tableA));
+        follower.replayGc(tombstone);
+        Assert.assertTrue(master.getDroppedPartitions().isEmpty());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    // Same as above for the dropped table marker of a non swap replace: the orig table must be
+    // reported as dropped after its REPLACE_TABLE binlog is consumed, even if another table has
+    // recycled past the replace.
+    @Test
+    public void testReplacedTableKeptUntilOwnerTableRecycled() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        TBinlog replaceBinlog = BinlogTestUtils.newBinlog(dbId, tableA, 102, 102);
+        replaceBinlog.setType(TBinlogType.REPLACE_TABLE);
+        replaceBinlog.setData("{\"origTblId\":" + tableA + ",\"swapTable\":false}");
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableA, 101, 101),
+                replaceBinlog,
+                BinlogTestUtils.newBinlog(dbId, tableB, 103, 103));
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        BinlogTombstone tombstone = master.gc(1);
+        follower.replayGc(tombstone);
+
+        Pair<TStatus, List<TBinlog>> result = master.getBinlog(tableA, 101, 10);
+        Assert.assertEquals(TStatusCode.OK, result.first.getStatusCode());
+        Assert.assertEquals(TBinlogType.REPLACE_TABLE, result.second.get(0).getType());
+        Assert.assertEquals(TStatusCode.BINLOG_NOT_FOUND_TABLE,
+                master.getBinlog(tableA, 102, 10).first.getStatusCode());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+
+        tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        follower.replayGc(tombstone);
+        Assert.assertTrue(master.getDroppedTables().isEmpty());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    // A db binlog gc recycles binlogs up to the expired commit seq but keeps the dropped resources at
+    // exactly that commit seq. After the db binlog is disabled, the table level gc must remove such a
+    // resource whose binlog is already gone, as an image recovered from the kept binlogs would not have it.
+    @Test
+    public void testDroppedPartitionLeftByDbGcRemovedAfterDbBinlogDisabled() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        long partitionId = 50000L;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+        binlogConfigCache.addDbBinlogConfig(dbId, true, 102);
+
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableA, 101, 101),
+                newDropPartitionBinlog(tableA, partitionId, 102),
+                BinlogTestUtils.newBinlog(dbId, tableA, 103, 2000));
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        // the db gc recycles 101 and 102, the marker at 102 is left
+        BinlogTombstone tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(102, tombstone.getCommitSeq());
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(partitionId, 102L)), master.getDroppedPartitions());
+
+        // disable the db binlog, then a table level gc recycles the binlog of b at 104
+        binlogConfigCache.addDbBinlogConfig(dbId, false, 0L);
+        for (DBBinlog dbBinlog : Lists.newArrayList(master, follower)) {
+            dbBinlog.addBinlog(BinlogTestUtils.newBinlog(dbId, tableB, 104, 104), null);
+        }
+        tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(104L, (long) tombstone.getTableCommitSeqMap().get(tableB));
+        follower.replayGc(tombstone);
+        Assert.assertTrue(master.getDroppedPartitions().isEmpty());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    // The dropped resources after the largest commit seq recycled in a round are not touched.
+    @Test
+    public void testDroppedPartitionAfterRecycledBinlogsKept() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableB, 101, 101),
+                newDropPartitionBinlog(tableA, 50001L, 102),
+                newDropPartitionBinlog(tableA, 50002L, 103));
+        // not expired
+        binlogs.get(1).setTimestamp(2000);
+        binlogs.get(2).setTimestamp(2000);
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        BinlogTombstone tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(101, tombstone.getCommitSeq());
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(50001L, 102L), Pair.of(50002L, 103L)),
+                master.getDroppedPartitions());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    // The drops of different tables may add their records in an order different from their commit
+    // seqs, e.g. b's drop at 105 before a's drop at 103. Recycling 103 must still remove its record.
+    @Test
+    public void testDroppedPartitionsAddedOutOfOrder() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        TBinlog writeA = BinlogTestUtils.newBinlog(dbId, tableA, 101, 101);
+        TBinlog dropA = newDropPartitionBinlog(tableA, 50001L, 103);
+        TBinlog dropB = newDropPartitionBinlog(tableB, 50002L, 105);
+        // not expired
+        dropB.setTimestamp(2000);
+        // the master adds b's drop first, the follower replays and an image recovers by commit seq
+        DBBinlog master = newDbBinlog(binlogConfigCache, Lists.newArrayList(writeA, dropB, dropA));
+        DBBinlog follower = newDbBinlog(binlogConfigCache, Lists.newArrayList(writeA, dropA, dropB));
+        Assert.assertEquals(Lists.newArrayList(Pair.of(50002L, 105L), Pair.of(50001L, 103L)),
+                master.getDroppedPartitions());
+
+        // a recycles 101 and 103
+        BinlogTombstone tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(103L, (long) tombstone.getTableCommitSeqMap().get(tableA));
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(50002L, 105L)), master.getDroppedPartitions());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    // Same as testDroppedPartitionKeptUntilOwnerTableRecycled for the dropped index marker of a
+    // DROP_ROLLUP.
+    @Test
+    public void testDroppedIndexKeptUntilOwnerTableRecycled() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        long indexId = 60000L;
+        MockBinlogConfigCache binlogConfigCache = newTableLevelBinlogConfigCache(tableA, tableB);
+
+        TBinlog dropRollup = BinlogTestUtils.newBinlog(dbId, tableA, 103, 103);
+        dropRollup.setType(TBinlogType.DROP_ROLLUP);
+        dropRollup.setData("{\"tableId\":" + tableA + ",\"indexId\":" + indexId + "}");
+        List<TBinlog> binlogs = Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableA, 101, 101),
+                BinlogTestUtils.newBinlog(dbId, tableA, 102, 102),
+                dropRollup,
+                BinlogTestUtils.newBinlog(dbId, tableB, 104, 104));
+        DBBinlog master = newDbBinlog(binlogConfigCache, binlogs);
+        DBBinlog follower = newDbBinlog(binlogConfigCache, binlogs);
+
+        // A recycles 101 only, B recycles 104
+        BinlogTombstone tombstone = master.gc(1);
+        follower.replayGc(tombstone);
+        Assert.assertEquals(Lists.newArrayList(Pair.of(indexId, 103L)), master.getDroppedIndexes());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+
+        tombstone = master.gc(BinlogTestUtils.NO_GC_LIMIT);
+        follower.replayGc(tombstone);
+        Assert.assertTrue(master.getDroppedIndexes().isEmpty());
+        assertSameDroppedResources(master, follower, binlogConfigCache);
+    }
+
+    private MockBinlogConfigCache newTableLevelBinlogConfigCache(long... tableIds) {
+        long ttl = 1000;
+        Map<String, Long> ttlMap = Maps.newHashMap();
+        MockBinlogConfigCache binlogConfigCache = BinlogTestUtils.newMockBinlogConfigCache(ttlMap);
+        binlogConfigCache.addDbBinlogConfig(dbId, false, 0L);
+        for (long tableId : tableIds) {
+            binlogConfigCache.addTableBinlogConfig(dbId, tableId, true, ttl);
+        }
+        return binlogConfigCache;
+    }
+
+    private TBinlog newDropPartitionBinlog(long tableId, long partitionId, long commitSeq) {
+        TBinlog binlog = BinlogTestUtils.newBinlog(dbId, tableId, commitSeq, commitSeq);
+        binlog.setType(TBinlogType.DROP_PARTITION);
+        binlog.setData(new DropPartitionInfo(dbId, tableId, partitionId, "p", false, false, 0, 0, 0).toJson());
+        return binlog;
+    }
+
+    // Add copies of the binlogs, so that each DBBinlog has its own table_ref.
+    private DBBinlog newDbBinlog(MockBinlogConfigCache binlogConfigCache, List<TBinlog> binlogs) {
+        DBBinlog dbBinlog = new DBBinlog(binlogConfigCache, new TBinlog(binlogs.get(0)));
+        for (TBinlog binlog : binlogs) {
+            dbBinlog.addBinlog(new TBinlog(binlog), null);
+        }
+        return dbBinlog;
+    }
+
+    // The follower replaying the gc and an image of the master must have the same dropped
+    // resources as the master.
+    private void assertSameDroppedResources(DBBinlog master, DBBinlog follower,
+            MockBinlogConfigCache binlogConfigCache) {
+        // recover from an image of the master, the same order as BinlogManager.read
+        List<TBinlog> all = new ArrayList<>();
+        master.getAllBinlogs(all);
+        List<TBinlog> tableDummies = Lists.newArrayList();
+        DBBinlog recovered = null;
+        for (TBinlog binlog : all) {
+            TBinlog copy = new TBinlog(binlog);
+            copy.setTableRef(0);
+            if (copy.getType() == TBinlogType.DUMMY) {
+                if (copy.getBelong() == -1) {
+                    recovered = DBBinlog.recoverDbBinlog(binlogConfigCache, copy, tableDummies, false);
+                } else {
+                    tableDummies.add(copy);
+                }
+            } else {
+                recovered.recoverBinlog(copy, false);
+            }
+        }
+
+        for (DBBinlog other : Lists.newArrayList(follower, recovered)) {
+            Assert.assertEquals(master.getDroppedPartitions(), other.getDroppedPartitions());
+            Assert.assertEquals(master.getDroppedTables(), other.getDroppedTables());
+            Assert.assertEquals(master.getDroppedIndexes(), other.getDroppedIndexes());
+        }
     }
 }

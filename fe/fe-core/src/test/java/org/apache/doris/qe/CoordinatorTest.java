@@ -24,6 +24,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.TableRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.HashDistributionInfo;
@@ -43,6 +44,7 @@ import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPartitionType;
+import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TScanRangeParams;
@@ -58,6 +60,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -86,6 +89,29 @@ public class CoordinatorTest extends Coordinator {
     }
 
     private static Coordinator coor;
+
+    @Test
+    public void testPipelineFragmentCarriesAuthenticatedUsername() {
+        ConnectContext session = new ConnectContext();
+        session.setQueryId(new TUniqueId(1L, 2L));
+        session.setQualifiedUser("sql_user");
+        session.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("sql_user", "%"));
+        Analyzer queryAnalyzer = new Analyzer(env, session);
+
+        TupleDescriptor tuple = queryAnalyzer.getDescTbl().createTupleDescriptor("result");
+        EmptySetNode node = new EmptySetNode(new PlanNodeId(0), new ArrayList<>(Collections.singletonList(tuple.getId())));
+        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED);
+        FragmentExecParams fragmentParams = new Coordinator(session, queryAnalyzer, new OriginalPlanner(queryAnalyzer))
+                .new FragmentExecParams(fragment);
+        TNetworkAddress backend = new TNetworkAddress("127.0.0.1", 9060);
+        fragmentParams.instanceExecParams.add(new FInstanceExecParam(new TUniqueId(1L, 3L), backend, 0,
+                fragmentParams));
+
+        TPipelineFragmentParams payload = fragmentParams.toThrift(0).get(backend);
+        Assert.assertNotNull(payload);
+        Assert.assertTrue(payload.isSetResourceInfo());
+        Assert.assertEquals("sql_user", payload.getResourceInfo().getUser());
+    }
 
     @Test
     public void testComputeColocateJoinInstanceParam()  {

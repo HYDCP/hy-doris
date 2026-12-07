@@ -134,6 +134,15 @@ public class ResourceMgr implements Writable {
         }
     }
 
+    // Like dropResource(Resource), but drops only the resource itself, not one created with the same name after it
+    // has been dropped.
+    public void dropResourceIfSame(Resource resource) {
+        String name = resource.getName();
+        if (!nameToResource.remove(name, resource)) {
+            LOG.info("resource " + name + " does not exists.");
+        }
+    }
+
     public void replayDropResource(DropResourceOperationLog operationLog) {
         nameToResource.remove(operationLog.getName());
     }
