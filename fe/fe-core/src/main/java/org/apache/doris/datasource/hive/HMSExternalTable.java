@@ -141,6 +141,7 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     private static final String SPARK_STATS_HISTOGRAM = ".histogram";
 
     private static final String USE_HIVE_SYNC_PARTITION = "use_hive_sync_partition";
+    private static final String HUDI_PARQUET_INPUT_FORMAT_BASE = "org.apache.hudi.hadoop.HoodieParquetInputFormatBase";
 
     static {
         SUPPORTED_HIVE_FILE_FORMATS = Sets.newHashSet();
@@ -151,7 +152,7 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
         // But we can't treat it as hudi table.
         // So add to SUPPORTED_HIVE_FILE_FORMATS and treat is as a hive table.
         // Then Doris will just list the files from location and read parquet files directly.
-        SUPPORTED_HIVE_FILE_FORMATS.add("org.apache.hudi.hadoop.HoodieParquetInputFormatBase");
+        SUPPORTED_HIVE_FILE_FORMATS.add(HUDI_PARQUET_INPUT_FORMAT_BASE);
 
         SUPPORTED_HIVE_TRANSACTIONAL_FILE_FORMATS = Sets.newHashSet();
         SUPPORTED_HIVE_TRANSACTIONAL_FILE_FORMATS.add("org.apache.hadoop.hive.ql.io.orc.OrcInputFormat");
@@ -520,6 +521,12 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     public DLAType getDlaType() {
         makeSureInitialized();
         return dlaType;
+    }
+
+    public boolean isHiveTableForHdfsWorkloadScanBytes() {
+        makeSureInitialized();
+        // These Hudi tables use the Hive Parquet reader for compatibility.
+        return dlaType == DLAType.HIVE && !HUDI_PARQUET_INPUT_FORMAT_BASE.equals(remoteTable.getSd().getInputFormat());
     }
 
     @Override

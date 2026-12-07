@@ -163,7 +163,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
         params.setDestTupleId(desc.getId().asInt());
         TableIf table = desc.getTable();
         if (table instanceof PaimonExternalTable || (table instanceof HMSExternalTable
-                && ((HMSExternalTable) table).getDlaType() == HMSExternalTable.DLAType.HIVE)) {
+                && ((HMSExternalTable) table).isHiveTableForHdfsWorkloadScanBytes())) {
             params.setTrackHdfsWorkloadScanBytes(true);
         }
         List<String> partitionKeys = getPathPartitionKeys();
