@@ -34,7 +34,9 @@ import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.BrokerUtil;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.source.HiveSplit;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -159,8 +161,13 @@ public abstract class FileQueryScanNode extends FileScanNode {
         }
         params = new TFileScanRangeParams();
         params.setDestTupleId(desc.getId().asInt());
+        TableIf table = desc.getTable();
+        if (table instanceof PaimonExternalTable || (table instanceof HMSExternalTable
+                && ((HMSExternalTable) table).isHiveTableForHdfsWorkloadScanBytes())) {
+            params.setTrackHdfsWorkloadScanBytes(true);
+        }
         List<String> partitionKeys = getPathPartitionKeys();
-        List<Column> columns = desc.getTable().getBaseSchema(false);
+        List<Column> columns = table.getBaseSchema(false);
         params.setNumOfColumnsFromFile(columns.size() - partitionKeys.size());
         for (SlotDescriptor slot : desc.getSlots()) {
             if (!slot.isMaterialized()) {

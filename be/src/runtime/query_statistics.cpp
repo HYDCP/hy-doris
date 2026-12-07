@@ -34,6 +34,7 @@ void QueryStatistics::merge(const QueryStatistics& other) {
     shuffle_send_rows += other.shuffle_send_rows;
     _scan_bytes_from_local_storage += other._scan_bytes_from_local_storage;
     _scan_bytes_from_remote_storage += other._scan_bytes_from_remote_storage;
+    add_hdfs_workload_scan_bytes(other.get_hdfs_workload_scan_bytes());
 
     int64_t other_peak_mem = other.max_peak_memory_bytes;
     if (other_peak_mem > this->max_peak_memory_bytes) {
