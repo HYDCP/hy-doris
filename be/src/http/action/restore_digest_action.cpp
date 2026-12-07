@@ -18,6 +18,8 @@
 #include "http/action/restore_digest_action.h"
 
 #include <fmt/format.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 
 #include <algorithm>
 #include <string>
@@ -89,6 +91,18 @@ Status RestoreDigestAction::check_prefix_file(const std::vector<std::string>& st
     return Status::OK();
 }
 
+std::string RestoreDigestAction::error_json(const std::string& status, const std::string& msg) {
+    rapidjson::StringBuffer buf;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+    writer.StartObject();
+    writer.Key("status");
+    writer.String(status.data(), static_cast<rapidjson::SizeType>(status.size()));
+    writer.Key("msg");
+    writer.String(msg.data(), static_cast<rapidjson::SizeType>(msg.size()));
+    writer.EndObject();
+    return {buf.GetString(), buf.GetSize()};
+}
+
 // Debug: composes the digest at `version` from a decomposed digest file (rdigest) on this BE,
 // after checking the file against `root`. version = -1 lists the boundaries instead.
 void RestoreDigestAction::handle_prefix_file(HttpRequest* req, int64_t tablet_id, int64_t version,
@@ -102,16 +116,8 @@ void RestoreDigestAction::handle_prefix_file(HttpRequest* req, int64_t tablet_id
     Status st = check_prefix_file(store_paths, path, kMaxPrefixFileBytes, &real_path, &file_bytes);
     if (!st.ok()) {
         req->add_output_header(HttpHeaders::CONTENT_TYPE, HEADER_JSON.c_str());
-        std::string escaped;
-        for (char c : st.to_string()) {
-            if (c == '"' || c == '\\') {
-                escaped.push_back('\\');
-            }
-            escaped.push_back(c == '\n' ? ' ' : c);
-        }
-        HttpChannel::send_reply(
-                req, HttpStatus::BAD_REQUEST,
-                fmt::format("{{\"status\":\"BAD_PREFIX_FILE\",\"msg\":\"{}\"}}", escaped));
+        HttpChannel::send_reply(req, HttpStatus::BAD_REQUEST,
+                                error_json("BAD_PREFIX_FILE", st.to_string()));
         return;
     }
     std::string content;
@@ -136,21 +142,11 @@ void RestoreDigestAction::handle_prefix_file(HttpRequest* req, int64_t tablet_id
     }
     req->add_output_header(HttpHeaders::CONTENT_TYPE, HEADER_JSON.c_str());
     if (!st.ok()) {
-        std::string msg = st.to_string();
-        std::string escaped;
-        for (char c : msg) {
-            if (c == '"' || c == '\\') {
-                escaped.push_back('\\');
-            }
-            escaped.push_back(c == '\n' ? ' ' : c);
-        }
+        bool not_composable = st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>();
         HttpChannel::send_reply(
                 req,
-                st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>() ? HttpStatus::NOT_IMPLEMENTED
-                                                          : HttpStatus::INTERNAL_SERVER_ERROR,
-                fmt::format("{{\"status\":\"{}\",\"msg\":\"{}\"}}",
-                            st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>() ? "NOT_COMPOSABLE" : "ERROR",
-                            escaped));
+                not_composable ? HttpStatus::NOT_IMPLEMENTED : HttpStatus::INTERNAL_SERVER_ERROR,
+                error_json(not_composable ? "NOT_COMPOSABLE" : "ERROR", st.to_string()));
         return;
     }
     if (version >= 0) {
@@ -237,22 +233,8 @@ void RestoreDigestAction::handle(HttpRequest* req) {
                               ? HttpStatus::NOT_IMPLEMENTED
                               : HttpStatus::INTERNAL_SERVER_ERROR;
     std::string code_name = st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>() ? "NOT_SUPPORTED" : "ERROR";
-    std::string msg = st.to_string();
-    // minimal JSON escaping of the message
-    std::string escaped;
-    for (char c : msg) {
-        if (c == '"' || c == '\\') {
-            escaped.push_back('\\');
-            escaped.push_back(c);
-        } else if (c == '\n') {
-            escaped += "\\n";
-        } else {
-            escaped.push_back(c);
-        }
-    }
     req->add_output_header(HttpHeaders::CONTENT_TYPE, HEADER_JSON.c_str());
-    HttpChannel::send_reply(
-            req, code, fmt::format("{{\"status\":\"{}\",\"msg\":\"{}\"}}", code_name, escaped));
+    HttpChannel::send_reply(req, code, error_json(code_name, st.to_string()));
 }
 
 } // namespace doris

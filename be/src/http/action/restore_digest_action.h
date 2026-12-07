@@ -52,6 +52,9 @@ public:
                                     const std::string& path, int64_t max_bytes,
                                     std::string* real_path, int64_t* size);
 
+    // The body of an error reply, {"status": ..., "msg": ...}.
+    static std::string error_json(const std::string& status, const std::string& msg);
+
 private:
     void handle_prefix_file(HttpRequest* req, int64_t tablet_id, int64_t version,
                             const std::string& path, const std::string& root);

@@ -7090,6 +7090,11 @@ TEST(RestoreDigestHttpApiTest, SwitchIsReadPerRequest) {
     EXPECT_EQ(403, get("?tablet_id=1&version=1", &body));
 }
 
+TEST(RestoreDigestActionTest, ErrorJsonEscapesTheMessage) {
+    EXPECT_EQ(RestoreDigestAction::error_json("ERROR", "a\"b\\c\nd\re\tf\x01"),
+              R"({"status":"ERROR","msg":"a\"b\\c\nd\re\tf\u0001"})");
+}
+
 // The prefix_file request of the debug API reads only a regular file under <store>/snapshot/ of a store of
 // this BE, and only up to the size limit: no other local file (outside the snapshot dir, through "..", through
 // a symlink, a directory, a missing file, a file over the limit, a sibling dir sharing the store name prefix).
