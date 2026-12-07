@@ -173,9 +173,8 @@ public class AnalysisJob {
             clearBuffer();
             return null;
         }
-        // buf could be empty when nothing need to do,r for example user submit an analysis task for table with no data
-        // change
-        if (!buf.isEmpty())  {
+        // A task that needs no new statistics can finish with an empty buffer.
+        if (!buf.isEmpty()) {
             String insertStmt = StatisticConstants.INSERT_INTO_COLUMN_STATS_PREFIX;
             StringJoiner values = new StringJoiner(",");
             for (ColStatsData data : buf) {
@@ -186,21 +185,25 @@ public class AnalysisJob {
                 ConnectContext context = r.connectContext;
                 context.setSqlHash(DigestUtils.md5Hex(insertStmt));
                 stmtExecutor = new StmtExecutor(context, insertStmt);
-                executeWithExceptionOnFail(stmtExecutor);
+                if (!executeWithExceptionOnFail(stmtExecutor)) {
+                    clearBuffer();
+                    return null;
+                }
             } catch (Exception t) {
                 throw new RuntimeException("Failed to analyze: " + t.getMessage());
             }
         }
-        if (killed) {
-            return null;
-        }
+        // A failed sibling task can cancel the job while this batch's INSERT succeeds.
+        // Replicate committed statistics even when the job can no longer finish successfully.
         StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
         for (ColStatsData stats : pendingCacheUpdates) {
             cache.updateLocalColumnStats(stats);
         }
-        updateTaskState(AnalysisState.FINISHED, "");
-        for (SampleStatsRepair repair : pendingSampleRepairs) {
-            Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
+        if (!killed) {
+            updateTaskState(AnalysisState.FINISHED, "");
+            for (SampleStatsRepair repair : pendingSampleRepairs) {
+                Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
+            }
         }
         List<ColStatsData> published = new ArrayList<>(pendingCacheUpdates);
         clearBuffer();
@@ -209,15 +212,18 @@ public class AnalysisJob {
     }
 
     private void clearBuffer() {
-        queryFinished.clear();
+        // The concurrent failure path still needs these tasks to record their FAILED state.
+        if (!killed) {
+            queryFinished.clear();
+        }
         buf.clear();
         pendingCacheUpdates.clear();
         pendingSampleRepairs.clear();
     }
 
-    protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
+    protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
         if (killed) {
-            return;
+            return false;
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("execute internal sql: {}", stmtExecutor.getOriginStmt());
@@ -230,6 +236,7 @@ public class AnalysisJob {
                         "Failed to insert : " + stmtExecutor.getOriginStmt().originStmt + "Error msg: "
                                 + queryState.getErrorMessage());
             }
+            return true;
         } finally {
             AuditLogHelper.logAuditLog(stmtExecutor.getContext(), stmtExecutor.getOriginStmt().originStmt,
                     stmtExecutor.getParsedStmt(), stmtExecutor.getQueryStatisticsForAuditLog(),

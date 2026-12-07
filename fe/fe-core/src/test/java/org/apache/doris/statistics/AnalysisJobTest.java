@@ -189,8 +189,8 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
-
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return true;
             }
 
         };
@@ -208,8 +208,8 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
-                // DO NOTHING
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return true;
             }
 
         };
@@ -233,8 +233,8 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
-
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return true;
             }
 
         };
@@ -251,11 +251,12 @@ public class AnalysisJobTest {
         AtomicBoolean failInsert = new AtomicBoolean();
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 operations.add("insert");
                 if (failInsert.get()) {
                     throw new IllegalStateException("insert failed");
                 }
+                return true;
             }
 
             @Mock
@@ -284,6 +285,75 @@ public class AnalysisJobTest {
     }
 
     @Test
+    public void testPublishesWrittenBatchWhenSiblingFails(@Mocked OlapAnalysisTask writingTask,
+            @Mocked OlapAnalysisTask failingTask) {
+        assertPublicationWithSiblingFailure(writingTask, failingTask, true);
+    }
+
+    @Test
+    public void testCancelledBatchThatDidNotWriteIsNotPublished(@Mocked OlapAnalysisTask writingTask,
+            @Mocked OlapAnalysisTask failingTask) {
+        assertPublicationWithSiblingFailure(writingTask, failingTask, false);
+    }
+
+    private void assertPublicationWithSiblingFailure(OlapAnalysisTask writingTask, OlapAnalysisTask failingTask,
+            boolean writeBeforeFailure) {
+        List<String> operations = new ArrayList<>();
+        List<AnalysisState> states = new ArrayList<>();
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public int getInsertMergeCount() {
+                return 1;
+            }
+        };
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void execute() {
+                operations.add("insert");
+            }
+        };
+        new MockUp<AnalysisManager>() {
+            @Mock
+            public void updateTaskStatus(AnalysisInfo info, AnalysisState state, String message, long time) {
+                states.add(state);
+            }
+        };
+        new MockUp<StatisticsCache>() {
+            @Mock
+            void updateLocalColumnStats(ColStatsData data) {
+                operations.add("local");
+            }
+
+            @Mock
+            void sendColumnStatsToFollowers(List<ColStatsData> stats) {
+                operations.add("followers");
+            }
+        };
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(17).build();
+        AnalysisJob job = new AnalysisJob(info, Arrays.asList(writingTask, failingTask)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
+                if (!writeBeforeFailure) {
+                    taskFailed(failingTask, "other column failed");
+                }
+                boolean written = super.executeWithExceptionOnFail(stmtExecutor);
+                if (writeBeforeFailure) {
+                    taskFailed(failingTask, "other column failed");
+                }
+                return written;
+            }
+
+            @Override
+            public void deregisterJob() {}
+        };
+        job.appendColumnStats(writingTask, new ColStatsData(), false);
+        Assertions.assertEquals(Arrays.asList(AnalysisState.FAILED, AnalysisState.FAILED), states);
+        Assertions.assertEquals(writeBeforeFailure ? Arrays.asList("insert", "local", "followers")
+                : Collections.emptyList(), operations);
+        Assertions.assertTrue(job.buf.isEmpty());
+    }
+
+    @Test
     public void testSlowFollowerDoesNotHoldPublishLockAndPreservesOrder() throws Exception {
         long tableId = 15;
         CountDownLatch slowFollower = new CountDownLatch(1);
@@ -294,7 +364,9 @@ public class AnalysisJobTest {
         ColStatsData second = new ColStatsData();
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {}
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return true;
+            }
 
             @Mock
             public void updateTaskState(AnalysisState state, String msg) {}
@@ -372,8 +444,9 @@ public class AnalysisJobTest {
         };
         new MockUp<AnalysisJob>() {
             @Mock
-            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 inserts.incrementAndGet();
+                return true;
             }
         };
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(16).build();
