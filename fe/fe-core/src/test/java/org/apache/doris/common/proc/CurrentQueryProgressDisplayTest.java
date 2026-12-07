@@ -19,14 +19,24 @@ package org.apache.doris.common.proc;
 
 import org.apache.doris.analysis.ShowProcStmt;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.profile.RuntimeProfile;
+import org.apache.doris.qe.QueryStatisticsItem;
+import org.apache.doris.qe.QueryStatisticsItem.FragmentInstanceInfo;
 import org.apache.doris.qe.ShowExecutor;
 import org.apache.doris.qe.ShowResultSet;
+import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr.QueryStatisticsSnapshot;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TQueryStatistics;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 class CurrentQueryProgressDisplayTest {
     @Test
@@ -35,6 +45,22 @@ class CurrentQueryProgressDisplayTest {
         Assertions.assertEquals("100.0%", CurrentQueryStatementsProcNode.formatProgress(2048, 2048));
         Assertions.assertEquals("66.7%", CurrentQueryStatementsProcNode.formatProgress(2, 3));
         Assertions.assertEquals("0.0%", CurrentQueryStatementsProcNode.formatProgress(0, 3));
+    }
+
+    @Test
+    void progressWaitsForReportsFromAllDistinctBackends() {
+        TNetworkAddress first = new TNetworkAddress("first", 9060);
+        TNetworkAddress second = new TNetworkAddress("second", 9060);
+        QueryStatisticsItem item = new QueryStatisticsItem.Builder().queryId("query")
+                .profile(new RuntimeProfile("query"))
+                .fragmentInstanceInfos(ImmutableList.of(
+                        new FragmentInstanceInfo.Builder().address(first).build(),
+                        new FragmentInstanceInfo.Builder().address(first).build(),
+                        new FragmentInstanceInfo.Builder().address(second).build()))
+                .build();
+
+        Assertions.assertEquals(ImmutableList.of("N/A", "N/A", "N/A"), progressColumns(item, 1));
+        Assertions.assertEquals(ImmutableList.of("10", "10", "100.0%"), progressColumns(item, 2));
     }
 
     @Test
@@ -51,6 +77,15 @@ class CurrentQueryProgressDisplayTest {
             Assertions.assertEquals(firstWidth, result.getResultRows().get(0).size());
             Mockito.verify(node).fetchResult();
         }
+    }
+
+    private List<String> progressColumns(QueryStatisticsItem item, int reportingBackends) {
+        TQueryStatistics statistics = new TQueryStatistics().setTotalTasksNum(10).setFinishedTasksNum(10);
+        QueryStatisticsSnapshot snapshot = Deencapsulation.newInstance(QueryStatisticsSnapshot.class,
+                ImmutableMap.of(item.getQueryId(), statistics), ImmutableMap.of(item.getQueryId(), reportingBackends));
+        List<String> row = new ArrayList<>();
+        Deencapsulation.invoke(new CurrentQueryStatementsProcNode(), "appendStatistics", row, snapshot, item);
+        return row.subList(row.size() - 3, row.size());
     }
 
     private BaseProcResult result(int width) {

@@ -485,6 +485,7 @@ void RuntimeQueryStatisticsMgr::clear_finished_queries(
         const std::map<TNetworkAddress, bool>& rpc_result) {
     std::lock_guard<std::shared_mutex> write_lock(_qs_ctx_map_lock);
     for (const auto& [query_id, expired] : finished_queries) {
+        // Only the report thread erases these entries, and each destination has a result in this round.
         const auto& ctx = _query_statistics_ctx_map.at(query_id);
         // A finished query's last sample is needed by both the audit and monitoring FE.
         if (expired || (rpc_result.at(ctx->_fe_addr) &&
@@ -508,6 +509,7 @@ void RuntimeQueryStatisticsMgr::set_query_finished(std::string query_id) {
 
 void RuntimeQueryStatisticsMgr::mark_task_progress_unavailable(const std::string& query_id) {
     std::lock_guard<std::shared_mutex> write_lock(_qs_ctx_map_lock);
+    // Fragment submission holds the QueryContext that registered these statistics.
     _query_statistics_ctx_map.at(query_id)->_task_progress_unavailable = true;
 }
 

@@ -440,7 +440,8 @@ public class QueryProfileAction extends RestBaseController {
             @RequestParam(value = EXTENDED_STATS_PARA, required = false) Boolean requestedExtendedStats) {
         executeCheckPassword(request, response);
         checkGlobalAuth(ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
-        boolean extended = isAllNode || requestedExtendedStats == null
+        // The entry FE chooses a single layout for all-node requests and forwards it to its peers.
+        boolean extended = (isAllNode || requestedExtendedStats == null)
                 ? Config.enable_extended_current_query_stats : requestedExtendedStats;
         List<String> localTitles = Lists.newArrayList(CurrentQueryStatementsProcNode.TITLE_NAMES);
         localTitles.add(0, FRONTEND);
@@ -460,8 +461,11 @@ public class QueryProfileAction extends RestBaseController {
                     HttpMethod.GET);
             for (String data : dataList) {
                 try {
-                    NodeAction.NodeInfo nodeInfo = GsonUtils.GSON.fromJson(data, new TypeToken<NodeAction.NodeInfo>() {
-                    }.getType());
+                    NodeAction.NodeInfo nodeInfo = GsonUtils.GSON.fromJson(data, NodeAction.NodeInfo.class);
+                    if (nodeInfo == null || nodeInfo.getRows() == null) {
+                        LOG.warn("skip current queries response without rows");
+                        continue;
+                    }
                     if (titles.equals(nodeInfo.getColumnNames())) {
                         queries.addAll(nodeInfo.getRows());
                     } else if (extended && localTitles.equals(nodeInfo.getColumnNames())) {
@@ -475,7 +479,7 @@ public class QueryProfileAction extends RestBaseController {
                         LOG.warn("unexpected current queries columns: {}", nodeInfo.getColumnNames());
                     }
                 } catch (Exception e) {
-                    LOG.warn("parse query info error: {} ", e.getMessage());
+                    LOG.warn("failed to parse current queries response ({} characters)", data.length(), e);
                 }
             }
             return ResponseEntityBuilder.ok(new NodeAction.NodeInfo(titles, queries));

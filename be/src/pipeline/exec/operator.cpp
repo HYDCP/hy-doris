@@ -75,7 +75,6 @@
 #include "pipeline/local_exchange/local_exchange_sink_operator.h"
 #include "pipeline/local_exchange/local_exchange_source_operator.h"
 #include "pipeline/pipeline.h"
-#include "runtime/query_context.h"
 #include "util/debug_util.h"
 #include "util/runtime_profile.h"
 #include "util/string_util.h"
@@ -361,7 +360,9 @@ void PipelineXLocalStateBase::reached_limit(vectorized::Block* block, bool* eos)
         }
     });
 
-    _num_rows_returned += block->rows();
+    if (auto rows = block->rows()) {
+        _num_rows_returned += rows;
+    }
 }
 
 void PipelineXLocalStateBase::record_output_rows(int64_t rows) {
