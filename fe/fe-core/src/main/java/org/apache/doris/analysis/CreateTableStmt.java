@@ -81,6 +81,8 @@ public class CreateTableStmt extends DdlStmt implements NotFallbackInParser {
 
     protected boolean ifNotExists;
     private boolean isExternal;
+    private long createdOlapTableDbId;
+    private long createdOlapTableId;
     private boolean isTemp;
     protected TableName tableName;
     protected List<ColumnDef> columnDefs;
@@ -225,6 +227,19 @@ public class CreateTableStmt extends DdlStmt implements NotFallbackInParser {
 
     public boolean isSetIfNotExists() {
         return ifNotExists;
+    }
+
+    public void setCreatedOlapTable(long dbId, long tableId) {
+        createdOlapTableDbId = dbId;
+        createdOlapTableId = tableId;
+    }
+
+    public long getCreatedOlapTableDbId() {
+        return createdOlapTableDbId;
+    }
+
+    public long getCreatedOlapTableId() {
+        return createdOlapTableId;
     }
 
     public boolean isExternal() {

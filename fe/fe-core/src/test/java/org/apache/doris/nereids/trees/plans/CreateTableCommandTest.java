@@ -73,6 +73,23 @@ public class CreateTableCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testRollbackCreatedOlapTablePreservesReplacement() throws Exception {
+        String sql = "create table test.ctas_replaced (id int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')";
+        createTable(sql);
+        Database database = Env.getCurrentInternalCatalog().getDbNullable("test");
+        OlapTable original = (OlapTable) database.getTableNullable("ctas_replaced");
+        Env.getCurrentInternalCatalog().dropTableWithoutCheck(database, original, false, true);
+        createTable(sql);
+        OlapTable replacement = (OlapTable) database.getTableNullable("ctas_replaced");
+        Assertions.assertNotEquals(original.getId(), replacement.getId());
+
+        Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(database.getId(), original.getId());
+
+        Assertions.assertSame(replacement, database.getTableNullable("ctas_replaced"));
+    }
+
+    @Test
     public void testDuplicateCreateTable() throws Exception {
         // test
         Env env = Env.getCurrentEnv();

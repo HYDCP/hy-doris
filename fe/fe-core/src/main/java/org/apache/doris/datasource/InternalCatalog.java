@@ -997,6 +997,22 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
     }
 
+    /** Drop the table created by this CTAS, even if its original name now names another table. */
+    public void rollbackCreatedOlapTable(long dbId, long tableId) throws DdlException {
+        Database db = getDbNullable(dbId);
+        if (db == null || !db.writeLockIfExist()) {
+            return;
+        }
+        try {
+            Table table = db.getTableNullable(tableId);
+            if (table != null) {
+                dropTableInternal(db, table, false, true, null, null);
+            }
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
     // Drop a table, the db lock must hold.
     private void dropTableInternal(Database db, Table table, boolean isView, boolean forceDrop,
             StopWatch watch, Map<String, Long> costTimes) throws DdlException {
@@ -3379,6 +3395,9 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         }
 
+        if (!tableHasExist) {
+            stmt.setCreatedOlapTable(db.getId(), olapTable.getId());
+        }
         return tableHasExist;
     }
 

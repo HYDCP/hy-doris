@@ -352,6 +352,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_NEREIDS_PLANNER = "enable_nereids_planner";
     public static final String ENABLE_PRELOAD_EXTERNAL_METADATA = "enable_preload_external_metadata";
+    public static final String ENABLE_PAIMON_SPLIT_OUTSIDE_LOCK = "enable_paimon_split_outside_lock";
     public static final String ENABLE_NEREIDS_DISTRIBUTE_PLANNER = "enable_nereids_distribute_planner";
     public static final String DISABLE_NEREIDS_RULES = "disable_nereids_rules";
     public static final String ENABLE_NEREIDS_RULES = "enable_nereids_rules";
@@ -1542,6 +1543,14 @@ public class SessionVariable implements Serializable, Writable {
                         + "plan-time read locks are acquired"
             })
     private boolean enablePreloadExternalMetadata = false;
+
+    @VariableMgr.VarAttr(name = ENABLE_PAIMON_SPLIT_OUTSIDE_LOCK,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL, description = {
+                "为符合条件的混合查询在内表读锁外生成 Paimon 分片，需要启用外表元数据预加载",
+                "Plan Paimon splits outside internal table read locks in eligible mixed queries; requires "
+                        + "external metadata preload"
+            })
+    private boolean enablePaimonSplitOutsideLock = false;
 
     @VariableMgr.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)
     private String disableNereidsRules = "";
@@ -3991,6 +4000,10 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setEnableNereidsDistributePlanner(boolean enableNereidsDistributePlanner) {
         this.enableNereidsDistributePlanner = enableNereidsDistributePlanner;
+    }
+
+    public boolean isEnablePaimonSplitOutsideLock() {
+        return enablePaimonSplitOutsideLock;
     }
 
     public boolean isEnablePreloadExternalMetadata() {

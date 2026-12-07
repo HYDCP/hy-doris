@@ -100,6 +100,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
      * When source it's from job scheduler,it will be set.
      */
     private long jobId;
+    private long ctasTargetTableId;
     private final Optional<InsertCommandContext> insertCtx;
     private final Optional<LogicalPlan> cte;
     private final boolean needNormalizePlan;
@@ -137,6 +138,10 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         this.labelName = labelName;
     }
 
+    public void setCtasTargetTableId(long tableId) {
+        ctasTargetTableId = tableId;
+    }
+
     public void setJobId(long jobId) {
         this.jobId = jobId;
     }
@@ -172,6 +177,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         int retryTimes = 0;
         while (++retryTimes < Math.max(ctx.getSessionVariable().dmlPlanRetryTimes, 3)) {
             TableIf targetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
+            if (ctasTargetTableId != 0 && targetTableIf.getId() != ctasTargetTableId) {
+                throw new AnalysisException("CTAS target table was replaced during planning");
+            }
             // check auth
             if (!Env.getCurrentEnv().getAccessManager()
                     .checkTblPriv(ConnectContext.get(), targetTableIf.getDatabase().getCatalog().getName(),
@@ -198,6 +206,10 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             TableIf newestTargetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
             newestTargetTableIf.readLock();
             try {
+                if (ctasTargetTableId != 0 && (newestTargetTableIf.getId() != ctasTargetTableId
+                        || RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv()) != newestTargetTableIf)) {
+                    throw new AnalysisException("CTAS target table was replaced during planning");
+                }
                 if (targetTableIf.getId() != newestTargetTableIf.getId()) {
                     LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
                             retryTimes, DebugUtil.printId(ctx.queryId()),

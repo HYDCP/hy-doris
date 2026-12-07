@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
@@ -140,9 +141,9 @@ public class StatementContext implements Closeable {
     private boolean hasUnknownColStats = false;
 
     private final IdGenerator<ExprId> exprIdGenerator;
-    private final IdGenerator<ObjectId> objectIdGenerator = ObjectId.createGenerator();
-    private final IdGenerator<RelationId> relationIdGenerator = RelationId.createGenerator();
-    private final IdGenerator<CTEId> cteIdGenerator = CTEId.createGenerator();
+    private final IdGenerator<ObjectId> objectIdGenerator;
+    private final IdGenerator<RelationId> relationIdGenerator;
+    private final IdGenerator<CTEId> cteIdGenerator;
     private final IdGenerator<TableId> talbeIdGenerator = TableId.createGenerator();
 
     private final Map<CTEId, Set<LogicalCTEConsumer>> cteIdToConsumers = new HashMap<>();
@@ -260,9 +261,17 @@ public class StatementContext implements Closeable {
      * StatementContext
      */
     public StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId) {
+        this(connectContext, originStatement, initialId, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            StatementContext original) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
-        exprIdGenerator = ExprId.createGenerator(initialId);
+        exprIdGenerator = original == null ? ExprId.createGenerator(initialId) : original.exprIdGenerator;
+        objectIdGenerator = original == null ? ObjectId.createGenerator() : original.objectIdGenerator;
+        relationIdGenerator = original == null ? RelationId.createGenerator() : original.relationIdGenerator;
+        cteIdGenerator = original == null ? CTEId.createGenerator() : original.cteIdGenerator;
         if (connectContext != null && connectContext.getSessionVariable() != null
                 && CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
             // cannot set the queryId here because the queryId for the current query is set in the subsequent steps.
@@ -273,6 +282,49 @@ public class StatementContext implements Closeable {
             }
         } else {
             this.sqlCacheContext = null;
+        }
+    }
+
+    StatementContext newPaimonSplitPreview() {
+        StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
+        preview.snapshots.putAll(snapshots);
+        preview.parsedStatement = parsedStatement;
+        return preview;
+    }
+
+    <T> T collectPaimonSplitRequests(Supplier<T> collect) {
+        try {
+            return collect.get();
+        } finally {
+            releasePlannerResources();
+        }
+    }
+
+    void clearCollectedTables() {
+        tables.clear();
+        insertTargetTables.clear();
+        mtmvRelatedTables.clear();
+        candidateMTMVs.clear();
+        viewInfos.clear();
+        externalTablePreloadInfos.clear();
+        insertTargetSchema.clear();
+    }
+
+    void verifyCollectedOlapBindings() {
+        verifyOlapBindings(tables);
+        verifyOlapBindings(insertTargetTables);
+        verifyOlapBindings(mtmvRelatedTables);
+    }
+
+    private void verifyOlapBindings(Map<List<String>, TableIf> bindings) {
+        for (Map.Entry<List<String>, TableIf> binding : bindings.entrySet()) {
+            if (binding.getValue() instanceof OlapTable) {
+                List<String> name = binding.getKey();
+                if (RelationUtil.getTable(name, connectContext.getEnv()) != binding.getValue()) {
+                    throw new AnalysisException("Table changed during Paimon split planning: "
+                            + String.join(".", name));
+                }
+            }
         }
     }
 

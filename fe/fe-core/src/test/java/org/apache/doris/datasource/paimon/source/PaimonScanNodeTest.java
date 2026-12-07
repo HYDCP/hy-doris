@@ -17,8 +17,13 @@
 
 package org.apache.doris.datasource.paimon.source;
 
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.paimon.PaimonFileExternalCatalog;
@@ -28,7 +33,13 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -51,6 +62,53 @@ public class PaimonScanNodeTest {
 
     @Mock
     private PaimonFileExternalCatalog paimonFileExternalCatalog;
+
+    @Test
+    public void testPreparedSplitsMatchSnapshotAndProjection() throws UserException {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.rowType()).thenReturn(RowType.of(
+                new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"a", "b"}));
+        PaimonSource source = Mockito.mock(PaimonSource.class);
+        Mockito.when(source.getPaimonTable()).thenReturn(table);
+        Mockito.when(source.getTargetTable()).thenReturn(Mockito.mock(TableIf.class));
+        Mockito.when(sv.isForceJniScanner()).thenReturn(true);
+        Mockito.when(sv.getIgnoreSplitType()).thenReturn("NONE");
+
+        PaimonScanNode preview = newScan("a", 1, source);
+        PaimonScanNode execution = newScan("a", 2, source);
+        PaimonScanNode otherProjection = newScan("b", 3, source);
+        PaimonScanNode.SplitRequest request = preview.splitRequest();
+        Assert.assertEquals(request, execution.splitRequest());
+        Assert.assertNotEquals(request, otherProjection.splitRequest());
+
+        ReadBuilder builder = Mockito.mock(ReadBuilder.class, Mockito.RETURNS_SELF);
+        TableScan scan = Mockito.mock(TableScan.class);
+        TableScan.Plan plan = Mockito.mock(TableScan.Plan.class);
+        Mockito.when(table.newReadBuilder()).thenReturn(builder);
+        Mockito.when(builder.newScan()).thenReturn(scan);
+        Mockito.when(scan.plan()).thenReturn(plan);
+        Mockito.when(plan.splits()).thenReturn(Collections.emptyList());
+
+        execution.usePreparedSplits(preview.prepareSplits(request));
+        Assert.assertTrue(execution.getSplits(1).isEmpty());
+        Mockito.verify(scan).plan();
+
+        Table newSnapshot = Mockito.mock(Table.class);
+        Mockito.when(newSnapshot.rowType()).thenReturn(RowType.of(
+                new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"a", "b"}));
+        Mockito.when(source.getPaimonTable()).thenReturn(newSnapshot);
+        Assert.assertNotEquals(request, execution.splitRequest());
+    }
+
+    private PaimonScanNode newScan(String column, int id, PaimonSource source) {
+        TupleDescriptor tuple = new TupleDescriptor(new TupleId(id));
+        SlotDescriptor slot = new SlotDescriptor(new SlotId(id), tuple);
+        slot.setColumn(new Column(column, PrimitiveType.INT));
+        tuple.addSlot(slot);
+        PaimonScanNode scan = new PaimonScanNode(new PlanNodeId(id), tuple, false, sv);
+        scan.setSource(source);
+        return scan;
+    }
 
     @Test
     public void testSplitWeight() throws UserException {

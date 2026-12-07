@@ -157,7 +157,31 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
         qt_cos cos
         qt_cosn cosn
 
+        sql "create database if not exists internal.paimon_unlocked_split_test"
+        sql "drop table if exists internal.paimon_unlocked_split_test.ids"
+        sql """
+            create table internal.paimon_unlocked_split_test.ids (id int not null)
+            duplicate key(id) distributed by hash(id) buckets 1
+            properties ("replication_num" = "1")
+        """
+        sql "insert into internal.paimon_unlocked_split_test.ids values (1), (2), (3)"
+        def mixedQuery = """
+            select i.id, p.c13
+            from internal.paimon_unlocked_split_test.ids i
+            join ${catalog_oss}.db1.all_table p on i.id = p.c1
+            order by i.id, p.c13
+        """
+        sql "set enable_preload_external_metadata = true"
+        for (boolean useJni : [false, true]) {
+            sql "set force_jni_scanner = ${useJni}"
+            sql "set enable_paimon_split_outside_lock = false"
+            def expected = sql mixedQuery
+            sql "set enable_paimon_split_outside_lock = true"
+            assertEquals(expected, sql(mixedQuery))
+        }
     } finally {
+        sql "set enable_paimon_split_outside_lock = false"
+        sql "set enable_preload_external_metadata = false"
         sql """set force_jni_scanner=false"""
     }
 }
