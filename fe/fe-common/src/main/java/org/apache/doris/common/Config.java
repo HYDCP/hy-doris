@@ -3051,7 +3051,7 @@ public class Config extends ConfigBase {
             "分区级复用是否考虑没有 sequence 列的 Unique 写时合并表。它们的摘要（算法版本 2）"
                     + "覆盖 delete bitmap 留下的所有行，包括带删除标记的行，也就是之后的写入会读到的全部已有数据。"
                     + "默认 false：整体下载；备份照样计算并记录摘要。有 sequence 列的表，以及带删除条件（light "
-                    + "delete）的 tablet，永远不复用。要求所有 FE 和 BE 都汇报能力位 2。"
+                    + "delete）的 tablet，永远不复用。凭摘要复用要求所有 FE 和 BE 都汇报能力位 3。"
                     + "写时合并表的算法版本 1 摘要永远不被信任，与 "
                     + "restore_reuse_allow_hidden_state_models 的取值无关。",
             "Whether the unique merge-on-write tables without a sequence column are considered by partition level "
@@ -3059,7 +3059,7 @@ public class Config extends ConfigBase {
                     + "rows with a delete sign included, which is all that a later write reads of the existing data. "
                     + "False by default: they are downloaded; the backup computes and records the digest anyway. A "
                     + "table with a sequence column, or a tablet with a DELETE condition (light delete), is never "
-                    + "reused. All the frontends and backends must report the capability 2. The digest of algorithm "
+                    + "reused. A reuse by the digest needs the capability 3 of all the nodes. The digest of algorithm "
                     + "version 1 of a merge-on-write table is never trusted, whatever the value of "
                     + "restore_reuse_allow_hidden_state_models."})
     public static boolean restore_reuse_mow = false;

@@ -53,9 +53,10 @@ class TProcessor;
 namespace doris {
 
 namespace {
-// The version of the restore reuse protocol this BE understands: the RESTORE_DIGEST task, the local source snapshot
-// and the incremental download (1), the version 2 digest of the unique merge on write tables (2), the load of a
-// kept partition by the snapshot task (3, TSnapshotRequest.restore_kept_load). An old BE reports none.
+// The version of the restore reuse protocol this BE understands: the local source snapshot and the load of a kept
+// partition by the snapshot task (1, TSnapshotRequest.restore_local_source and restore_kept_load), the RESTORE_DIGEST
+// task and the incremental download and append (3). The FE sends the latter only if all the nodes report 3. An old BE
+// reports none.
 constexpr int32_t kRestoreReuseCapability = 3;
 } // namespace
 
@@ -103,7 +104,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
                 get_fragment_last_active_time());
         heartbeat_result.backend_info.__set_be_mem(MemInfo::physical_mem());
         // The version of the restore reuse protocol of this BE, the FE reuses the local data of a restore only if all
-        // the nodes report it (see RestoreJob.RESTORE_REUSE_CAPABILITY).
+        // the nodes report it (see RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED).
         heartbeat_result.backend_info.__set_restore_reuse_capability(kRestoreReuseCapability);
     }
     watch.stop();

@@ -949,6 +949,25 @@ public class RestoreTokenReuseTest {
         Assertions.assertEquals(2, toSnapshoting(tokenBackupJobInfo()).getReuseResult().getKeptPartitions());
     }
 
+    // The state token needs no digest, so a merge-on-write table is kept by it as a duplicate one while a node of
+    // version 1 is in the cluster. The partition with another token is downloaded, no digest is asked for.
+    @Test
+    public void testNodesOfCapability1KeepMowTablesByToken() {
+        mockCluster();
+        frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
+        frontend(FrontendNodeType.FOLLOWER, "fe2", 1);
+        backend(1, 3);
+        backend(2, 1);
+        Assertions.assertNotNull(RestoreJob.findNodeWithoutDigestCapability());
+        Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);
+        tbl2.setEnableUniqueKeyMergeOnWrite(true);
+        Config.restore_reuse_mow = true;
+        BackupJobInfo info = tokenBackupJobInfo();
+        setToken(p2(), "another");
+        // SNAPSHOTING, not VERIFYING
+        Assertions.assertEquals(1, toSnapshoting(info).getReuseResult().getKeptPartitions());
+    }
+
     @Test
     public void testBackendWithoutCapabilityDownloadsAll() {
         mockCluster();

@@ -275,23 +275,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // before that and when the job is done, rebuilt from reuseResult when the job is replayed.
     private volatile Set<Long> localSourceStagingPartitions = Collections.emptySet();
 
-    // The first node which does not report the capability that the reuse of a MoW table needs, set when the candidates
-    // are selected, null if none. Not persisted.
-    private volatile String reuseMowIncapableNode = null;
+    // The first node which does not report the capability that the digest tasks and the incremental append need, set
+    // when the candidates are selected, null if none. Not persisted.
+    private volatile String reuseDigestIncapableNode = null;
 
     // The prefix of the error message of a backend which says that retrying the task cannot succeed.
     public static final String RESTORE_NOT_RETRYABLE = "[RESTORE_NOT_RETRYABLE]";
     // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend and the
-    // backend. A node of an old version reports none (0). 3: the load of a kept partition by the snapshot task
-    // (TSnapshotRequest.restore_kept_load), which is not required of any node: a backend without it loads by the
-    // move as before, and the move request is the same.
+    // backend. A node of an old version reports none (0), a node which keeps a partition by its state token only (the
+    // local source snapshot and the load of a kept partition by the snapshot task) reports 1, this build reports 3.
     public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 3;
-    // What partition level reuse needs of every node: 1, the RESTORE_DIGEST task, the local source snapshot and the
-    // incremental download, which an old node does not understand.
+    // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
+    // enough to keep a partition by its state token.
     public static final int RESTORE_REUSE_CAPABILITY_MIN_REQUIRED = 1;
-    // What the reuse of a unique merge-on-write table needs of every node: 2, the logical digest of algorithm version 2
-    // (a node of version 1 reports the digest of version 1, which does not cover the delete sign rows).
-    public static final int RESTORE_REUSE_CAPABILITY_MOW = 2;
+    // What a reuse proved by the logical digest needs of every node: 3, the RESTORE_DIGEST task (with the digest of
+    // algorithm version 2 for a unique merge-on-write table) and the incremental download and append. A node of
+    // version 1 does not understand them: while one is in the cluster, partitions are kept by their state token only.
+    public static final int RESTORE_REUSE_CAPABILITY_DIGEST = 3;
     // The reason of downloading all the data when a node does not have the capability.
     public static final String MIXED_VERSIONS = "MIXED_VERSIONS";
     // The reason of downloading all the data when the backup has more tablets than restore_reuse_max_tablets.
@@ -3393,10 +3393,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_MIN_REQUIRED, true);
     }
 
-    /** Like {@link #findNodeWithoutReuseCapability()}, for the capability that the reuse of a MoW table needs. */
+    /** Like {@link #findNodeWithoutReuseCapability()}, for the capability that a reuse proved by the digest needs. */
     @VisibleForTesting
-    static String findNodeWithoutMowReuseCapability() {
-        return findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_MOW, true);
+    static String findNodeWithoutDigestCapability() {
+        return findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_DIGEST, true);
     }
 
     /**
@@ -3505,11 +3505,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     jobId);
             return keys;
         }
-        // the unique merge-on-write tables need more of the nodes than the others, see RESTORE_REUSE_CAPABILITY_MOW
-        reuseMowIncapableNode = findNodeWithoutMowReuseCapability();
-        if (reuseMowIncapableNode != null) {
-            LOG.info("restore reuse: {} does not have the capability of the reuse of a MoW table, download them. "
-                    + "job: {}", reuseMowIncapableNode, jobId);
+        // the digest and the incremental append need more of the nodes, see RESTORE_REUSE_CAPABILITY_DIGEST
+        reuseDigestIncapableNode = findNodeWithoutDigestCapability();
+        if (reuseDigestIncapableNode != null) {
+            LOG.info("restore reuse: {} does not have the capability of the digest, keep partitions by their state "
+                    + "token only. job: {}", reuseDigestIncapableNode, jobId);
         }
         try {
             RestoreReuseResult result = new RestoreReuseResult();
@@ -4280,7 +4280,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         in.atomicRestore = isAtomicRestore;
         in.allowLoad = allowLoad;
         in.cloudMode = Config.isCloudMode();
-        in.mowIncapableNode = reuseMowIncapableNode;
+        in.digestIncapableNode = reuseDigestIncapableNode;
         in.minPartitionBytes = Config.restore_reuse_min_partition_bytes;
         in.incrementalEnabled = Config.enable_restore_incremental_append && Config.enable_restore_partition_reuse;
         in.level = level;
@@ -4430,10 +4430,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
         try {
             RestoreReuseShadowStats stats = new RestoreReuseShadowStats();
-            // only the reason is recorded, the estimate is of the data, not of the nodes
-            boolean mixedVersions =
-                    findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_MIN_REQUIRED, false) != null;
-            boolean mowMixedVersions = findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_MOW, false) != null;
+            // only the reason is recorded, the estimate is of the data, not of the nodes. It is of the reuse proved by
+            // the digest, so it is the capability of that.
+            boolean mixedVersions = findNodeWithoutReuseCapability(RESTORE_REUSE_CAPABILITY_DIGEST, false) != null;
             boolean tooManyTablets = tabletNumOverReuseLimit() > 0;
             for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
                 BackupOlapTableInfo tblInfo = tblEntry.getValue();
@@ -4477,8 +4476,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                     && RestoreReuseJudge.hasMowDigestV1(verdictInput)) {
                                 unsupported = RestoreReuseShadowStats.Unsupported.HIDDEN_STATE_MOW_DIGEST_V1;
                             }
-                            if ((mixedVersions || (mowMixedVersions && RestoreReuseJudge.isMow(localOlapTbl)))
-                                    && unsupported == RestoreReuseShadowStats.Unsupported.NONE) {
+                            if (mixedVersions && unsupported == RestoreReuseShadowStats.Unsupported.NONE) {
                                 unsupported = RestoreReuseShadowStats.Unsupported.MIXED_VERSIONS;
                             }
                             if (tooManyTablets && unsupported == RestoreReuseShadowStats.Unsupported.NONE) {

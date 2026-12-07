@@ -1084,7 +1084,7 @@ public class RestoreReuseTest {
         Assertions.assertEquals(3, RestoreReuseJudge.L0_CHECKS.size());
         Assertions.assertEquals(Lists.newArrayList("a", "b", "c"), RestoreReuseJudge.L0_CHECKS.stream()
                 .map(c -> c.name).collect(Collectors.toList()));
-        Assertions.assertEquals(6, RestoreReuseJudge.CONDITIONS.size());
+        Assertions.assertEquals(7, RestoreReuseJudge.CONDITIONS.size());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -4057,10 +4057,11 @@ public class RestoreReuseTest {
         mockCluster();
         // the master itself has not been heard from (0), it is this build
         frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
-        frontend(FrontendNodeType.FOLLOWER, "fe2", 1);
-        backend(1, 1);
-        backend(2, 1);
+        frontend(FrontendNodeType.FOLLOWER, "fe2", 3);
+        backend(1, 3);
+        backend(2, 3);
         Assertions.assertNull(RestoreJob.findNodeWithoutReuseCapability());
+        Assertions.assertNull(RestoreJob.findNodeWithoutDigestCapability());
         RestoreJob job = prepareJob("full");
         assertReused(job);
     }
@@ -4091,9 +4092,9 @@ public class RestoreReuseTest {
     public void testObserverDoesNotTakePart() {
         mockCluster();
         frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
-        frontend(FrontendNodeType.FOLLOWER, "fe2", 1);
+        frontend(FrontendNodeType.FOLLOWER, "fe2", 3);
         frontend(FrontendNodeType.OBSERVER, "fe3", 0);
-        backend(1, 1);
+        backend(1, 3);
         Assertions.assertNull(RestoreJob.findNodeWithoutReuseCapability());
         assertReused(prepareJob("full"));
     }
@@ -4151,13 +4152,13 @@ public class RestoreReuseTest {
         assertNotReused(prepareJob("full"));
     }
 
-    // The reuse of a merge-on-write table needs the capability 2 of every node (the digest of the version 2), the
-    // duplicate tables only 1: a cluster in a rolling upgrade keeps reusing the latter.
+    // A reuse proved by the digest needs the capability 3 of every node, a keep by the state token only 1: a cluster in
+    // a rolling upgrade from a version with the state token only keeps reusing by the latter.
     @Test
     public void testConstantsOfTheCapability() {
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
-        Assertions.assertEquals(2, RestoreJob.RESTORE_REUSE_CAPABILITY_MOW);
+        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -4629,15 +4630,16 @@ public class RestoreReuseTest {
         }
     }
 
+    // a rolling upgrade from a version which keeps partitions by their state token only (1): be2 is not upgraded yet
     private void mockMixedCluster() {
         mockCluster();
         // the master itself has not been heard from (0), it is this build
         frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
-        frontend(FrontendNodeType.FOLLOWER, "fe2", 2);
-        backend(1, 2);
+        frontend(FrontendNodeType.FOLLOWER, "fe2", 3);
+        backend(1, 3);
         backend(2, 1);
         Assertions.assertNull(RestoreJob.findNodeWithoutReuseCapability());
-        Assertions.assertTrue(RestoreJob.findNodeWithoutMowReuseCapability().contains("be2"));
+        Assertions.assertTrue(RestoreJob.findNodeWithoutDigestCapability().contains("be2"));
     }
 
     private void makeTableMow() {
@@ -4647,9 +4649,23 @@ public class RestoreReuseTest {
     }
 
     @Test
-    public void testBackendOfCapability1StillReusesDuplicateTables() {
+    public void testBackendOfCapability1GetsNoDigestTask() {
         mockMixedCluster();
-        assertReused(prepareJob("full"));
+        assertNotReused(prepareJob("full"));
+    }
+
+    @Test
+    public void testBackendOfCapability1GetsNoIncrement() {
+        mockMixedCluster();
+        RestoreJob job = prepareIncrementalJob("full");
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+        Assertions.assertFalse(versionInfo(job).isEmpty());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        // not VERIFYING: no digest task is sent, and no partition is appended to
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(newDigestTasks().isEmpty());
+        Assertions.assertEquals(0, job.getReuseResult().getIncrementalPartitions());
     }
 
     @Test
@@ -4663,27 +4679,26 @@ public class RestoreReuseTest {
     }
 
     @Test
-    public void testFollowerOfCapability1DownloadsMowTables() {
+    public void testFollowerOfCapability1SendsNoDigestTask() {
         mockCluster();
         frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
         frontend(FrontendNodeType.FOLLOWER, "fe2", 1);
-        backend(1, 2);
+        backend(1, 3);
         Assertions.assertNull(RestoreJob.findNodeWithoutReuseCapability());
-        Assertions.assertTrue(RestoreJob.findNodeWithoutMowReuseCapability().contains("fe2"));
-        makeTableMow();
+        Assertions.assertTrue(RestoreJob.findNodeWithoutDigestCapability().contains("fe2"));
         assertNotReused(prepareJob("full"));
     }
 
     @Test
-    public void testAllNodesOfCapability2ReuseMowTables() {
+    public void testAllNodesOfCapability3ReuseMowTables() {
         mockCluster();
         frontend(FrontendNodeType.FOLLOWER, "fe1", 0);
-        frontend(FrontendNodeType.FOLLOWER, "fe2", 2);
+        frontend(FrontendNodeType.FOLLOWER, "fe2", 3);
         // an observer does not take part
         frontend(FrontendNodeType.OBSERVER, "fe3", 0);
-        backend(1, 2);
-        backend(2, 2);
-        Assertions.assertNull(RestoreJob.findNodeWithoutMowReuseCapability());
+        backend(1, 3);
+        backend(2, 3);
+        Assertions.assertNull(RestoreJob.findNodeWithoutDigestCapability());
         makeTableMow();
         assertReused(prepareJob("full"));
     }

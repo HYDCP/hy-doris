@@ -176,9 +176,10 @@ public final class RestoreReuseJudge {
         public String atomicReject;
         public boolean allowLoad;
         public boolean cloudMode;
-        // The first node which does not report the capability that the reuse of a unique merge-on-write table needs
-        // (RestoreJob#RESTORE_REUSE_CAPABILITY_MOW), null if every node does. Only read for such a table.
-        public String mowIncapableNode;
+        // The first node which does not report the capability that a reuse proved by the digest needs
+        // (RestoreJob#RESTORE_REUSE_CAPABILITY_DIGEST), null if every node does. A keep by the state token does not
+        // read it.
+        public String digestIncapableNode;
         public long minPartitionBytes;
         public CheckLevel level;
         public BackupJobInfo jobInfo;
@@ -382,6 +383,7 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkMode,
             RestoreReuseJudge::checkL0,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkSize,
             RestoreReuseJudge::checkReplicas);
@@ -638,12 +640,13 @@ public final class RestoreReuseJudge {
         if (unsupported != RestoreReuseShadowStats.Unsupported.NONE) {
             return unsupported.name();
         }
-        // a node of version 1 would report the digest of algorithm version 1 for a merge-on-write table, which is not
-        // comparable: only that table is kept off, the duplicate tables are not affected
-        if (isMow(in.localTable) && in.mowIncapableNode != null) {
-            return RestoreJob.MIXED_VERSIONS;
-        }
         return null;
+    }
+
+    // A node which only keeps partitions by their state token understands neither the digest task nor the incremental
+    // download, see RestoreJob#RESTORE_REUSE_CAPABILITY_DIGEST.
+    static String checkDigestCapability(Input in) {
+        return in.digestIncapableNode == null ? null : RestoreJob.MIXED_VERSIONS;
     }
 
     static boolean isMow(OlapTable table) {
@@ -745,6 +748,7 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkIncrementalLevel,
             RestoreReuseJudge::checkIncrementalRelation,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkIncrementalModel,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkIncrementalSources,
