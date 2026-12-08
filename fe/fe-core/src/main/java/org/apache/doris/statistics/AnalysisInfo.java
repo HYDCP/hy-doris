@@ -174,6 +174,8 @@ public class AnalysisInfo implements Writable {
     // Only the live automatic job needs its setting and the repair's source result.
     transient boolean sampleRepairAllowed;
     transient SampleStatsRepair sampleRepair;
+    transient SampleRepairRecord sampleRepairClaim;
+    transient volatile boolean sampleRepairCancelled;
     transient volatile boolean suppressSampleRepairRetry;
 
     @SerializedName("startTime")

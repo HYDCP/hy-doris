@@ -40,17 +40,91 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class StatisticsJobAppenderTest {
+
+    @Test
+    public void testLowJobKeepsFirstEnqueueTimeWhenColumnsMerge() {
+        AtomicLong time = new AtomicLong(20);
+        StatisticsJobAppender appender = new StatisticsJobAppender(time::get);
+        Map<TableName, Set<Pair<String, String>>> jobs = new LinkedHashMap<>();
+        TableName legacy = new TableName("internal", "db", "legacy");
+        TableName tracked = new TableName("internal", "db", "tracked");
+        Pair<String, String> first = Pair.of("idx", "first");
+        Pair<String, String> second = Pair.of("idx", "second");
+
+        Assertions.assertTrue(appender.doAppend(jobs, first, legacy));
+        Assertions.assertTrue(appender.doAppend(jobs, first, tracked, true));
+        time.set(30);
+        Assertions.assertTrue(appender.doAppend(jobs, second, tracked, true));
+        Assertions.assertEquals(legacy, appender.pollLowJob(jobs, 19).getKey());
+        Assertions.assertNull(appender.pollLowJob(jobs, 19));
+        Assertions.assertEquals(new HashSet<>(Arrays.asList(first, second)),
+                appender.pollLowJob(jobs, 20).getValue());
+
+        Assertions.assertTrue(appender.doAppend(jobs, first, tracked, true));
+        Assertions.assertNull(appender.pollLowJob(jobs, 20));
+        Assertions.assertEquals(tracked, appender.pollLowJob(jobs, 30).getKey());
+    }
+
+    @Test
+    public void testRepairRefillOnlyRunsWhenEnabled() {
+        AtomicBoolean enabled = new AtomicBoolean(false);
+        AtomicInteger reconciliations = new AtomicInteger();
+        SampleRepairLedger ledger = new SampleRepairLedger(journal -> {}, () -> true, () -> 1L);
+        ColStatsData stats = new ColStatsData(new StatsId("stats", 0, 1, 2, -1, "col", null));
+        ledger.register(ledger.stage(Collections.singletonList(new SampleStatsRepair(stats, 3, 4, 5))));
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            SampleRepairLedger getSampleRepairLedger() {
+                return ledger;
+            }
+
+            @Override
+            void reconcileInterruptedSampleRepair() {
+                reconciliations.incrementAndGet();
+            }
+        };
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeInternalCatalog() {
+                return false;
+            }
+
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return enabled.get();
+            }
+        };
+        StatisticsJobAppender appender = new StatisticsJobAppender();
+        appender.appendJobs();
+        Assertions.assertNull(ledger.peekReady());
+        Assertions.assertEquals(0, reconciliations.get());
+        enabled.set(true);
+        appender.appendJobs();
+        Assertions.assertEquals("col", ledger.peekReady().repair.key.colName);
+        Assertions.assertEquals(1, reconciliations.get());
+    }
 
     @Test
     public void testAppendQueryColumnToHighAndMidJobMap() throws DdlException {

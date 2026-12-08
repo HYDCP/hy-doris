@@ -100,6 +100,7 @@ import org.apache.doris.statistics.AnalysisJobInfo;
 import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.statistics.AnalysisTaskInfo;
 import org.apache.doris.statistics.NewPartitionLoadedEvent;
+import org.apache.doris.statistics.SampleRepairJournal;
 import org.apache.doris.statistics.TableStatsMeta;
 import org.apache.doris.statistics.UpdateRowsEvent;
 import org.apache.doris.system.Backend;
@@ -1345,6 +1346,10 @@ public class EditLog {
                     env.getAnalysisManager().replayUpdateTableStatsStatus((TableStatsMeta) journal.getData());
                     break;
                 }
+                case OperationType.OP_SAMPLE_REPAIR_JOURNAL: {
+                    env.getAnalysisManager().replaySampleRepairJournal((SampleRepairJournal) journal.getData());
+                    break;
+                }
                 case OperationType.OP_PERSIST_AUTO_JOB: {
                     // Do nothing
                     break;
@@ -2456,6 +2461,12 @@ public class EditLog {
 
     public void logCreateTableStats(TableStatsMeta tableStats) {
         logEdit(OperationType.OP_UPDATE_TABLE_STATS, tableStats);
+    }
+
+    public void logSampleRepairJournal(SampleRepairJournal journal) {
+        if (!journal.isEmpty()) {
+            logEdit(OperationType.OP_SAMPLE_REPAIR_JOURNAL, journal);
+        }
     }
 
     public void logUpdateRowsRecord(UpdateRowsEvent record) {

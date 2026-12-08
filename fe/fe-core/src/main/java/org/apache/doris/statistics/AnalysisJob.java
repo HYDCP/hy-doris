@@ -135,11 +135,18 @@ public class AnalysisJob {
     // The caller closes the publication after releasing both the table lock and the job monitor.
     static final class BatchPublication implements AutoCloseable {
         private Runnable followerUpdate;
+        private Runnable repairRegistration;
 
         @Override
         public void close() {
-            if (followerUpdate != null) {
-                followerUpdate.run();
+            try {
+                if (followerUpdate != null) {
+                    followerUpdate.run();
+                }
+            } finally {
+                if (repairRegistration != null) {
+                    repairRegistration.run();
+                }
             }
         }
     }
@@ -231,7 +238,7 @@ public class AnalysisJob {
             }
             if (!killed && !isSampleRepairStopped()) {
                 updateTaskState(AnalysisState.FINISHED, "");
-                enqueuePendingSampleRepairs();
+                stagePendingSampleRepairs(publication);
             }
             clearFinishedTasks();
         } finally {
@@ -243,11 +250,14 @@ public class AnalysisJob {
         if (killed || isSampleRepairStopped()) {
             return false;
         }
-        TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(jobInfo.catalogId))
-                .flatMap(catalog -> catalog.getDb(jobInfo.dbId))
-                .flatMap(db -> db.getTable(jobInfo.tblId))
-                .orElse(null);
-        boolean current = jobInfo.sampleRepair.isCurrent(table, analysisManager);
+        boolean current = false;
+        if (ownsSampleRepairClaim()) {
+            TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(jobInfo.catalogId))
+                    .flatMap(catalog -> catalog.getDb(jobInfo.dbId))
+                    .flatMap(db -> db.getTable(jobInfo.tblId))
+                    .orElse(null);
+            current = jobInfo.sampleRepair.isCurrent(table, analysisManager) && ownsSampleRepairClaim();
+        }
         // The repository query can run while KILL ANALYZE marks this repair as stopped.
         if (killed || isSampleRepairStopped()) {
             return false;
@@ -262,22 +272,33 @@ public class AnalysisJob {
         return current;
     }
 
+    private boolean ownsSampleRepairClaim() {
+        return jobInfo.sampleRepairClaim == null || analysisManager.getSampleRepairLedger()
+                .ownsClaim(jobInfo.sampleRepairClaim);
+    }
+
     private boolean isSampleRepairStopped() {
         return jobInfo.sampleRepair != null && jobInfo.suppressSampleRepairRetry;
     }
 
-    private void enqueuePendingSampleRepairs() {
+    private void stagePendingSampleRepairs(BatchPublication publication) {
         if (pendingSampleRepairs.isEmpty()) {
             return;
         }
-        StatisticsAutoCollector collector = Env.getCurrentEnv().getStatisticsAutoCollector();
         synchronized (taskStateLock) {
             if (killed || isSampleRepairStopped()) {
                 return;
             }
-            for (SampleStatsRepair repair : pendingSampleRepairs) {
-                collector.enqueueSampleRepair(repair);
-            }
+            SampleRepairLedger ledger = analysisManager.getSampleRepairLedger();
+            SampleRepairJournal staged = ledger.stage(pendingSampleRepairs);
+            publication.repairRegistration = () -> {
+                try {
+                    ledger.register(staged);
+                } catch (RuntimeException e) {
+                    ledger.discard(staged);
+                    LOG.warn("Failed to register sample repairs for analysis job {}", jobInfo.jobId, e);
+                }
+            };
         }
     }
 

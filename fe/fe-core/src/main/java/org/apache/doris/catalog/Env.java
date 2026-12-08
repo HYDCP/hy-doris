@@ -269,6 +269,7 @@ import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.statistics.FollowerColumnSender;
+import org.apache.doris.statistics.SampleRepairJournal;
 import org.apache.doris.statistics.StatisticsAutoCollector;
 import org.apache.doris.statistics.StatisticsCache;
 import org.apache.doris.statistics.StatisticsCleaner;
@@ -2530,6 +2531,11 @@ public class Env {
         return checksum;
     }
 
+    public long loadSampleRepairs(DataInputStream in, long checksum) throws IOException {
+        getAnalysisManager().replaySampleRepairJournal(SampleRepairJournal.read(in));
+        return checksum;
+    }
+
     public long loadInsertOverwrite(DataInputStream in, long checksum) throws IOException {
         this.insertOverwriteManager = InsertOverwriteManager.read(in);
         LOG.info("finished replay iot from image");
@@ -2822,6 +2828,15 @@ public class Env {
 
     public long saveAnalysisMgr(CountingDataOutputStream dos, long checksum) throws IOException {
         analysisManager.write(dos);
+        return checksum;
+    }
+
+    public long saveSampleRepairs(CountingDataOutputStream out, long checksum) throws IOException {
+        SampleRepairJournal snapshot = getAnalysisManager().snapshotSampleRepairs();
+        // An empty image section can be skipped even by FEs that do not recognize its name.
+        if (!snapshot.isEmpty()) {
+            snapshot.write(out);
+        }
         return checksum;
     }
 

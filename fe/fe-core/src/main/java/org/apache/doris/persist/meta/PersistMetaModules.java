@@ -41,7 +41,7 @@ public class PersistMetaModules {
             "globalVariable", "cluster", "broker", "resources", "exportJob", "backupHandler",
             "paloAuth", "transactionState", "colocateTableIndex", "routineLoadJobs", "loadJobV2", "smallFiles",
             "plugins", "deleteHandler", "sqlBlockRule", "policy", "globalFunction", "workloadGroups",
-            "binlogs", "resourceGroups", "AnalysisMgrV2", "AsyncJobManager", "workloadSchedPolicy",
+            "binlogs", "resourceGroups", "AnalysisMgrV2", "sampleRepairQueue", "AsyncJobManager", "workloadSchedPolicy",
             "insertOverwrite", "plsql", "indexPolicy", "KeyManagerStore");
 
     // The modules in `CloudEnv`.

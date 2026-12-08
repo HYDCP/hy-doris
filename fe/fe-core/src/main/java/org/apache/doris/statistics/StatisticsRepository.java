@@ -23,9 +23,12 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -431,12 +434,32 @@ public class StatisticsRepository {
     }
 
     public static List<ResultRow> loadColStats(long ctlId, long dbId, long tableId, long idxId, String colName) {
+        return StatisticsUtil.execStatisticQuery(colStatsQuery(ctlId, dbId, tableId, idxId, colName));
+    }
+
+    static List<ResultRow> loadColStatsForRepair(long ctlId, long dbId, long tableId, long idxId, String colName,
+            int timeoutSeconds) {
+        try (AutoCloseConnectContext context = StatisticsUtil.buildConnectContext(false)) {
+            context.connectContext.getSessionVariable().setQueryTimeoutS(timeoutSeconds);
+            if (Config.isCloudMode()) {
+                try {
+                    context.connectContext.getCloudCluster();
+                } catch (ComputeGroupException e) {
+                    // An unavailable compute group is a failed lookup, not a missing statistics row.
+                    throw new IllegalStateException("Could not select a compute group for sample repair", e);
+                }
+            }
+            return new StmtExecutor(context.connectContext, colStatsQuery(ctlId, dbId, tableId, idxId, colName))
+                    .executeInternalQuery();
+        }
+    }
+
+    private static String colStatsQuery(long ctlId, long dbId, long tableId, long idxId, String colName) {
         Map<String, String> params = new HashMap<>();
         String id = constructId(tableId, idxId, colName);
         params.put("id", StatisticsUtil.escapeSQL(id));
         generateCtlDbIdParams(ctlId, dbId, params);
-        return StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)
-                .replace(FETCH_COLUMN_STATISTIC_TEMPLATE));
+        return new StringSubstitutor(params).replace(FETCH_COLUMN_STATISTIC_TEMPLATE);
     }
 
     public static List<ResultRow> loadPartitionColumnStats(long ctlId, long dbId, long tableId, long idxId,

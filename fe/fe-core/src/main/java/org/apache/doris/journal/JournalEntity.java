@@ -135,6 +135,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroup;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicy;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.NewPartitionLoadedEvent;
+import org.apache.doris.statistics.SampleRepairJournal;
 import org.apache.doris.statistics.TableStatsMeta;
 import org.apache.doris.statistics.UpdateRowsEvent;
 import org.apache.doris.system.Backend;
@@ -909,6 +910,11 @@ public class JournalEntity implements Writable {
             }
             case OperationType.OP_UPDATE_TABLE_STATS: {
                 data = TableStatsMeta.read(in);
+                isRead = true;
+                break;
+            }
+            case OperationType.OP_SAMPLE_REPAIR_JOURNAL: {
+                data = SampleRepairJournal.read(in);
                 isRead = true;
                 break;
             }

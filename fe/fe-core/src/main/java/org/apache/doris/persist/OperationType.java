@@ -431,6 +431,8 @@ public class OperationType {
     // restore reuse: the state tokens given to partitions outside of a transaction, see PartitionStateToken
     public static final short OP_SET_PARTITION_STATE_TOKEN = 7601;
 
+    public static final short OP_SAMPLE_REPAIR_JOURNAL = 7602;
+
     /**
      * Get opcode name by op code.
      **/

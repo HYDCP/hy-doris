@@ -310,6 +310,65 @@ public class AnalysisJobTest {
     }
 
     @Test
+    public void testRegistersRepairAfterReleasingPublicationLock() {
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(26).setJobType(AnalysisInfo.JobType.SYSTEM).build();
+        info.sampleRepairAllowed = true;
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        task.tbl = table;
+        ColStatsData sample = new ColStatsData(new ResultRow(Arrays.asList("sample", "0", "1", "26", "-1", "a",
+                null, "10", "0", "10", "1", "1", "40", "2026-01-01 00:00:00")));
+        new MockUp<SampleStatsRepair>() {
+            @Mock
+            SampleStatsRepair forSample(ColStatsData stats, OlapTable ignored) {
+                return new SampleStatsRepair(stats, 1, 2, 3);
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return true;
+            }
+        };
+        StatisticsCache cache = Mockito.mock(StatisticsCache.class);
+        new MockUp<Env>() {
+            @Mock
+            public StatisticsCache getStatisticsCache() {
+                return cache;
+            }
+        };
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor executor) {
+                return true;
+            }
+
+            @Override
+            public void deregisterJob() {
+            }
+        };
+        ReentrantLock lock = new ReentrantLock();
+        List<SampleRepairJournal> edits = new ArrayList<>();
+        SampleRepairLedger ledger = new SampleRepairLedger(edit -> {
+            Assertions.assertFalse(lock.isHeldByCurrentThread());
+            Assertions.assertFalse(Thread.holdsLock(job));
+            edits.add(edit);
+        }, () -> true, () -> 1);
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(26)).thenReturn(lock);
+        Mockito.when(manager.getSampleRepairLedger()).thenReturn(ledger);
+        job.analysisManager = manager;
+
+        job.appendColumnStats(task, sample, true);
+
+        Assertions.assertEquals(1, edits.size());
+        ledger.refill(1);
+        Assertions.assertTrue(ledger.peekReady().repair.matches(sample));
+        Mockito.verify(cache).updateLocalColumnStats(sample);
+    }
+
+    @Test
     public void testKilledOrdinaryBatchWaitingForPublicationLockDoesNotPublish() throws Exception {
         long tableId = 26;
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).setJobType(AnalysisInfo.JobType.SYSTEM)
@@ -338,17 +397,12 @@ public class AnalysisJobTest {
             }
         };
         StatisticsCache cache = Mockito.mock(StatisticsCache.class);
-        StatisticsAutoCollector collector = Mockito.mock(StatisticsAutoCollector.class);
         new MockUp<Env>() {
             @Mock
             public StatisticsCache getStatisticsCache() {
                 return cache;
             }
 
-            @Mock
-            public StatisticsAutoCollector getStatisticsAutoCollector() {
-                return collector;
-            }
         };
         AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
             @Override
@@ -382,7 +436,8 @@ public class AnalysisJobTest {
             }
             publication.get(10, TimeUnit.SECONDS);
             Assertions.assertTrue(job.buf.isEmpty());
-            Mockito.verifyNoInteractions(cache, collector);
+            Mockito.verifyNoInteractions(cache);
+            Mockito.verify(manager, Mockito.never()).getSampleRepairLedger();
             Mockito.verify(manager, Mockito.never()).updateTaskStatus(
                     Mockito.any(), Mockito.eq(AnalysisState.FINISHED), Mockito.anyString(), Mockito.anyLong());
         } finally {

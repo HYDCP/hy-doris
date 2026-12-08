@@ -42,8 +42,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -58,11 +56,7 @@ import java.util.stream.Collectors;
 public class StatisticsAutoCollector extends MasterDaemon {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsAutoCollector.class);
-    private static final long SAMPLE_REPAIR_MAX_AGE_NANOS = TimeUnit.DAYS.toNanos(1);
-    private static final int SAMPLE_REPAIR_MAX_RETRIES = 2;
-
     protected final AnalysisTaskExecutor analysisTaskExecutor;
-    private final Map<StatisticsCacheKey, SampleStatsRepair> sampleRepairs = new LinkedHashMap<>();
     private final LongSupplier nanoTime;
     private long nextSampleRepairNanos;
     // Waited flag. Wait once when FE started for TabletStatMgr has received BE report at least once.
@@ -108,17 +102,27 @@ public class StatisticsAutoCollector extends MasterDaemon {
     }
 
     protected void collect() {
-        synchronized (sampleRepairs) {
-            long now = nanoTime.getAsLong();
-            sampleRepairs.values().removeIf(repair -> now - repair.createdNanos >= SAMPLE_REPAIR_MAX_AGE_NANOS);
-        }
         while (StatisticsUtil.canCollect()) {
-            Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job = getJob();
-            if (job == null) {
-                if (tryRunSampleRepair()) {
-                    // Recheck priority queues between repair candidates, including stale ones.
-                    continue;
+            Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job;
+            if (StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
+                job = getHighOrMidJob(manager);
+                if (job == null) {
+                    SampleRepairLedger ledger = manager.getSampleRepairLedger();
+                    SampleRepairRecord repair = peekRunnableRepair(ledger);
+                    job = getLowJob(manager, repair == null ? Long.MAX_VALUE : repair.firstSeenMillis);
+                    if (job == null) {
+                        if (repair != null && tryRunSampleRepair(manager, ledger, repair)) {
+                            continue;
+                        }
+                        // A concurrently disabled or superseded candidate cannot block ordinary work.
+                        job = getJob();
+                    }
                 }
+            } else {
+                job = getJob();
+            }
+            if (job == null) {
                 LOG.info("No auto analyze jobs to process.");
                 break;
             }
@@ -136,32 +140,13 @@ public class StatisticsAutoCollector extends MasterDaemon {
         }
     }
 
-    void enqueueSampleRepair(SampleStatsRepair repair) {
-        synchronized (sampleRepairs) {
-            // Keep at most one live candidate per index column. A wide-table batch can exceed the dispatch rate.
-            sampleRepairs.put(repair.key, repair);
-        }
+    private SampleRepairRecord peekRunnableRepair(SampleRepairLedger ledger) {
+        return nanoTime.getAsLong() - nextSampleRepairNanos < 0 ? null : ledger.peekReady();
     }
 
     @VisibleForTesting
-    protected boolean tryRunSampleRepair() {
-        long now = nanoTime.getAsLong();
-        if (now - nextSampleRepairNanos < 0) {
-            return false;
-        }
-        SampleStatsRepair repair;
-        synchronized (sampleRepairs) {
-            Iterator<SampleStatsRepair> pending = sampleRepairs.values().iterator();
-            if (!pending.hasNext() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                return false;
-            }
-            repair = pending.next();
-            pending.remove();
-        }
-        if (now - repair.createdNanos >= SAMPLE_REPAIR_MAX_AGE_NANOS) {
-            return true;
-        }
-
+    boolean tryRunSampleRepair(AnalysisManager manager, SampleRepairLedger ledger, SampleRepairRecord queued) {
+        SampleStatsRepair repair = queued.repair;
         StatisticsCacheKey key = repair.key;
         TableIf table;
         try {
@@ -169,12 +154,18 @@ public class StatisticsAutoCollector extends MasterDaemon {
         } catch (RuntimeException e) {
             // findTable throws when the catalog, database or table no longer exists.
             LOG.info("Automatic sample repair skipped for missing table, {}", key);
+            ledger.invalidate(queued);
             return true;
         }
+        SampleRepairRecord claim = null;
+        AnalysisInfo job = null;
         try {
-            AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
             if (!repair.isCurrent(table, manager)) {
+                if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                    return false;
+                }
                 LOG.info("Automatic sample repair skipped because the source is superseded or disabled, {}", key);
+                ledger.invalidate(queued);
                 return true;
             }
             OlapTable olapTable = (OlapTable) table;
@@ -187,31 +178,61 @@ public class StatisticsAutoCollector extends MasterDaemon {
             }
             if (indexName == null) {
                 LOG.info("Automatic sample repair skipped for missing index, {}", key);
+                ledger.invalidate(queued);
                 return true;
             }
             Set<Pair<String, String>> columns = new HashSet<>(
                     Collections.singleton(Pair.of(indexName, key.colName)));
-            AnalysisInfo job = createAnalyzeJobForTbl(table, columns, JobPriority.VERY_LOW, AnalysisMethod.FULL,
+            job = createAnalyzeJobForTbl(table, columns, JobPriority.LOW, AnalysisMethod.FULL,
                     table.getRowCount(), manager.findTableStatsStatus(key.tableId),
                     StatisticsUtil.getOlapTableVersion(olapTable), AutoAnalyzeMode.FULL, false);
+            claim = ledger.claim(queued);
+            if (claim == null) {
+                return false;
+            }
+            if (!ledger.ownsClaim(claim)) {
+                ledger.complete(claim, SampleRepairRecord.State.INVALID);
+                return false;
+            }
             job.sampleRepair = repair;
+            job.sampleRepairClaim = claim;
+            if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                ledger.complete(claim, SampleRepairRecord.State.RETRY_WAIT);
+                return false;
+            }
             // Full repairs share the automatic executor and at most one starts per collection interval.
             deferNextRepair();
             LOG.info("Starting automatic sample repair, job {}, {}", job.jobId, key);
             executeSystemAnalysisJob(job);
-            if (job.state != AnalysisState.FINISHED && !job.suppressSampleRepairRetry) {
-                // The task wrapper can report a failed or cancelled analysis without throwing to the collector.
-                retrySampleRepair(repair);
-            }
         } catch (InterruptedException e) {
+            // The executor may still be running this claim after the collector is interrupted.
+            if (claim != null) {
+                ledger.markInterrupted(claim);
+            }
             Thread.currentThread().interrupt();
             return false;
         } catch (Exception e) {
             LOG.warn("Automatic sample repair failed for {}", repair.key, e);
             deferNextRepair();
-            retrySampleRepair(repair);
+            if (claim == null) {
+                ledger.failValidation(queued);
+            }
+        }
+        if (claim != null) {
+            ledger.complete(claim, repairOutcome(job));
         }
         return true;
+    }
+
+    private SampleRepairRecord.State repairOutcome(AnalysisInfo job) {
+        if (job.sampleRepairCancelled) {
+            return SampleRepairRecord.State.CANCELLED;
+        }
+        if (job.state == AnalysisState.FINISHED) {
+            return SampleRepairRecord.State.SUCCEEDED;
+        }
+        return job.suppressSampleRepairRetry && StatisticsUtil.enableAutoAnalyzeSampleRepair()
+                ? SampleRepairRecord.State.INVALID : SampleRepairRecord.State.RETRY_WAIT;
     }
 
     private void deferNextRepair() {
@@ -219,32 +240,30 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 + TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes));
     }
 
-    private void retrySampleRepair(SampleStatsRepair repair) {
-        if (repair.retries < SAMPLE_REPAIR_MAX_RETRIES) {
-            repair.retries++;
-            synchronized (sampleRepairs) {
-                // The next attempt revalidates the source. A newly published sample takes precedence.
-                sampleRepairs.putIfAbsent(repair.key, repair);
-            }
-        }
-    }
-
     protected Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getJob() {
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
+        Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job = getHighOrMidJob(manager);
+        if (job != null) {
+            return job;
+        }
+        job = getLowJob(manager, Long.MAX_VALUE);
+        return job != null ? job : fetchJobFromMap(manager.veryLowPriorityJobs)
+                .map(entry -> Pair.of(entry, JobPriority.VERY_LOW)).orElse(null);
+    }
+
+    private Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getHighOrMidJob(AnalysisManager manager) {
         Optional<Entry<TableName, Set<Pair<String, String>>>> job = fetchJobFromMap(manager.highPriorityJobs);
         if (job.isPresent()) {
             return Pair.of(job.get(), JobPriority.HIGH);
         }
-        job = fetchJobFromMap(manager.midPriorityJobs);
-        if (job.isPresent()) {
-            return Pair.of(job.get(), JobPriority.MID);
-        }
-        job = fetchJobFromMap(manager.lowPriorityJobs);
-        if (job.isPresent()) {
-            return Pair.of(job.get(), JobPriority.LOW);
-        }
-        job = fetchJobFromMap(manager.veryLowPriorityJobs);
-        return job.map(tableNameSetEntry -> Pair.of(tableNameSetEntry, JobPriority.VERY_LOW)).orElse(null);
+        return fetchJobFromMap(manager.midPriorityJobs).map(entry -> Pair.of(entry, JobPriority.MID)).orElse(null);
+    }
+
+    private Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getLowJob(
+            AnalysisManager manager, long latestMillis) {
+        Entry<TableName, Set<Pair<String, String>>> entry = Env.getServingEnv().getStatisticsJobAppender()
+                .pollLowJob(manager.lowPriorityJobs, latestMillis);
+        return entry == null ? null : Pair.of(entry, JobPriority.LOW);
     }
 
     protected Optional<Map.Entry<TableName, Set<Pair<String, String>>>> fetchJobFromMap(

@@ -125,10 +125,60 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
+    private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
+    private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private final SampleRepairLedger sampleRepairLedger = new SampleRepairLedger(
+            event -> Env.getCurrentEnv().getEditLog().logSampleRepairJournal(event),
+            () -> Env.getCurrentEnv().isMaster() && StatisticsUtil.enableAutoAnalyzeSampleRepair(),
+            () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
+    private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS;
     private final ConcurrentMap<Long, Lock> statisticsPublishLocks = new MapMaker().weakValues().makeMap();
 
     Lock getStatisticsPublishLock(long tableId) {
         return statisticsPublishLocks.computeIfAbsent(tableId, id -> new ReentrantLock());
+    }
+
+    SampleRepairLedger getSampleRepairLedger() {
+        return sampleRepairLedger;
+    }
+
+    public void replaySampleRepairJournal(SampleRepairJournal journal) {
+        sampleRepairLedger.replay(journal);
+    }
+
+    public SampleRepairJournal snapshotSampleRepairs() {
+        return sampleRepairLedger.snapshot();
+    }
+
+    void reconcileInterruptedSampleRepair() {
+        long now = System.nanoTime();
+        if (now - lastSampleRepairReconciliation < SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS
+                || !Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+            return;
+        }
+        lastSampleRepairReconciliation = now;
+        SampleRepairRecord interrupted = sampleRepairLedger.nextInterrupted();
+        if (interrupted != null && repairSourceReplaced(interrupted)) {
+            sampleRepairLedger.resolveInterrupted(interrupted);
+        }
+        SampleRepairRecord stopped = sampleRepairLedger.nextStopped();
+        if (stopped != null && repairSourceReplaced(stopped)) {
+            sampleRepairLedger.forget(stopped);
+        }
+    }
+
+    private boolean repairSourceReplaced(SampleRepairRecord candidate) {
+        StatisticsCacheKey key = candidate.repair.key;
+        try {
+            TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(key.catalogId))
+                    .flatMap(catalog -> catalog.getDb(key.dbId))
+                    .flatMap(db -> db.getTable(key.tableId))
+                    .orElse(null);
+            return candidate.repair.sourceReplaced(table, SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS);
+        } catch (RuntimeException e) {
+            LOG.debug("Could not verify source statistics for repair {}", key, e);
+            return false;
+        }
     }
 
     private static final Logger LOG = LogManager.getLogger(AnalysisManager.class);
@@ -1013,9 +1063,15 @@ public class AnalysisManager implements Writable {
             if (job == null) {
                 job = activeJob.getJobInfo();
             }
+            if (job.sampleRepairClaim != null) {
+                job.sampleRepairCancelled = true;
+            }
             activeJob.markKilled();
             markKilled(job);
             analysisJobIdToTaskMap.remove(jobId, tasks);
+        }
+        if (job.sampleRepairClaim != null) {
+            sampleRepairLedger.complete(job.sampleRepairClaim, SampleRepairRecord.State.CANCELLED);
         }
         Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(job);
         // Cancellation can call updateTaskStatus again.

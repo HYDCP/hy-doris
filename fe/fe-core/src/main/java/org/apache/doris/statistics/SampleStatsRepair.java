@@ -26,23 +26,33 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
+import com.google.gson.annotations.SerializedName;
+
 import java.util.List;
 import java.util.Objects;
 
 /** A request to replace one persisted sample with full table-level statistics for the same column. */
 final class SampleStatsRepair {
+    private static final int SOURCE_CHECK_TIMEOUT_SECONDS = 5;
+
+    @SerializedName("key")
     final StatisticsCacheKey key;
+    @SerializedName("columnKey")
+    final StatisticsCacheKey columnKey;
+    @SerializedName("indexId")
     final long indexId;
+    @SerializedName("schemaVersion")
     private final int schemaVersion;
+    @SerializedName("columnId")
     private final int columnId;
+    @SerializedName("sample")
     private final ColStatsData sample;
-    final long createdNanos = System.nanoTime();
-    // Written only by the collector thread while the request is out of the queue.
-    int retries;
+    final long firstSeenMillis = System.currentTimeMillis();
 
     SampleStatsRepair(ColStatsData sample, long indexId, int schemaVersion, int columnId) {
         StatsId id = sample.statsId;
         this.key = new StatisticsCacheKey(id.catalogId, id.dbId, id.tblId, id.idxId, id.colId);
+        this.columnKey = new StatisticsCacheKey(id.catalogId, id.dbId, id.tblId, indexId, id.colId);
         this.indexId = indexId;
         this.schemaVersion = schemaVersion;
         this.columnId = columnId;
@@ -76,8 +86,8 @@ final class SampleStatsRepair {
         if (tableStats != null && tableStats.userInjected) {
             return false;
         }
-        List<ResultRow> rows = StatisticsRepository.loadColStats(key.catalogId, key.dbId, key.tableId,
-                key.idxId, key.colName);
+        List<ResultRow> rows = StatisticsRepository.loadColStatsForRepair(
+                key.catalogId, key.dbId, key.tableId, key.idxId, key.colName, SOURCE_CHECK_TIMEOUT_SECONDS);
         return rows.size() == 1 && matches(new ColStatsData(rows.get(0))) && hasSameColumn((OlapTable) table)
                 && StatisticsUtil.enableAutoAnalyzeSampleRepair();
     }
@@ -85,18 +95,40 @@ final class SampleStatsRepair {
     private boolean hasSameColumn(OlapTable table) {
         table.readLock();
         try {
-            if (!table.autoAnalyzeEnabled() || table.getAutoAnalyzeMode() != AutoAnalyzeMode.DEFAULT
-                    || (key.idxId == -1 && table.getBaseIndexId() != indexId)) {
-                return false;
-            }
-            MaterializedIndexMeta index = table.getIndexMetaByIndexId(indexId);
-            Column column = index == null || index.getSchemaVersion() != schemaVersion
-                    ? null : index.getColumnByName(key.colName);
-            return column != null && column.getUniqueId() == columnId
-                    && !StatisticsUtil.isUnsupportedType(column.getType());
+            return table.autoAnalyzeEnabled() && table.getAutoAnalyzeMode() == AutoAnalyzeMode.DEFAULT
+                    && matchesColumn(table);
         } finally {
             table.readUnlock();
         }
+    }
+
+    private boolean matchesColumn(OlapTable table) {
+        if (key.idxId == -1 && table.getBaseIndexId() != indexId) {
+            return false;
+        }
+        MaterializedIndexMeta index = table.getIndexMetaByIndexId(indexId);
+        Column column = index == null || index.getSchemaVersion() != schemaVersion
+                ? null : index.getColumnByName(key.colName);
+        return column != null && column.getUniqueId() == columnId
+                && !StatisticsUtil.isUnsupportedType(column.getType());
+    }
+
+    boolean sourceReplaced(TableIf table, int timeoutSeconds) {
+        if (!supports(table)) {
+            return true;
+        }
+        OlapTable olapTable = (OlapTable) table;
+        olapTable.readLock();
+        try {
+            if (!matchesColumn(olapTable)) {
+                return true;
+            }
+        } finally {
+            olapTable.readUnlock();
+        }
+        List<ResultRow> rows = StatisticsRepository.loadColStatsForRepair(
+                key.catalogId, key.dbId, key.tableId, key.idxId, key.colName, timeoutSeconds);
+        return rows.isEmpty() || (rows.size() == 1 && !matches(new ColStatsData(rows.get(0))));
     }
 
     boolean matches(ColStatsData current) {
@@ -105,5 +137,10 @@ final class SampleStatsRepair {
                 && Objects.equals(current.minLit, sample.minLit)
                 && Objects.equals(current.maxLit, sample.maxLit)
                 && Objects.equals(current.updateTime, sample.updateTime);
+    }
+
+    boolean sameSource(SampleStatsRepair other) {
+        return indexId == other.indexId && schemaVersion == other.schemaVersion
+                && columnId == other.columnId && matches(other.sample);
     }
 }
