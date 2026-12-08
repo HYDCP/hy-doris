@@ -477,30 +477,34 @@ public class AnalysisManager implements Writable {
     }
 
     public void updateTaskStatus(AnalysisInfo info, AnalysisState taskState, String message, long time) {
-        if (analysisJobIdToTaskMap.get(info.jobId) == null) {
+        Map<Long, BaseAnalysisTask> tasks = analysisJobIdToTaskMap.get(info.jobId);
+        if (tasks == null) {
             return;
         }
-        info.state = taskState;
-        info.message = message;
-        // Update the task cost time when task finished or failed. And only log the final state.
-        if (taskState.equals(AnalysisState.FINISHED) || taskState.equals(AnalysisState.FAILED)) {
-            info.timeCostInMs = time - info.lastExecTimeInMs;
-            info.lastExecTimeInMs = time;
-            // Persist task info for manual job.
-            if (info.jobType.equals(JobType.MANUAL)) {
-                logCreateAnalysisTask(info);
-            } else {
-                replayCreateAnalysisTask(info);
+        // KILL and task completion arbitrate using the same active task map.
+        synchronized (tasks) {
+            if (analysisJobIdToTaskMap.get(info.jobId) != tasks) {
+                return;
             }
-        }
-        info.lastExecTimeInMs = time;
-        AnalysisInfo job = analysisJobInfoMap.get(info.jobId);
-        // Job may get deleted during execution.
-        if (job == null) {
-            return;
-        }
-        // Synchronize the job state change in job level.
-        synchronized (job) {
+            info.state = taskState;
+            info.message = message;
+            // Update the task cost time when task finished or failed. And only log the final state.
+            if (taskState.equals(AnalysisState.FINISHED) || taskState.equals(AnalysisState.FAILED)) {
+                info.timeCostInMs = time - info.lastExecTimeInMs;
+                info.lastExecTimeInMs = time;
+                // Persist task info for manual job.
+                if (info.jobType.equals(JobType.MANUAL)) {
+                    logCreateAnalysisTask(info);
+                } else {
+                    replayCreateAnalysisTask(info);
+                }
+            }
+            info.lastExecTimeInMs = time;
+            AnalysisInfo job = analysisJobInfoMap.get(info.jobId);
+            // Job may get deleted from history during execution.
+            if (job == null) {
+                return;
+            }
             job.lastExecTimeInMs = time;
             if (taskState.equals(AnalysisState.FAILED)) {
                 String errMessage = String.format("%s:[%s] ", info.colName, message);
@@ -514,7 +518,7 @@ public class AnalysisManager implements Writable {
             }
             boolean allFinished = true;
             boolean hasFailure = false;
-            for (BaseAnalysisTask task : analysisJobIdToTaskMap.get(info.jobId).values()) {
+            for (BaseAnalysisTask task : tasks.values()) {
                 AnalysisInfo taskInfo = task.info;
                 if (taskInfo.state.equals(AnalysisState.RUNNING) || taskInfo.state.equals(AnalysisState.PENDING)) {
                     allFinished = false;
@@ -536,7 +540,7 @@ public class AnalysisManager implements Writable {
                     }
                 }
                 logCreateAnalysisJob(job);
-                analysisJobIdToTaskMap.remove(job.jobId);
+                analysisJobIdToTaskMap.remove(job.jobId, tasks);
             }
         }
     }
@@ -979,45 +983,52 @@ public class AnalysisManager implements Writable {
     }
 
     public void handleKillAnalyzeJob(KillAnalyzeJobCommand killAnalyzeJobCommand) throws DdlException {
-        Map<Long, BaseAnalysisTask> analysisTaskMap = analysisJobIdToTaskMap.remove(killAnalyzeJobCommand.getJobId());
-        if (analysisTaskMap == null) {
-            throw new DdlException("Job not exists or already finished");
-        }
-        BaseAnalysisTask anyTask = analysisTaskMap.values().stream().findFirst().orElse(null);
-        if (anyTask == null) {
-            return;
-        }
-        checkPriv(anyTask);
-        logKilled(analysisJobInfoMap.get(anyTask.getJobId()));
-        for (BaseAnalysisTask taskInfo : analysisTaskMap.values()) {
-            taskInfo.cancel();
-            logKilled(taskInfo.info);
-        }
+        killAnalyzeJob(killAnalyzeJobCommand.getJobId());
     }
 
     public void handleKillAnalyzeStmt(KillAnalysisJobStmt killAnalysisJobStmt) throws DdlException {
-        Map<Long, BaseAnalysisTask> analysisTaskMap = analysisJobIdToTaskMap.remove(killAnalysisJobStmt.jobId);
-        if (analysisTaskMap == null) {
+        killAnalyzeJob(killAnalysisJobStmt.jobId);
+    }
+
+    private void killAnalyzeJob(long jobId) throws DdlException {
+        Map<Long, BaseAnalysisTask> tasks = analysisJobIdToTaskMap.get(jobId);
+        if (tasks == null) {
             throw new DdlException("Job not exists or already finished");
         }
-        BaseAnalysisTask anyTask = analysisTaskMap.values().stream().findFirst().orElse(null);
-        if (anyTask == null) {
-            return;
+        BaseAnalysisTask anyTask = tasks.values().stream().findFirst().orElse(null);
+        if (anyTask != null) {
+            checkPriv(anyTask);
         }
-        checkPriv(anyTask);
-        logKilled(analysisJobInfoMap.get(anyTask.getJobId()));
-        for (BaseAnalysisTask taskInfo : analysisTaskMap.values()) {
-            taskInfo.cancel();
-            logKilled(taskInfo.info);
+        AnalysisInfo job;
+        synchronized (tasks) {
+            if (analysisJobIdToTaskMap.get(jobId) != tasks) {
+                throw new DdlException("Job not exists or already finished");
+            }
+            if (anyTask == null) {
+                analysisJobIdToTaskMap.remove(jobId, tasks);
+                return;
+            }
+            job = analysisJobInfoMap.get(jobId);
+            if (job == null) {
+                job = anyTask.job.getJobInfo();
+            }
+            markKilled(job);
+            analysisJobIdToTaskMap.remove(jobId, tasks);
+        }
+        Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(job);
+        // Cancellation can call updateTaskStatus again.
+        for (BaseAnalysisTask task : tasks.values()) {
+            task.cancel();
+            markKilled(task.info);
+            Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(task.info);
         }
     }
 
-    private void logKilled(AnalysisInfo info) {
+    private void markKilled(AnalysisInfo info) {
         info.suppressSampleRepairRetry = true;
         info.state = AnalysisState.FAILED;
         info.message = "Killed by user: " + ConnectContext.get().getQualifiedUser();
         info.lastExecTimeInMs = System.currentTimeMillis();
-        Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(info);
     }
 
     private void checkPriv(BaseAnalysisTask analysisTask) {

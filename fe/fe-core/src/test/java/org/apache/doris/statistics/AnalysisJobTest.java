@@ -42,6 +42,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -67,9 +68,8 @@ public class AnalysisJobTest {
         AtomicInteger writeBufInvokeTimes = new AtomicInteger();
         new MockUp<AnalysisJob>() {
             @Mock
-            protected Runnable flushBuffer() {
+            void flushBuffer(AnalysisJob.BatchPublication publication) {
                 writeBufInvokeTimes.incrementAndGet();
-                return null;
             }
 
             @Mock
@@ -99,9 +99,8 @@ public class AnalysisJobTest {
 
         new MockUp<AnalysisJob>() {
             @Mock
-            protected Runnable flushBuffer() {
+            void flushBuffer(AnalysisJob.BatchPublication publication) {
                 writeBufInvokeTimes.incrementAndGet();
-                return null;
             }
 
             @Mock
@@ -131,9 +130,8 @@ public class AnalysisJobTest {
 
         new MockUp<AnalysisJob>() {
             @Mock
-            protected Runnable flushBuffer() {
+            void flushBuffer(AnalysisJob.BatchPublication publication) {
                 writeBufInvokeTimes.incrementAndGet();
-                return null;
             }
 
             @Mock
@@ -202,7 +200,9 @@ public class AnalysisJobTest {
             }
 
         };
-        job.flushBuffer();
+        try (AnalysisJob.BatchPublication publication = new AnalysisJob.BatchPublication()) {
+            job.flushBuffer(publication);
+        }
 
         Assertions.assertEquals(0, job.queryFinished.size());
     }
@@ -225,7 +225,9 @@ public class AnalysisJobTest {
         job.buf.add(new ColStatsData());
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
-        job.flushBuffer();
+        try (AnalysisJob.BatchPublication publication = new AnalysisJob.BatchPublication()) {
+            job.flushBuffer(publication);
+        }
         Assertions.assertEquals(0, job.queryFinished.size());
     }
 
@@ -247,7 +249,9 @@ public class AnalysisJobTest {
 
         };
         job.buf.add(new ColStatsData());
-        job.flushBuffer();
+        try (AnalysisJob.BatchPublication publication = new AnalysisJob.BatchPublication()) {
+            job.flushBuffer(publication);
+        }
         Assertions.assertEquals(0, job.queryFinished.size());
         Assertions.assertEquals(0, job.buf.size());
         Assertions.assertEquals("d8c3a1696769a1862331eec30d2c1ecb", job.stmtExecutor.getContext().getSqlHash());
@@ -359,6 +363,92 @@ public class AnalysisJobTest {
         Assertions.assertEquals(writeBeforeFailure ? Arrays.asList("insert", "local", "followers")
                 : Collections.emptyList(), operations);
         Assertions.assertTrue(job.buf.isEmpty());
+    }
+
+    @Test
+    public void testPublishesWrittenBatchWhenTaskStatusUpdateThrows() throws Exception {
+        long tableId = 25;
+        CountDownLatch statusAttempted = new CountDownLatch(1);
+        CountDownLatch nextDelivered = new CountDownLatch(1);
+        List<String> operations = Collections.synchronizedList(new ArrayList<>());
+        IllegalStateException statusFailure = new IllegalStateException("task status update failed");
+        ColStatsData data = new ColStatsData();
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).build();
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                operations.add("insert");
+                return true;
+            }
+
+            @Override
+            public void updateTaskState(AnalysisState state, String message) {
+                Assertions.assertEquals(AnalysisState.FINISHED, state);
+                operations.add("status");
+                statusAttempted.countDown();
+                throw statusFailure;
+            }
+
+            @Override
+            public void deregisterJob() {}
+        };
+        ReentrantLock lock = (ReentrantLock) job.analysisManager.getStatisticsPublishLock(tableId);
+        StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
+        new MockUp<StatisticsCache>() {
+            @Mock
+            void updateLocalColumnStats(ColStatsData published) {
+                Assertions.assertSame(data, published);
+                operations.add("local");
+            }
+
+            @Mock
+            void sendColumnStatsToFollowers(List<ColStatsData> published) {
+                Assertions.assertEquals(Collections.singletonList(data), published);
+                Assertions.assertFalse(Thread.holdsLock(job));
+                Assertions.assertFalse(lock.isHeldByCurrentThread());
+                operations.add("followers");
+            }
+        };
+        StatisticsCache.FollowerUpdate previous;
+        lock.lock();
+        try {
+            previous = cache.orderFollowerUpdate(tableId, () -> operations.add("previous"));
+        } finally {
+            lock.unlock();
+        }
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        boolean previousDelivered = false;
+        try {
+            Future<?> publication = executor.submit(() -> job.appendColumnStats(task, data, false));
+            Assertions.assertTrue(statusAttempted.await(10, TimeUnit.SECONDS));
+            StatisticsCache.FollowerUpdate next;
+            Assertions.assertTrue(lock.tryLock(10, TimeUnit.SECONDS));
+            try {
+                next = cache.orderFollowerUpdate(tableId, () -> {
+                    operations.add("next");
+                    nextDelivered.countDown();
+                });
+            } finally {
+                lock.unlock();
+            }
+            next.dispatch();
+            previous.run();
+            previousDelivered = true;
+
+            ExecutionException error = Assertions.assertThrows(ExecutionException.class,
+                    () -> publication.get(10, TimeUnit.SECONDS));
+            Assertions.assertSame(statusFailure, error.getCause());
+            Assertions.assertTrue(nextDelivered.await(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(Arrays.asList("insert", "local", "status", "previous", "followers", "next"),
+                    operations);
+        } finally {
+            if (!previousDelivered) {
+                previous.run();
+            }
+            executor.shutdownNow();
+        }
     }
 
     @Test

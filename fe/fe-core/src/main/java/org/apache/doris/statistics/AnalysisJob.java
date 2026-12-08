@@ -82,50 +82,59 @@ public class AnalysisJob {
     }
 
     public void appendBuf(BaseAnalysisTask task, List<ColStatsData> statsData) {
-        Runnable followerUpdate;
-        synchronized (this) {
-            followerUpdate = finishTask(task, statsData);
-        }
-        if (followerUpdate != null) {
-            followerUpdate.run();
+        try (BatchPublication publication = new BatchPublication()) {
+            synchronized (this) {
+                finishTask(task, statsData, publication);
+            }
         }
     }
 
     public void appendColumnStats(BaseAnalysisTask task, ColStatsData stats, boolean sampled) {
-        Runnable followerUpdate;
-        synchronized (this) {
-            pendingCacheUpdates.add(stats);
-            if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
-                    && stats.isInconsistentAllNullSample()) {
-                LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
-                        jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
-                if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                    SampleStatsRepair repair = SampleStatsRepair.forSample(stats, (OlapTable) task.tbl);
-                    // The index or column may have been dropped while the sample query was running.
-                    if (repair != null) {
-                        pendingSampleRepairs.add(repair);
+        try (BatchPublication publication = new BatchPublication()) {
+            synchronized (this) {
+                pendingCacheUpdates.add(stats);
+                if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
+                        && stats.isInconsistentAllNullSample()) {
+                    LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
+                            jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
+                    if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                        SampleStatsRepair repair = SampleStatsRepair.forSample(stats, (OlapTable) task.tbl);
+                        // The index or column may have been dropped while the sample query was running.
+                        if (repair != null) {
+                            pendingSampleRepairs.add(repair);
+                        }
                     }
                 }
+                finishTask(task, Collections.singletonList(stats), publication);
             }
-            followerUpdate = finishTask(task, Collections.singletonList(stats));
-        }
-        if (followerUpdate != null) {
-            followerUpdate.run();
         }
     }
 
-    private Runnable finishTask(BaseAnalysisTask task, List<ColStatsData> statsData) {
+    private void finishTask(BaseAnalysisTask task, List<ColStatsData> statsData, BatchPublication publication) {
         queryingTask.remove(task);
         buf.addAll(statsData);
         queryFinished.add(task);
         if (queryingTask.isEmpty()) {
             try {
-                return flushBuffer();
+                flushBuffer(publication);
             } finally {
                 deregisterJob();
             }
+        } else if (buf.size() >= StatisticsUtil.getInsertMergeCount()) {
+            flushBuffer(publication);
         }
-        return buf.size() >= StatisticsUtil.getInsertMergeCount() ? flushBuffer() : null;
+    }
+
+    // The caller closes the publication after releasing both the table lock and the job monitor.
+    static final class BatchPublication implements AutoCloseable {
+        private Runnable followerUpdate;
+
+        @Override
+        public void close() {
+            if (followerUpdate != null) {
+                followerUpdate.run();
+            }
+        }
     }
 
     // CHECKSTYLE OFF
@@ -148,27 +157,28 @@ public class AnalysisJob {
         }
     }
 
-    protected Runnable flushBuffer() {
+    void flushBuffer(BatchPublication publication) {
         if (killed) {
-            return null;
+            return;
         }
         // Serialize replacement of a sampled result with other publications for this table.
         Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
         publishLock.lock();
         try {
-            return publishBufferedStats();
+            publishBufferedStats(publication);
         } finally {
             publishLock.unlock();
         }
     }
 
-    private Runnable publishBufferedStats() {
+    private void publishBufferedStats(BatchPublication publication) {
         if (killed) {
-            return null;
+            return;
         }
         if (jobInfo.sampleRepair != null && !canPublishSampleRepair()) {
+            clearFinishedTasks();
             clearBuffer();
-            return null;
+            return;
         }
         // A task that needs no new statistics can finish with an empty buffer.
         if (!buf.isEmpty()) {
@@ -183,29 +193,35 @@ public class AnalysisJob {
                 context.setSqlHash(DigestUtils.md5Hex(insertStmt));
                 stmtExecutor = new StmtExecutor(context, insertStmt);
                 if (!executeWithExceptionOnFail(stmtExecutor)) {
+                    clearFinishedTasks();
                     clearBuffer();
-                    return null;
+                    return;
                 }
             } catch (Exception t) {
                 throw new RuntimeException("Failed to analyze: " + t.getMessage());
             }
         }
-        // A failed sibling task can cancel the job while this batch's INSERT succeeds.
-        // Replicate committed statistics even when the job can no longer finish successfully.
+        // Register committed statistics in table order before updating task state or cleaning up the job.
         StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
-        for (ColStatsData stats : pendingCacheUpdates) {
-            cache.updateLocalColumnStats(stats);
+        if (!pendingCacheUpdates.isEmpty()) {
+            List<ColStatsData> published = new ArrayList<>(pendingCacheUpdates);
+            publication.followerUpdate = cache.orderFollowerUpdate(
+                    jobInfo.tblId, () -> cache.sendColumnStatsToFollowers(published));
         }
-        if (!killed && !isSampleRepairStopped()) {
-            updateTaskState(AnalysisState.FINISHED, "");
-            for (SampleStatsRepair repair : pendingSampleRepairs) {
-                Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
+        try {
+            for (ColStatsData stats : pendingCacheUpdates) {
+                cache.updateLocalColumnStats(stats);
             }
+            if (!killed && !isSampleRepairStopped()) {
+                updateTaskState(AnalysisState.FINISHED, "");
+                for (SampleStatsRepair repair : pendingSampleRepairs) {
+                    Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
+                }
+            }
+            clearFinishedTasks();
+        } finally {
+            clearBuffer();
         }
-        List<ColStatsData> published = new ArrayList<>(pendingCacheUpdates);
-        clearBuffer();
-        return published.isEmpty() ? null
-                : cache.orderFollowerUpdate(jobInfo.tblId, () -> cache.sendColumnStatsToFollowers(published));
     }
 
     private boolean canPublishSampleRepair() {
@@ -235,11 +251,14 @@ public class AnalysisJob {
         return jobInfo.sampleRepair != null && jobInfo.suppressSampleRepairRetry;
     }
 
-    private void clearBuffer() {
+    private void clearFinishedTasks() {
         // The concurrent failure path still needs these tasks to record their FAILED state.
         if (!killed) {
             queryFinished.clear();
         }
+    }
+
+    private void clearBuffer() {
         buf.clear();
         pendingCacheUpdates.clear();
         pendingSampleRepairs.clear();
