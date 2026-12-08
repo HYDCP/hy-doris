@@ -24,12 +24,15 @@ import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.SampleRepairRecord.State;
+import org.apache.doris.statistics.SampleStatsRepair.SourceStatus;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
@@ -246,17 +249,117 @@ class SampleRepairLedgerTest {
     }
 
     @Test
-    void testReplayDoesNotImmediatelyReclaimOldMasterAttempt() throws IOException {
+    void testRecoveredCurrentSourceRetriesAfterGraceWithoutSpendingAnAttempt() throws IOException {
         SampleRepairLedger oldMaster = new SampleRepairLedger(edit -> { }, () -> true, () -> 7L);
         register(oldMaster, sample("c", INITIAL_SAMPLE));
         SampleRepairRecord oldClaim = claimNext(oldMaster);
-        SampleRepairLedger recovered = new SampleRepairLedger(edit -> { }, () -> true, () -> 8L);
+        List<SampleRepairJournal> edits = new ArrayList<>();
+        SampleRepairLedger recovered = new SampleRepairLedger(edits::add, () -> true, () -> 8L);
         recovered.replay(roundTrip(oldMaster.snapshot()));
 
         register(recovered, sample("c", INITIAL_SAMPLE));
+        SampleRepairRecord interrupted = recovered.nextInterrupted();
+        Assertions.assertTrue(oldClaim.sameAttempt(interrupted));
+        long interval = SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS;
+        recovered.reconcileInterrupted(interrupted, SourceStatus.REPLACED, 7L, 5L);
+        Assertions.assertTrue(oldClaim.sameAttempt(recovered.nextInterrupted()));
+        recovered.reconcileInterrupted(interrupted, SourceStatus.UNKNOWN, 8L, 10L);
+        long firstMatch = 10L + interval;
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, firstMatch);
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, firstMatch + interval - 1);
+        recovered.reconcileInterrupted(interrupted, SourceStatus.UNKNOWN, 8L, firstMatch + interval);
         recovered.refill(10);
         Assertions.assertNull(recovered.peekReady());
         Assertions.assertFalse(recovered.ownsClaim(oldClaim));
+        Assertions.assertTrue(edits.isEmpty());
+
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, firstMatch + interval);
+        recovered.refill(10);
+        SampleRepairRecord retry = recovered.peekReady();
+        Assertions.assertNotNull(retry);
+        Assertions.assertEquals(State.RETRY_WAIT, retry.state);
+        Assertions.assertEquals(oldClaim.id, retry.id);
+        Assertions.assertEquals(oldClaim.firstSeenMillis, retry.firstSeenMillis);
+        Assertions.assertEquals(oldClaim.attempts, retry.attempts);
+        Assertions.assertEquals(1, edits.size());
+
+        SampleRepairRecord newClaim = claimNext(recovered);
+        Assertions.assertEquals(2, newClaim.attempts);
+        Assertions.assertEquals(8L, newClaim.ownerEpoch);
+        recovered.complete(oldClaim, State.CANCELLED);
+        recovered.reconcileInterrupted(interrupted, SourceStatus.REPLACED, 8L, firstMatch + 2 * interval);
+        Assertions.assertTrue(recovered.ownsClaim(newClaim));
+        Assertions.assertEquals(2, edits.size());
+    }
+
+    @Test
+    void testSameMasterInterruptDoesNotRetryWhileTheOriginalWorkerMayStillBeRunning() {
+        List<SampleRepairJournal> edits = new ArrayList<>();
+        SampleRepairLedger ledger = new SampleRepairLedger(edits::add, () -> true, () -> 7L);
+        register(ledger, sample("c", INITIAL_SAMPLE));
+        SampleRepairRecord claim = claimNext(ledger);
+        ledger.markInterrupted(claim);
+        Assertions.assertTrue(claim.sameAttempt(ledger.nextInterrupted()));
+
+        long interval = SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS;
+        ledger.reconcileInterrupted(claim, SourceStatus.CURRENT, 7L, 10L);
+        ledger.reconcileInterrupted(claim, SourceStatus.CURRENT, 7L, 10L + 2 * interval);
+        ledger.refill(10);
+        Assertions.assertNull(ledger.peekReady());
+        Assertions.assertTrue(ledger.ownsClaim(claim));
+        Assertions.assertEquals(2, edits.size());
+    }
+
+    @Test
+    void testLocalJournalRestartCanRecoverAReplayedClaimAtTheSameEpoch() throws IOException {
+        SampleRepairLedger original = new SampleRepairLedger(edit -> { }, () -> true, () -> 0L);
+        register(original, sample("c", INITIAL_SAMPLE));
+        SampleRepairRecord oldClaim = claimNext(original);
+        SampleRepairLedger restarted = new SampleRepairLedger(edit -> { }, () -> true, () -> 0L);
+        restarted.replay(roundTrip(original.snapshot()));
+        SampleRepairRecord interrupted = restarted.nextInterrupted();
+        Assertions.assertTrue(oldClaim.sameAttempt(interrupted));
+        Assertions.assertFalse(restarted.ownsClaim(interrupted));
+
+        restarted.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 0L, 10L);
+        restarted.refill(1);
+        Assertions.assertNull(restarted.peekReady());
+        restarted.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 0L,
+                10L + SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS);
+
+        SampleRepairRecord newClaim = claimNext(restarted);
+        Assertions.assertEquals(oldClaim.id, newClaim.id);
+        Assertions.assertEquals(2, newClaim.attempts);
+        Assertions.assertTrue(restarted.ownsClaim(newClaim));
+    }
+
+    @Test
+    void testThirdInterruptedAttemptExhaustsRetryBudgetAfterGrace() throws IOException {
+        SampleRepairLedger oldMaster = new SampleRepairLedger(edit -> { }, () -> true, () -> 7L);
+        register(oldMaster, sample("c", INITIAL_SAMPLE));
+        oldMaster.complete(claimNext(oldMaster), State.RETRY_WAIT);
+        oldMaster.complete(claimNext(oldMaster), State.RETRY_WAIT);
+        SampleRepairRecord lastClaim = claimNext(oldMaster);
+        Assertions.assertEquals(3, lastClaim.attempts);
+        SampleRepairLedger recovered = new SampleRepairLedger(edit -> { }, () -> true, () -> 8L);
+        recovered.replay(roundTrip(oldMaster.snapshot()));
+        SampleRepairRecord interrupted = recovered.nextInterrupted();
+        Assertions.assertTrue(lastClaim.sameAttempt(interrupted));
+
+        long interval = SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS;
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, 10L);
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, 10L + interval);
+        Assertions.assertNull(recovered.nextInterrupted());
+        SampleRepairRecord exhausted = recovered.nextStopped();
+        Assertions.assertNotNull(exhausted);
+        Assertions.assertEquals(State.EXHAUSTED, exhausted.state);
+        Assertions.assertEquals(lastClaim.attempts, exhausted.attempts);
+
+        SampleRepairLedger laterMaster = new SampleRepairLedger(edit -> { }, () -> true, () -> 9L);
+        laterMaster.replay(roundTrip(recovered.snapshot()));
+        register(laterMaster, sample("c", INITIAL_SAMPLE));
+        laterMaster.refill(10);
+        Assertions.assertNull(laterMaster.peekReady());
     }
 
     @Test
@@ -297,8 +400,9 @@ class SampleRepairLedgerTest {
         Assertions.assertSame(unavailable, thrown.getCause());
     }
 
-    @Test
-    void testRecoveredSuccessorWaitsUntilTheOldAttemptIsResolved() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRecoveredSuccessorWaitsUntilTheOldAttemptIsResolved(boolean replacedBeforeGrace) throws IOException {
         SampleRepairLedger oldMaster = new SampleRepairLedger(edit -> { }, () -> true, () -> 7L);
         register(oldMaster, sample("c", INITIAL_SAMPLE));
         SampleRepairRecord oldClaim = claimNext(oldMaster);
@@ -308,9 +412,11 @@ class SampleRepairLedgerTest {
 
         SampleRepairRecord interrupted = recovered.nextInterrupted();
         Assertions.assertTrue(oldClaim.sameAttempt(interrupted));
+        recovered.reconcileInterrupted(interrupted, SourceStatus.CURRENT, 8L, 10L);
         recovered.refill(10);
         Assertions.assertNull(recovered.peekReady());
-        recovered.resolveInterrupted(interrupted);
+        recovered.reconcileInterrupted(interrupted, replacedBeforeGrace ? SourceStatus.REPLACED : SourceStatus.CURRENT,
+                8L, replacedBeforeGrace ? 11L : 10L + SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS);
 
         SampleRepairRecord successor = claimNext(recovered);
         Assertions.assertNotEquals(oldClaim.id, successor.id);

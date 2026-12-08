@@ -35,6 +35,12 @@ import java.util.Objects;
 final class SampleStatsRepair {
     private static final int SOURCE_CHECK_TIMEOUT_SECONDS = 5;
 
+    enum SourceStatus {
+        CURRENT,
+        REPLACED,
+        UNKNOWN
+    }
+
     @SerializedName("key")
     final StatisticsCacheKey key;
     @SerializedName("columnKey")
@@ -113,22 +119,28 @@ final class SampleStatsRepair {
                 && !StatisticsUtil.isUnsupportedType(column.getType());
     }
 
-    boolean sourceReplaced(TableIf table, int timeoutSeconds) {
+    SourceStatus checkSource(TableIf table, int timeoutSeconds) {
         if (!supports(table)) {
-            return true;
+            return SourceStatus.REPLACED;
         }
         OlapTable olapTable = (OlapTable) table;
         olapTable.readLock();
         try {
             if (!matchesColumn(olapTable)) {
-                return true;
+                return SourceStatus.REPLACED;
             }
         } finally {
             olapTable.readUnlock();
         }
         List<ResultRow> rows = StatisticsRepository.loadColStatsForRepair(
                 key.catalogId, key.dbId, key.tableId, key.idxId, key.colName, timeoutSeconds);
-        return rows.isEmpty() || (rows.size() == 1 && !matches(new ColStatsData(rows.get(0))));
+        if (rows.isEmpty()) {
+            return SourceStatus.REPLACED;
+        }
+        if (rows.size() != 1) {
+            return SourceStatus.UNKNOWN;
+        }
+        return matches(new ColStatsData(rows.get(0))) ? SourceStatus.CURRENT : SourceStatus.REPLACED;
     }
 
     boolean matches(ColStatsData current) {

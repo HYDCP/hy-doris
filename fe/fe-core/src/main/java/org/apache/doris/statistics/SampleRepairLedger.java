@@ -18,6 +18,7 @@
 package org.apache.doris.statistics;
 
 import org.apache.doris.statistics.SampleRepairRecord.State;
+import org.apache.doris.statistics.SampleStatsRepair.SourceStatus;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,12 +30,14 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Durable state and the bounded dispatch queue for automatic sample repairs. */
 final class SampleRepairLedger {
+    static final long RECONCILIATION_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
     private static final int MAX_ATTEMPTS = 3;
     private static final int MAX_READY = 1024;
     private static final Comparator<SampleRepairRecord> ORDER = Comparator
@@ -53,11 +56,15 @@ final class SampleRepairLedger {
     private final NavigableSet<SampleRepairRecord> activeAttempts = new TreeSet<>(BY_ID);
     private final NavigableSet<SampleRepairRecord> stopped = new TreeSet<>(BY_ID);
     private final Set<Long> interruptedAttempts = new HashSet<>();
+    // A local journal can restore an old process's claim without changing the epoch.
+    private final Set<Long> replayedAttempts = new HashSet<>();
+    private final Map<Long, Long> matchingSourceSince = new HashMap<>();
     private final Consumer<SampleRepairJournal> writer;
     private final BooleanSupplier enabledMaster;
     private final LongSupplier epoch;
     private final BooleanSupplier master;
     private long lastId;
+    private long recoveryEpoch = Long.MIN_VALUE;
     private SampleRepairRecord recoveryCursor;
     private SampleRepairRecord cleanupCursor;
 
@@ -158,7 +165,7 @@ final class SampleRepairLedger {
 
     boolean ownsClaim(SampleRepairRecord claim) {
         synchronized (stateLock) {
-            return master.getAsBoolean() && claim.ownerEpoch == epoch.getAsLong()
+            return master.getAsBoolean() && !isFromPreviousOwner(claim, epoch.getAsLong())
                     && claim.sameAttempt(running.get(claim.repair.columnKey))
                     && latest.get(claim.repair.columnKey) == running.get(claim.repair.columnKey);
         }
@@ -170,7 +177,8 @@ final class SampleRepairLedger {
                 return;
             }
             synchronized (stateLock) {
-                if (claim.ownerEpoch != epoch.getAsLong() || !claim.sameAttempt(running.get(claim.repair.columnKey))) {
+                if (isFromPreviousOwner(claim, epoch.getAsLong())
+                        || !claim.sameAttempt(running.get(claim.repair.columnKey))) {
                     return;
                 }
             }
@@ -211,7 +219,7 @@ final class SampleRepairLedger {
             }
             SampleRepairRecord next = recoveryCursor == null ? null : activeAttempts.higher(recoveryCursor);
             recoveryCursor = next == null ? activeAttempts.first() : next;
-            return isInterrupted(recoveryCursor) ? recoveryCursor : null;
+            return isInterrupted(recoveryCursor, epoch.getAsLong()) ? recoveryCursor : null;
         }
     }
 
@@ -223,22 +231,53 @@ final class SampleRepairLedger {
         }
     }
 
-    private boolean isInterrupted(SampleRepairRecord claim) {
-        return claim.ownerEpoch != epoch.getAsLong() || interruptedAttempts.contains(claim.id);
+    private boolean isInterrupted(SampleRepairRecord claim, long currentEpoch) {
+        return isFromPreviousOwner(claim, currentEpoch) || interruptedAttempts.contains(claim.id);
     }
 
-    void resolveInterrupted(SampleRepairRecord claim) {
+    private boolean isFromPreviousOwner(SampleRepairRecord claim, long currentEpoch) {
+        return claim.ownerEpoch != currentEpoch || replayedAttempts.contains(claim.id);
+    }
+
+    void reconcileInterrupted(SampleRepairRecord claim, SourceStatus source, long observedEpoch, long nowNanos) {
+        if (source == SourceStatus.UNKNOWN) {
+            return;
+        }
         synchronized (journalLock) {
             if (!enabledMaster.getAsBoolean()) {
                 return;
             }
+            SampleRepairRecord change;
             synchronized (stateLock) {
-                if (!isInterrupted(claim) || !claim.sameAttempt(running.get(claim.repair.columnKey))) {
+                long currentEpoch = epoch.getAsLong();
+                StatisticsCacheKey key = claim.repair.columnKey;
+                SampleRepairRecord active = running.get(key);
+                if (observedEpoch != currentEpoch || !isInterrupted(claim, currentEpoch)
+                        || !claim.sameAttempt(active)) {
                     return;
                 }
+                if (source == SourceStatus.REPLACED) {
+                    change = active.withState(State.INVALID);
+                } else if (!isFromPreviousOwner(active, currentEpoch)
+                        || !graceElapsed(active.id, currentEpoch, nowNanos)) {
+                    return;
+                } else {
+                    // A newer candidate takes precedence even if its source is not visible to this lookup yet.
+                    change = latest.get(key) == active ? retryOrExhaust(active) : active.withState(State.INVALID);
+                }
             }
-            persist(claim.withState(State.INVALID));
+            persist(change);
         }
+    }
+
+    private boolean graceElapsed(long id, long currentEpoch, long nowNanos) {
+        if (recoveryEpoch != currentEpoch) {
+            recoveryEpoch = currentEpoch;
+            matchingSourceSince.clear();
+        }
+        // An older INSERT may be committed before its replacement statistics become visible.
+        Long firstMatch = matchingSourceSince.putIfAbsent(id, nowNanos);
+        return firstMatch != null && nowNanos - firstMatch >= RECONCILIATION_INTERVAL_NANOS;
     }
 
     SampleRepairRecord nextStopped() {
@@ -272,31 +311,43 @@ final class SampleRepairLedger {
 
     private void persist(SampleRepairJournal journal) {
         writer.accept(journal);
-        replay(journal);
+        applyJournal(journal, false);
     }
 
     void replay(SampleRepairJournal journal) {
+        applyJournal(journal, true);
+    }
+
+    private void applyJournal(SampleRepairJournal journal, boolean fromReplay) {
         synchronized (stateLock) {
             for (SampleRepairRecord change : journal.records) {
-                apply(change);
+                apply(change, fromReplay);
             }
         }
     }
 
-    private void apply(SampleRepairRecord change) {
+    private void apply(SampleRepairRecord change, boolean fromReplay) {
         lastId = Math.max(lastId, change.id);
         StatisticsCacheKey key = change.repair.columnKey;
         SampleRepairRecord active = running.get(key);
         if (change.state == State.RUNNING) {
             if (active != null) {
                 activeAttempts.remove(active);
+                matchingSourceSince.remove(active.id);
+                interruptedAttempts.remove(active.id);
+                replayedAttempts.remove(active.id);
             }
             running.put(key, change);
             activeAttempts.add(change);
+            if (fromReplay) {
+                replayedAttempts.add(change.id);
+            }
         } else if (change.sameAttempt(active)) {
             running.remove(key);
             activeAttempts.remove(active);
             interruptedAttempts.remove(active.id);
+            replayedAttempts.remove(active.id);
+            matchingSourceSince.remove(active.id);
         }
 
         SampleRepairRecord previous = latest.get(key);

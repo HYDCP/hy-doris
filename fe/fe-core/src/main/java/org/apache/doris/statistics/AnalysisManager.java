@@ -71,6 +71,7 @@ import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
+import org.apache.doris.statistics.SampleStatsRepair.SourceStatus;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Frontend;
@@ -126,12 +127,11 @@ import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
     private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
-    private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
     private final SampleRepairLedger sampleRepairLedger = new SampleRepairLedger(
             event -> Env.getCurrentEnv().getEditLog().logSampleRepairJournal(event),
             () -> Env.getCurrentEnv().isMaster() && StatisticsUtil.enableAutoAnalyzeSampleRepair(),
             () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
-    private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS;
+    private long lastSampleRepairReconciliation = System.nanoTime() - SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS;
     private final ConcurrentMap<Long, Lock> statisticsPublishLocks = new MapMaker().weakValues().makeMap();
 
     Lock getStatisticsPublishLock(long tableId) {
@@ -152,32 +152,34 @@ public class AnalysisManager implements Writable {
 
     void reconcileInterruptedSampleRepair() {
         long now = System.nanoTime();
-        if (now - lastSampleRepairReconciliation < SAMPLE_REPAIR_RECONCILIATION_INTERVAL_NANOS
+        if (now - lastSampleRepairReconciliation < SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS
                 || !Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
             return;
         }
         lastSampleRepairReconciliation = now;
+        long observedEpoch = Env.getCurrentEnv().getEpoch();
         SampleRepairRecord interrupted = sampleRepairLedger.nextInterrupted();
-        if (interrupted != null && repairSourceReplaced(interrupted)) {
-            sampleRepairLedger.resolveInterrupted(interrupted);
+        if (interrupted != null) {
+            SourceStatus source = checkRepairSource(interrupted);
+            sampleRepairLedger.reconcileInterrupted(interrupted, source, observedEpoch, System.nanoTime());
         }
         SampleRepairRecord stopped = sampleRepairLedger.nextStopped();
-        if (stopped != null && repairSourceReplaced(stopped)) {
+        if (stopped != null && checkRepairSource(stopped) == SourceStatus.REPLACED) {
             sampleRepairLedger.forget(stopped);
         }
     }
 
-    private boolean repairSourceReplaced(SampleRepairRecord candidate) {
+    private SourceStatus checkRepairSource(SampleRepairRecord candidate) {
         StatisticsCacheKey key = candidate.repair.key;
         try {
             TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(key.catalogId))
                     .flatMap(catalog -> catalog.getDb(key.dbId))
                     .flatMap(db -> db.getTable(key.tableId))
                     .orElse(null);
-            return candidate.repair.sourceReplaced(table, SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS);
+            return candidate.repair.checkSource(table, SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS);
         } catch (RuntimeException e) {
             LOG.debug("Could not verify source statistics for repair {}", key, e);
-            return false;
+            return SourceStatus.UNKNOWN;
         }
     }
 
