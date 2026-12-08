@@ -17,23 +17,30 @@
 
 package org.apache.doris.statistics;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class AnalysisJobTest {
 
@@ -430,16 +438,11 @@ public class AnalysisJobTest {
     public void testDisablingRepairDuringScanPreventsPublication(@Mocked OlapAnalysisTask task) {
         AtomicBoolean enabled = new AtomicBoolean(true);
         AtomicInteger inserts = new AtomicInteger();
-        OlapTable table = new OlapTable();
+        mockRepairTable(1, 16, true, new OlapTable());
         new MockUp<StatisticsUtil>() {
             @Mock
             public boolean enableAutoAnalyzeSampleRepair() {
                 return enabled.get();
-            }
-
-            @Mock
-            public TableIf findTable(long catalogId, long dbId, long tableId) {
-                return table;
             }
         };
         new MockUp<AnalysisJob>() {
@@ -449,7 +452,7 @@ public class AnalysisJobTest {
                 return true;
             }
         };
-        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(16).build();
+        AnalysisInfo info = new AnalysisInfoBuilder().setDBId(1).setTblId(16).build();
         ColStatsData sample = new ColStatsData(new StatsId("sample", 0, 1, 16, -1, "a", null));
         info.sampleRepair = new SampleStatsRepair(sample, 1, 2, 3);
         task.info = info;
@@ -458,6 +461,94 @@ public class AnalysisJobTest {
         job.appendColumnStats(task, sample, false);
         Assertions.assertEquals(0, inserts.get());
         Assertions.assertTrue(job.buf.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMissingRepairTablePreventsPublicationAndRetry(boolean databaseExists) {
+        long tableId = 18;
+        long dbId = 20;
+        mockRepairTable(dbId, tableId, databaseExists, null);
+        AnalysisInfo info = new AnalysisInfoBuilder().setDBId(dbId).setTblId(tableId).build();
+        ColStatsData sample = new ColStatsData(new StatsId("sample", 0, dbId, tableId, -1, "a", null));
+        info.sampleRepair = new SampleStatsRepair(sample, 1, 2, 3);
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = info;
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return Assertions.fail("Missing sample repair table must prevent publication");
+            }
+        };
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(tableId)).thenReturn(new ReentrantLock());
+        job.analysisManager = manager;
+
+        job.appendColumnStats(task, sample, false);
+
+        Assertions.assertTrue(info.suppressSampleRepairRetry);
+        Assertions.assertTrue(job.buf.isEmpty());
+        Mockito.verify(manager).updateTaskStatus(Mockito.same(info), Mockito.eq(AnalysisState.FAILED),
+                Mockito.eq("Sample repair was superseded or disabled"), Mockito.anyLong());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testKilledRepairPreventsPublication(boolean killedDuringRevalidation) {
+        long tableId = 19;
+        long dbId = 20;
+        OlapTable table = new OlapTable();
+        mockRepairTable(dbId, tableId, true, table);
+        AnalysisInfo info = new AnalysisInfoBuilder().setDBId(dbId).setTblId(tableId).build();
+        ColStatsData sample = new ColStatsData(new StatsId("sample", 0, dbId, tableId, -1, "a", null));
+        info.sampleRepair = new SampleStatsRepair(sample, 1, 2, 3);
+        AtomicInteger revalidations = new AtomicInteger();
+        new MockUp<SampleStatsRepair>() {
+            @Mock
+            boolean isCurrent(TableIf actualTable, AnalysisManager manager) {
+                Assertions.assertSame(table, actualTable);
+                revalidations.incrementAndGet();
+                info.suppressSampleRepairRetry = true;
+                return true;
+            }
+        };
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = info;
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return Assertions.fail("Killed sample repair must prevent publication");
+            }
+        };
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(tableId)).thenReturn(new ReentrantLock() {
+            @Override
+            public void lock() {
+                super.lock();
+                if (!killedDuringRevalidation) {
+                    info.suppressSampleRepairRetry = true;
+                }
+            }
+        });
+        job.analysisManager = manager;
+
+        job.appendColumnStats(task, sample, false);
+
+        Assertions.assertEquals(killedDuringRevalidation ? 1 : 0, revalidations.get());
+        Assertions.assertTrue(job.buf.isEmpty());
+        Mockito.verify(manager, Mockito.never()).updateTaskStatus(
+                Mockito.any(), Mockito.any(), Mockito.anyString(), Mockito.anyLong());
+    }
+
+    private void mockRepairTable(long dbId, long tableId, boolean databaseExists, OlapTable table) {
+        Database database = Mockito.mock(Database.class);
+        Mockito.when(database.getTable(tableId)).thenReturn(Optional.ofNullable(table));
+        new MockUp<InternalCatalog>() {
+            @Mock
+            public Database getDbNullable(Invocation invocation, long actualDbId) {
+                return actualDbId == dbId ? (databaseExists ? database : null) : invocation.proceed(actualDbId);
+            }
+        };
     }
 
 }

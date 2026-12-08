@@ -41,6 +41,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.transport.TTransportException;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -60,7 +61,11 @@ public class StatisticsCache {
     private final ConcurrentMap<Long, CompletableFuture<Void>> followerUpdates = new ConcurrentHashMap<>();
     private final Semaphore asyncFollowerSlots = new Semaphore(ASYNC_FOLLOWER_UPDATE_LIMIT);
     private final ThreadPoolExecutor followerUpdateExecutor = ThreadPoolManager.newDaemonFixedThreadPool(
-            2, ASYNC_FOLLOWER_UPDATE_LIMIT, "Stats Follower Cache Update", false);
+            2, ASYNC_FOLLOWER_UPDATE_LIMIT, "Stats Follower Cache Update", false, (task, executor) -> {
+                // Run even after shutdown so the notification releases its slot and unblocks its successors.
+                LOG.warn("Running rejected statistics follower cache update in the submitting thread");
+                task.run();
+            });
 
     /**
      * Use a standalone thread pool to avoid interference between this and any other jdk function
@@ -292,7 +297,9 @@ public class StatisticsCache {
                 continue;
             }
             for (ColStatsData data : stats) {
-                sendStats(frontend, buildFollowerColumnStatsRequest(data));
+                if (!sendStats(frontend, buildFollowerColumnStatsRequest(data))) {
+                    break;
+                }
             }
         }
     }
@@ -373,20 +380,28 @@ public class StatisticsCache {
         }
     }
 
+    // Continue with later columns after a rejected update, but stop this batch on a broken connection.
     @VisibleForTesting
-    public void sendStats(Frontend frontend, TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
+    public boolean sendStats(Frontend frontend, TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
         TNetworkAddress address = new TNetworkAddress(frontend.getHost(), frontend.getRpcPort());
         FrontendService.Client client = null;
+        boolean connectionAvailable = true;
         try {
             client = ClientPool.frontendPool.borrowObject(address);
             client.updateStatsCache(updateFollowerStatsCacheRequest);
         } catch (Throwable t) {
+            connectionAvailable = client != null && !(t instanceof TTransportException);
             LOG.warn("Failed to sync stats to follower: {}", address, t);
         } finally {
             if (client != null) {
-                ClientPool.frontendPool.returnObject(address, client);
+                if (connectionAvailable) {
+                    ClientPool.frontendPool.returnObject(address, client);
+                } else {
+                    ClientPool.frontendPool.invalidateObject(address, client);
+                }
             }
         }
+        return connectionAvailable;
     }
 
     @VisibleForTesting

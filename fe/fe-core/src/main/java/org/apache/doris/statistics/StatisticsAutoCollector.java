@@ -178,8 +178,19 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 return true;
             }
             OlapTable olapTable = (OlapTable) table;
+            String indexName;
+            olapTable.readLock();
+            try {
+                indexName = olapTable.getIndexNameById(repair.indexId);
+            } finally {
+                olapTable.readUnlock();
+            }
+            if (indexName == null) {
+                LOG.info("Automatic sample repair skipped for missing index, {}", key);
+                return true;
+            }
             Set<Pair<String, String>> columns = new HashSet<>(
-                    Collections.singleton(Pair.of(olapTable.getIndexNameById(repair.indexId), key.colName)));
+                    Collections.singleton(Pair.of(indexName, key.colName)));
             AnalysisInfo job = createAnalyzeJobForTbl(table, columns, JobPriority.VERY_LOW, AnalysisMethod.FULL,
                     table.getRowCount(), manager.findTableStatsStatus(key.tableId),
                     StatisticsUtil.getOlapTableVersion(olapTable), AutoAnalyzeMode.FULL, false);

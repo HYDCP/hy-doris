@@ -19,6 +19,7 @@ package org.apache.doris.statistics;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -36,6 +37,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.locks.Lock;
@@ -164,12 +166,7 @@ public class AnalysisJob {
         if (killed) {
             return null;
         }
-        if (jobInfo.sampleRepair != null && !jobInfo.sampleRepair.isCurrent(jobInfo.getTable(), analysisManager)) {
-            jobInfo.suppressSampleRepairRetry = true;
-            for (BaseAnalysisTask task : queryFinished) {
-                analysisManager.updateTaskStatus(task.info, AnalysisState.FAILED,
-                        "Sample repair was superseded or disabled", System.currentTimeMillis());
-            }
+        if (jobInfo.sampleRepair != null && !canPublishSampleRepair()) {
             clearBuffer();
             return null;
         }
@@ -199,7 +196,7 @@ public class AnalysisJob {
         for (ColStatsData stats : pendingCacheUpdates) {
             cache.updateLocalColumnStats(stats);
         }
-        if (!killed) {
+        if (!killed && !isSampleRepairStopped()) {
             updateTaskState(AnalysisState.FINISHED, "");
             for (SampleStatsRepair repair : pendingSampleRepairs) {
                 Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
@@ -209,6 +206,33 @@ public class AnalysisJob {
         clearBuffer();
         return published.isEmpty() ? null
                 : cache.orderFollowerUpdate(jobInfo.tblId, () -> cache.sendColumnStatsToFollowers(published));
+    }
+
+    private boolean canPublishSampleRepair() {
+        if (isSampleRepairStopped()) {
+            return false;
+        }
+        TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(jobInfo.catalogId))
+                .flatMap(catalog -> catalog.getDb(jobInfo.dbId))
+                .flatMap(db -> db.getTable(jobInfo.tblId))
+                .orElse(null);
+        boolean current = jobInfo.sampleRepair.isCurrent(table, analysisManager);
+        // The repository query can run while KILL ANALYZE marks this repair as stopped.
+        if (isSampleRepairStopped()) {
+            return false;
+        }
+        if (!current) {
+            jobInfo.suppressSampleRepairRetry = true;
+            for (BaseAnalysisTask task : queryFinished) {
+                analysisManager.updateTaskStatus(task.info, AnalysisState.FAILED,
+                        "Sample repair was superseded or disabled", System.currentTimeMillis());
+            }
+        }
+        return current;
+    }
+
+    private boolean isSampleRepairStopped() {
+        return jobInfo.sampleRepair != null && jobInfo.suppressSampleRepairRetry;
     }
 
     private void clearBuffer() {
@@ -222,7 +246,7 @@ public class AnalysisJob {
     }
 
     protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
-        if (killed) {
+        if (killed || isSampleRepairStopped()) {
             return false;
         }
         if (LOG.isDebugEnabled()) {

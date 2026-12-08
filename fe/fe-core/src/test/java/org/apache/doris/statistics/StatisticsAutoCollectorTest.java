@@ -384,13 +384,18 @@ public class StatisticsAutoCollectorTest {
         };
         ColStatsData missing = new ColStatsData(new StatsId("missing", 0, 1, 18, -1, "missing", null));
         ColStatsData stale = new ColStatsData(new StatsId("stale", 0, 1, tableId, -1, "stale", null));
+        long droppedIndexId = 19;
+        ColStatsData droppedRollup = new ColStatsData(
+                new StatsId("droppedRollup", 0, 1, tableId, droppedIndexId, "rollup_col", null));
         collector.enqueueSampleRepair(new SampleStatsRepair(missing, 0, 0, 0));
         collector.enqueueSampleRepair(new SampleStatsRepair(stale, 0, 0, 0));
+        collector.enqueueSampleRepair(new SampleStatsRepair(droppedRollup, droppedIndexId, 0, 0));
         for (int i = 0; i < 101; i++) {
             String column = "c" + i;
             ColStatsData stats = new ColStatsData(new StatsId(column, 0, 1, tableId, -1, column, null));
             collector.enqueueSampleRepair(new SampleStatsRepair(stats, 0, 0, 0));
         }
+        Assertions.assertTrue(collector.tryRunSampleRepair());
         Assertions.assertTrue(collector.tryRunSampleRepair());
         Assertions.assertTrue(collector.tryRunSampleRepair());
         Assertions.assertTrue(dispatched.isEmpty());
@@ -404,5 +409,6 @@ public class StatisticsAutoCollectorTest {
         Assertions.assertEquals(103, dispatched.size());
         Assertions.assertEquals("c100", dispatched.get(100));
         Assertions.assertEquals(3, Collections.frequency(dispatched, "c0"));
+        Mockito.verify(table).getIndexNameById(droppedIndexId);
     }
 }
