@@ -46,8 +46,8 @@ public class RestoreReuseCapabilityHeartbeatTest {
         Assertions.assertEquals(1, HeartbeatMgr.restoreReuseCapabilityOf(ping));
     }
 
-    // A capability above the one of this build (a node of a later version) is reported as it is, and the frontend
-    // reports its own, which is the minimum that the reuse needs.
+    // The capability of a backend is kept as it is reported. The frontend reports 3 (the digest and the incremental
+    // append), while the minimum that a keep by the state token needs stays 1.
     @Test
     public void testCapability2IsReportedAndKept() {
         TBackendInfo backendInfo = new TBackendInfo();
@@ -55,10 +55,10 @@ public class RestoreReuseCapabilityHeartbeatTest {
         Assertions.assertEquals(2, HeartbeatMgr.restoreReuseCapabilityOf(backendInfo));
         TFrontendPingFrontendResult ping = new TFrontendPingFrontendResult();
         ping.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
-        // 1: the local source snapshot and the load of a kept partition by the snapshot task
-        Assertions.assertEquals(1, HeartbeatMgr.restoreReuseCapabilityOf(ping));
-        Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(3, HeartbeatMgr.restoreReuseCapabilityOf(ping));
+        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
 
         Backend be = new Backend(10001, "127.0.0.1", 9050);
         be.handleHbResponse(new BackendHbResponse(10001, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
