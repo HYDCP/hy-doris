@@ -173,7 +173,9 @@ public class AnalysisManagerTest {
         AnalysisInfo completedTask = new AnalysisInfoBuilder(completed).setTaskId(101).build();
         OlapAnalysisTask task = new OlapAnalysisTask();
         task.info = completedTask;
-        manager.registerSysJob(completed, Collections.singletonMap(completedTask.taskId, task));
+        Map<Long, BaseAnalysisTask> completedTasks = Collections.singletonMap(completedTask.taskId, task);
+        manager.constructJob(completed, completedTasks.values());
+        manager.registerSysJob(completed, completedTasks);
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
@@ -189,6 +191,7 @@ public class AnalysisManagerTest {
             executor.shutdownNow();
         }
         Assertions.assertFalse(completed.suppressSampleRepairRetry);
+        Assertions.assertFalse(task.job.killed);
 
         AnalysisInfo killed = new AnalysisInfoBuilder().setJobId(200).setState(AnalysisState.RUNNING)
                 .setJobType(JobType.SYSTEM).setScheduleType(ScheduleType.AUTOMATIC).build();
@@ -198,11 +201,13 @@ public class AnalysisManagerTest {
             @Override
             public void cancel() {
                 Assertions.assertFalse(Thread.holdsLock(tasks));
+                Assertions.assertTrue(job.killed);
                 manager.updateTaskStatus(killedTask, AnalysisState.FAILED, "cancelled", 2);
             }
         };
         cancellingTask.info = killedTask;
         tasks.put(killedTask.taskId, cancellingTask);
+        manager.constructJob(killed, tasks.values());
         manager.registerSysJob(killed, tasks);
         ConnectContext previous = ConnectContext.get();
         ConnectContext context = new ConnectContext();
@@ -221,6 +226,7 @@ public class AnalysisManagerTest {
         Assertions.assertEquals(AnalysisState.FAILED, killed.state);
         Assertions.assertEquals(AnalysisState.FAILED, killedTask.state);
         Assertions.assertTrue(killed.suppressSampleRepairRetry);
+        Assertions.assertTrue(cancellingTask.job.killed);
     }
 
     // test build sync job

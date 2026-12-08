@@ -39,6 +39,7 @@ import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -49,6 +50,8 @@ import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -277,22 +280,43 @@ public class StatisticsAutoCollectorTest {
         Mockito.verify(table, Mockito.times(3)).getAutoAnalyzeMode();
     }
 
-    @Test
-    public void testExplicitSampleChecksEligibilityBeforeEmptyTableCleanup() throws DdlException {
+    @ParameterizedTest
+    @EnumSource(value = AutoAnalyzeMode.class, names = {"DEFAULT", "SAMPLE"})
+    public void testSampleChecksEligibilityBeforeEmptyTableCleanup(AutoAnalyzeMode mode) throws DdlException {
         AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
         new MockUp<Env>() {
             @Mock
             public AnalysisManager getAnalysisManager() {
                 return manager;
             }
+
+            @Mock
+            public EditLog getEditLog() {
+                return editLog;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enablePartitionAnalyze() {
+                return false;
+            }
+
+            @Mock
+            public long getHugeTableLowerBoundSizeInBytes() {
+                return 0;
+            }
         };
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getId()).thenReturn(1L);
-        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.SAMPLE);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(mode);
+        Mockito.when(table.getRowCount()).thenReturn(0L);
+        Mockito.when(table.getRowCountForIndex(Mockito.anyLong(), Mockito.eq(true))).thenReturn(0L);
+        Set<Pair<String, String>> columns = Collections.singleton(Pair.of("t", "v"));
         TableStatsMeta tableMeta = new TableStatsMeta();
+        tableMeta.update(new AnalysisInfoBuilder().setJobColumns(columns).build(), null);
         Mockito.when(manager.findTableStatsStatus(1L)).thenReturn(tableMeta);
         StatisticsAutoCollector collector = new StatisticsAutoCollector();
-        Set<Pair<String, String>> columns = Sets.newHashSet(Pair.of("t", "v"));
 
         collector.processOneJob(table, columns, JobPriority.HIGH);
         Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
@@ -301,6 +325,15 @@ public class StatisticsAutoCollectorTest {
 
         Mockito.verify(table, Mockito.never()).getRowCount();
         Mockito.verify(manager, Mockito.never()).removeTableStats(1L);
+        Mockito.verify(editLog, Mockito.never()).logDeleteTableStats(Mockito.any());
+        Mockito.verify(manager, Mockito.never()).dropStats(table, null);
+
+        tableMeta.userInjected = false;
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Mockito.verify(manager).removeTableStats(1L);
+        Mockito.verify(editLog).logDeleteTableStats(Mockito.argThat(log -> log.id == 1L));
+        Mockito.verify(manager).dropStats(table, null);
     }
 
     @Test

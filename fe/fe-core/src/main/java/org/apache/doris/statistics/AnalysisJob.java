@@ -46,6 +46,9 @@ public class AnalysisJob {
 
     public static final Logger LOG = LogManager.getLogger(AnalysisJob.class);
 
+    // Keep task transitions and the stop flag independent of the monitor used for batch publication.
+    private final Object taskStateLock = new Object();
+
     protected Set<BaseAnalysisTask> queryingTask;
 
     protected Set<BaseAnalysisTask> queryFinished;
@@ -69,8 +72,8 @@ public class AnalysisJob {
         for (BaseAnalysisTask task : queryingTask) {
             task.job = this;
         }
-        this.queryingTask = Collections.synchronizedSet(new HashSet<>(queryingTask));
-        this.queryFinished = Collections.synchronizedSet(new HashSet<>());
+        this.queryingTask = new HashSet<>(queryingTask);
+        this.queryFinished = new HashSet<>();
         this.buf = new ArrayList<>();
         start = System.currentTimeMillis();
         this.jobInfo = jobInfo;
@@ -111,10 +114,14 @@ public class AnalysisJob {
     }
 
     private void finishTask(BaseAnalysisTask task, List<ColStatsData> statsData, BatchPublication publication) {
-        queryingTask.remove(task);
+        boolean allFinished;
+        synchronized (taskStateLock) {
+            queryingTask.remove(task);
+            queryFinished.add(task);
+            allFinished = queryingTask.isEmpty();
+        }
         buf.addAll(statsData);
-        queryFinished.add(task);
-        if (queryingTask.isEmpty()) {
+        if (allFinished) {
             try {
                 flushBuffer(publication);
             } finally {
@@ -137,28 +144,37 @@ public class AnalysisJob {
         }
     }
 
-    // CHECKSTYLE OFF
-    // fallthrough here is expected
     public void updateTaskState(AnalysisState state, String msg) {
-        long time = System.currentTimeMillis();
-        switch (state) {
-            case FAILED:
-                for (BaseAnalysisTask task : queryingTask) {
-                    analysisManager.updateTaskStatus(task.info, state, msg, time);
-                    task.cancel();
-                }
+        List<BaseAnalysisTask> pending = Collections.emptyList();
+        List<BaseAnalysisTask> finished;
+        synchronized (taskStateLock) {
+            if (state == AnalysisState.FAILED) {
                 killed = true;
-            case FINISHED:
-                for (BaseAnalysisTask task : queryFinished) {
-                    analysisManager.updateTaskStatus(task.info, state, msg, time);
-                }
-            default:
-                // DO NOTHING
+                pending = new ArrayList<>(queryingTask);
+            } else if (state != AnalysisState.FINISHED || killed) {
+                return;
+            }
+            finished = new ArrayList<>(queryFinished);
+        }
+        long time = System.currentTimeMillis();
+        for (BaseAnalysisTask task : pending) {
+            analysisManager.updateTaskStatus(task.info, state, msg, time);
+            task.cancel();
+        }
+        for (BaseAnalysisTask task : finished) {
+            analysisManager.updateTaskStatus(task.info, state, msg, time);
+        }
+    }
+
+    void markKilled() {
+        synchronized (taskStateLock) {
+            killed = true;
         }
     }
 
     void flushBuffer(BatchPublication publication) {
         if (killed) {
+            clearBuffer();
             return;
         }
         // Serialize replacement of a sampled result with other publications for this table.
@@ -173,6 +189,7 @@ public class AnalysisJob {
 
     private void publishBufferedStats(BatchPublication publication) {
         if (killed) {
+            clearBuffer();
             return;
         }
         if (jobInfo.sampleRepair != null && !canPublishSampleRepair()) {
@@ -214,9 +231,7 @@ public class AnalysisJob {
             }
             if (!killed && !isSampleRepairStopped()) {
                 updateTaskState(AnalysisState.FINISHED, "");
-                for (SampleStatsRepair repair : pendingSampleRepairs) {
-                    Env.getCurrentEnv().getStatisticsAutoCollector().enqueueSampleRepair(repair);
-                }
+                enqueuePendingSampleRepairs();
             }
             clearFinishedTasks();
         } finally {
@@ -225,7 +240,7 @@ public class AnalysisJob {
     }
 
     private boolean canPublishSampleRepair() {
-        if (isSampleRepairStopped()) {
+        if (killed || isSampleRepairStopped()) {
             return false;
         }
         TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(jobInfo.catalogId))
@@ -234,12 +249,12 @@ public class AnalysisJob {
                 .orElse(null);
         boolean current = jobInfo.sampleRepair.isCurrent(table, analysisManager);
         // The repository query can run while KILL ANALYZE marks this repair as stopped.
-        if (isSampleRepairStopped()) {
+        if (killed || isSampleRepairStopped()) {
             return false;
         }
         if (!current) {
             jobInfo.suppressSampleRepairRetry = true;
-            for (BaseAnalysisTask task : queryFinished) {
+            for (BaseAnalysisTask task : snapshotTasks(queryFinished)) {
                 analysisManager.updateTaskStatus(task.info, AnalysisState.FAILED,
                         "Sample repair was superseded or disabled", System.currentTimeMillis());
             }
@@ -251,10 +266,33 @@ public class AnalysisJob {
         return jobInfo.sampleRepair != null && jobInfo.suppressSampleRepairRetry;
     }
 
+    private void enqueuePendingSampleRepairs() {
+        if (pendingSampleRepairs.isEmpty()) {
+            return;
+        }
+        StatisticsAutoCollector collector = Env.getCurrentEnv().getStatisticsAutoCollector();
+        synchronized (taskStateLock) {
+            if (killed || isSampleRepairStopped()) {
+                return;
+            }
+            for (SampleStatsRepair repair : pendingSampleRepairs) {
+                collector.enqueueSampleRepair(repair);
+            }
+        }
+    }
+
+    private List<BaseAnalysisTask> snapshotTasks(Set<BaseAnalysisTask> tasks) {
+        synchronized (taskStateLock) {
+            return new ArrayList<>(tasks);
+        }
+    }
+
     private void clearFinishedTasks() {
         // The concurrent failure path still needs these tasks to record their FAILED state.
-        if (!killed) {
-            queryFinished.clear();
+        synchronized (taskStateLock) {
+            if (!killed) {
+                queryFinished.clear();
+            }
         }
     }
 
@@ -290,27 +328,25 @@ public class AnalysisJob {
     public void taskFailed(BaseAnalysisTask task, String reason) {
         try {
             updateTaskState(AnalysisState.FAILED, reason);
-            cancel();
         } finally {
             deregisterJob();
         }
     }
 
     public void cancel() {
-        for (BaseAnalysisTask task : queryingTask) {
+        for (BaseAnalysisTask task : snapshotTasks(queryingTask)) {
             task.cancel();
         }
     }
 
     public void deregisterJob() {
         analysisManager.removeJob(jobInfo.jobId);
-        for (BaseAnalysisTask task : queryingTask) {
-            task.info.jobColumns.clear();
-            if (task.info.partitionNames != null) {
-                task.info.partitionNames.clear();
-            }
+        List<BaseAnalysisTask> tasks;
+        synchronized (taskStateLock) {
+            tasks = new ArrayList<>(queryingTask);
+            tasks.addAll(queryFinished);
         }
-        for (BaseAnalysisTask task : queryFinished) {
+        for (BaseAnalysisTask task : tasks) {
             task.info.jobColumns.clear();
             if (task.info.partitionNames != null) {
                 task.info.partitionNames.clear();

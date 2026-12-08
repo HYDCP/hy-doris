@@ -275,7 +275,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
         TableStatsMeta tableStatsStatus = manager.findTableStatsStatus(table.getId());
         // The sample readiness check may remove statistics from an empty table.
-        if (mode == AutoAnalyzeMode.SAMPLE && (!table.autoAnalyzeEnabled()
+        if (isSampleAnalyze && (!table.autoAnalyzeEnabled()
                 || (tableStatsStatus != null && tableStatsStatus.userInjected))) {
             return;
         }

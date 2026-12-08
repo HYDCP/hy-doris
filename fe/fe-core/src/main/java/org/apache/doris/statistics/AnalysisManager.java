@@ -1008,10 +1008,12 @@ public class AnalysisManager implements Writable {
                 analysisJobIdToTaskMap.remove(jobId, tasks);
                 return;
             }
+            AnalysisJob activeJob = anyTask.job;
             job = analysisJobInfoMap.get(jobId);
             if (job == null) {
-                job = anyTask.job.getJobInfo();
+                job = activeJob.getJobInfo();
             }
+            activeJob.markKilled();
             markKilled(job);
             analysisJobIdToTaskMap.remove(jobId, tasks);
         }

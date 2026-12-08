@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.StatisticsUtil;
@@ -306,6 +307,136 @@ public class AnalysisJobTest {
     public void testCancelledBatchThatDidNotWriteIsNotPublished(@Mocked OlapAnalysisTask writingTask,
             @Mocked OlapAnalysisTask failingTask) {
         assertPublicationWithSiblingFailure(writingTask, failingTask, false);
+    }
+
+    @Test
+    public void testKilledOrdinaryBatchWaitingForPublicationLockDoesNotPublish() throws Exception {
+        long tableId = 26;
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).setJobType(AnalysisInfo.JobType.SYSTEM)
+                .setJobColumns(Collections.emptySet()).build();
+        info.sampleRepairAllowed = true;
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = info;
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        task.tbl = table;
+        ColStatsData sample = new ColStatsData(new ResultRow(Arrays.asList("sample", "0", "1",
+                String.valueOf(tableId), "-1", "a", null, "10", "0", "10", "1", "1", "40", "2026-01-01 00:00:00")));
+        SampleStatsRepair repair = new SampleStatsRepair(sample, 1, 2, 3);
+        AtomicInteger candidates = new AtomicInteger();
+        new MockUp<SampleStatsRepair>() {
+            @Mock
+            SampleStatsRepair forSample(ColStatsData stats, OlapTable olapTable) {
+                candidates.incrementAndGet();
+                return repair;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return true;
+            }
+        };
+        StatisticsCache cache = Mockito.mock(StatisticsCache.class);
+        StatisticsAutoCollector collector = Mockito.mock(StatisticsAutoCollector.class);
+        new MockUp<Env>() {
+            @Mock
+            public StatisticsCache getStatisticsCache() {
+                return cache;
+            }
+
+            @Mock
+            public StatisticsAutoCollector getStatisticsAutoCollector() {
+                return collector;
+            }
+        };
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return Assertions.fail("Killed ordinary batch must not start its INSERT");
+            }
+        };
+        CountDownLatch waitingForLock = new CountDownLatch(1);
+        ReentrantLock lock = new ReentrantLock() {
+            @Override
+            public void lock() {
+                waitingForLock.countDown();
+                super.lock();
+            }
+        };
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(tableId)).thenReturn(lock);
+        job.analysisManager = manager;
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Assertions.assertTrue(lock.tryLock());
+            Future<?> publication;
+            try {
+                publication = executor.submit(() -> job.appendColumnStats(task, sample, true));
+                Assertions.assertTrue(waitingForLock.await(10, TimeUnit.SECONDS));
+                Assertions.assertEquals(1, candidates.get());
+                executor.submit(job::markKilled).get(10, TimeUnit.SECONDS);
+            } finally {
+                lock.unlock();
+            }
+            publication.get(10, TimeUnit.SECONDS);
+            Assertions.assertTrue(job.buf.isEmpty());
+            Mockito.verifyNoInteractions(cache, collector);
+            Mockito.verify(manager, Mockito.never()).updateTaskStatus(
+                    Mockito.any(), Mockito.eq(AnalysisState.FINISHED), Mockito.anyString(), Mockito.anyLong());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testFailureNotifiesTaskSnapshotsWhenCallbacksCompleteOtherTasks() {
+        List<OlapAnalysisTask> tasks = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            OlapAnalysisTask task = new OlapAnalysisTask();
+            task.info = new AnalysisInfoBuilder().setTaskId(i).setJobColumns(Collections.emptySet()).build();
+            tasks.add(task);
+        }
+        AnalysisJob job = new AnalysisJob(new AnalysisInfoBuilder().build(), tasks);
+        job.taskDoneWithoutData(tasks.get(0));
+        job.taskDoneWithoutData(tasks.get(1));
+
+        AtomicBoolean completedDuringCancel = new AtomicBoolean();
+        new MockUp<BaseAnalysisTask>() {
+            @Mock
+            public void cancel(Invocation invocation) {
+                BaseAnalysisTask cancelling = invocation.getInvokedInstance();
+                if (completedDuringCancel.compareAndSet(false, true)) {
+                    BaseAnalysisTask completing = job.queryingTask.stream()
+                            .filter(task -> task != cancelling).findFirst().get();
+                    job.taskDoneWithoutData(completing);
+                }
+            }
+        };
+        AtomicBoolean completedDuringStatus = new AtomicBoolean();
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.doAnswer(invocation -> {
+            AnalysisInfo completed = invocation.getArgument(0);
+            if ((completed == tasks.get(0).info || completed == tasks.get(1).info)
+                    && completedDuringStatus.compareAndSet(false, true)) {
+                job.taskDoneWithoutData(job.queryingTask.iterator().next());
+            }
+            return null;
+        }).when(manager).updateTaskStatus(Mockito.any(), Mockito.eq(AnalysisState.FAILED),
+                Mockito.anyString(), Mockito.anyLong());
+        job.analysisManager = manager;
+
+        job.taskFailed(tasks.get(4), "column scan failed");
+
+        Assertions.assertTrue(completedDuringCancel.get());
+        Assertions.assertTrue(completedDuringStatus.get());
+        for (OlapAnalysisTask task : tasks) {
+            Mockito.verify(manager, Mockito.atLeastOnce()).updateTaskStatus(Mockito.same(task.info),
+                    Mockito.eq(AnalysisState.FAILED), Mockito.eq("column scan failed"), Mockito.anyLong());
+        }
+        Mockito.verify(manager, Mockito.never()).updateTaskStatus(
+                Mockito.any(), Mockito.eq(AnalysisState.FINISHED), Mockito.anyString(), Mockito.anyLong());
     }
 
     private void assertPublicationWithSiblingFailure(OlapAnalysisTask writingTask, OlapAnalysisTask failingTask,
