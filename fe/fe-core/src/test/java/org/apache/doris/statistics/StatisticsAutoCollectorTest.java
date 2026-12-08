@@ -344,8 +344,8 @@ public class StatisticsAutoCollectorTest {
         AtomicLong firstSeen = new AtomicLong(100L);
         AtomicBoolean enabled = new AtomicBoolean(true);
         StatisticsJobAppender appender = new StatisticsJobAppender(firstSeen::get);
-        SampleRepairLedger ledger = new SampleRepairLedger(journal -> {}, enabled::get, () -> 1L);
-        AnalysisManager manager = useLedger(ledger, appender);
+        SampleRepairQueue queue = new SampleRepairQueue(enabled::get, () -> 1L);
+        AnalysisManager manager = useQueue(queue, appender);
         OlapTable table = mockRepairTable(17);
         manager.highPriorityJobs.put(new TableName("internal", "db", "high"),
                 Collections.singleton(Pair.of("idx", "high")));
@@ -364,12 +364,8 @@ public class StatisticsAutoCollectorTest {
         firstSeen.set(200L);
         appender.doAppend(manager.lowPriorityJobs, Pair.of("idx", "newer"),
                 new TableName("internal", "db", "newer"), true);
-        ledger.replay(new SampleRepairJournal(Arrays.asList(
-                new SampleRepairRecord(repairFor("repair1", 17, 0), 1, 150, 0, 0,
-                        SampleRepairRecord.State.PENDING),
-                new SampleRepairRecord(repairFor("repair2", 17, 0), 2, 151, 0, 0,
-                        SampleRepairRecord.State.PENDING))));
-        ledger.refill(10);
+        queue.register(queue.stage(Arrays.asList(repairFor("repair1", 17, 0, 150),
+                repairFor("repair2", 17, 0, 151))));
         new MockUp<StatisticsUtil>() {
             @Mock
             public boolean canCollect() {
@@ -417,20 +413,21 @@ public class StatisticsAutoCollectorTest {
         enabled.set(false);
         nanoTime.addAndGet(TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes)));
         collector.collect();
-        Assertions.assertEquals("repair2", ledger.peekReady().repair.key.colName);
+        Assertions.assertNull(queue.peekReady());
+        Assertions.assertFalse(order.contains("repair2"));
 
         enabled.set(true);
         collector.collect();
         Assertions.assertEquals("repair2", order.get(order.size() - 1));
-        Assertions.assertNull(ledger.peekReady());
+        Assertions.assertNull(queue.peekReady());
     }
 
     @Test
     public void testRepairRetainsWideTableBacklogAndRetriesTransientFailure() {
         long tableId = 17;
         OlapTable table = mockRepairTable(tableId);
-        SampleRepairLedger ledger = new SampleRepairLedger(journal -> {}, () -> true, () -> 1L);
-        useLedger(ledger, new StatisticsJobAppender());
+        SampleRepairQueue queue = new SampleRepairQueue(() -> true, () -> 1L);
+        useQueue(queue, new StatisticsJobAppender());
         new MockUp<StatisticsUtil>() {
             @Mock
             public boolean enableAutoAnalyzeSampleRepair() {
@@ -469,14 +466,12 @@ public class StatisticsAutoCollectorTest {
         for (int i = 0; i < 101; i++) {
             repairs.add(repairFor("c" + i, tableId, 0));
         }
-        ledger.register(ledger.stage(repairs));
-        ledger.refill(128);
+        queue.register(queue.stage(repairs));
         collector.collect();
         collector.collect();
         Assertions.assertEquals(1, dispatched.size());
         for (int i = 0; i < 104; i++) {
             clock.addAndGet(TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes)));
-            ledger.refill(128);
             collector.collect();
         }
         Assertions.assertEquals(103, dispatched.size());
@@ -485,11 +480,11 @@ public class StatisticsAutoCollectorTest {
         Mockito.verify(table).getIndexNameById(droppedIndexId);
     }
 
-    private AnalysisManager useLedger(SampleRepairLedger ledger, StatisticsJobAppender appender) {
+    private AnalysisManager useQueue(SampleRepairQueue queue, StatisticsJobAppender appender) {
         AnalysisManager manager = new AnalysisManager() {
             @Override
-            SampleRepairLedger getSampleRepairLedger() {
-                return ledger;
+            SampleRepairQueue getSampleRepairQueue() {
+                return queue;
             }
         };
         new MockUp<Env>() {
@@ -528,7 +523,11 @@ public class StatisticsAutoCollectorTest {
     }
 
     private SampleStatsRepair repairFor(String column, long tableId, long indexId) {
+        return repairFor(column, tableId, indexId, System.currentTimeMillis());
+    }
+
+    private SampleStatsRepair repairFor(String column, long tableId, long indexId, long firstSeenMillis) {
         ColStatsData stats = new ColStatsData(new StatsId(column, 0, 1, tableId, indexId, column, null));
-        return new SampleStatsRepair(stats, indexId, 0, 0);
+        return new SampleStatsRepair(stats, indexId, 0, 0, firstSeenMillis);
     }
 }

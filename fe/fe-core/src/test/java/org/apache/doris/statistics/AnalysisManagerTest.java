@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
@@ -76,6 +77,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -134,6 +136,42 @@ public class AnalysisManagerTest {
         Assertions.assertEquals(job.state, AnalysisState.RUNNING);
         manager.updateTaskStatus(taskInfo2, AnalysisState.FINISHED, "", 0);
         Assertions.assertEquals(job.state, AnalysisState.FINISHED);
+    }
+
+    @Test
+    public void testPublishesRepairSourcesWhenPartitionFallbackReplacesJobInfo() {
+        AtomicInteger updates = new AtomicInteger();
+        Pair<String, String> sampled = Pair.of("base", "sampled");
+        Pair<String, String> unchanged = Pair.of("base", "unchanged");
+        AnalysisInfo original = new AnalysisInfoBuilder().setJobId(100).setJobType(JobType.SYSTEM)
+                .setState(AnalysisState.RUNNING).setAnalysisMethod(AnalysisMethod.FULL).build();
+        AnalysisInfo fallback = new AnalysisInfoBuilder(original).setAnalysisMethod(AnalysisMethod.SAMPLE).build();
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public void updateTableStats(AnalysisInfo job) {
+                Assertions.assertSame(fallback, job);
+                Assertions.assertEquals(Collections.singletonMap(sampled, "source"), job.sampleRepairSources);
+                Assertions.assertEquals(Collections.singleton(unchanged), job.sampleRepairUnchangedColumns);
+                updates.incrementAndGet();
+            }
+
+            @Override
+            public void logCreateAnalysisJob(AnalysisInfo job) {
+                replayCreateAnalysisJob(job);
+            }
+        };
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = new AnalysisInfoBuilder(original).setTaskId(101).build();
+        manager.constructJob(original, Collections.singletonList(task));
+        manager.registerSysJob(original, Collections.singletonMap(task.info.taskId, task));
+        manager.replayCreateAnalysisJob(fallback);
+
+        original.sampleRepairSources = Collections.singletonMap(sampled, "source");
+        original.sampleRepairUnchangedColumns = Collections.singleton(unchanged);
+        manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", 1);
+        Assertions.assertEquals(1, updates.get());
+        Assertions.assertNull(fallback.sampleRepairSources);
+        Assertions.assertNull(fallback.sampleRepairUnchangedColumns);
     }
 
     @Test
@@ -304,6 +342,103 @@ public class AnalysisManagerTest {
                 // times = 0;
             }
         };
+    }
+
+    @Test
+    public void testCancelledSyncAnalyzeDoesNotPublishFullPartitionSnapshot() throws Exception {
+        assertAbortedSyncAnalyzeDoesNotUpdateTableStats(false);
+    }
+
+    @Test
+    public void testInterruptedSyncAnalyzeDoesNotPublishFullPartitionSnapshot() throws Exception {
+        assertAbortedSyncAnalyzeDoesNotUpdateTableStats(true);
+    }
+
+    private void assertAbortedSyncAnalyzeDoesNotUpdateTableStats(boolean interrupt) throws Exception {
+        AnalyzeTblStmt stmt = Mockito.mock(AnalyzeTblStmt.class);
+        Mockito.when(stmt.isSync()).thenReturn(true);
+        AnalysisInfo jobInfo = new AnalysisInfoBuilder().setJobId(100).setJobType(JobType.MANUAL)
+                .setAnalysisMethod(AnalysisMethod.FULL).setAnalysisType(AnalysisType.FUNDAMENTALS)
+                .setPartitionNames(Collections.emptySet()).setEnablePartition(true)
+                .setJobColumns(new HashSet<>(ImmutableList.of(Pair.of("index", "c1"), Pair.of("index", "c2"))))
+                .setState(AnalysisState.PENDING).build();
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().parallelSyncAnalyzeTaskNum = 1;
+        CountDownLatch workerEntered = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        AtomicInteger workerExecutions = new AtomicInteger();
+        AtomicInteger statsUpdates = new AtomicInteger();
+        BaseAnalysisTask first = Mockito.mock(BaseAnalysisTask.class);
+        BaseAnalysisTask second = Mockito.mock(BaseAnalysisTask.class);
+        first.info = new AnalysisInfoBuilder(jobInfo).setColName("c1").setTaskId(101).build();
+        second.info = new AnalysisInfoBuilder(jobInfo).setColName("c2").setTaskId(102).build();
+        if (interrupt) {
+            Mockito.doThrow(new IllegalStateException("Cancel failed")).when(first).cancel();
+        }
+        for (BaseAnalysisTask task : ImmutableList.of(first, second)) {
+            Mockito.doAnswer(invocation -> {
+                workerExecutions.incrementAndGet();
+                workerEntered.countDown();
+                Assertions.assertTrue(releaseWorker.await(10, TimeUnit.SECONDS));
+                return null;
+            }).when(task).execute();
+        }
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt ignored) {
+                return jobInfo;
+            }
+
+            @Override
+            public void createTaskForEachColumns(AnalysisInfo info, Map<Long, BaseAnalysisTask> tasks, boolean isSync) {
+                tasks.put(101L, first);
+                tasks.put(102L, second);
+            }
+
+            @Override
+            public void updateTableStats(AnalysisInfo info) {
+                statsUpdates.incrementAndGet();
+            }
+        };
+
+        FutureTask<Void> execution = new FutureTask<>(() -> {
+            context.setThreadLocalInfo();
+            try {
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                        () -> manager.buildAndAssignJob(stmt));
+                if (interrupt) {
+                    Assertions.assertTrue(failure.getCause() instanceof InterruptedException);
+                    Assertions.assertTrue(Thread.currentThread().isInterrupted());
+                } else {
+                    Assertions.assertEquals("User Cancelled or Timeout.", failure.getMessage());
+                }
+                return null;
+            } finally {
+                Thread.interrupted();
+                ConnectContext.remove();
+            }
+        });
+        Thread requester = new Thread(execution, "sync-analyze-test");
+        requester.setDaemon(true);
+        requester.start();
+        try {
+            Assertions.assertTrue(workerEntered.await(10, TimeUnit.SECONDS));
+            if (interrupt) {
+                requester.interrupt();
+            } else {
+                manager.cancelSyncTask(context);
+                releaseWorker.countDown();
+            }
+            execution.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(0, statsUpdates.get());
+            Assertions.assertNotEquals(AnalysisState.FINISHED, jobInfo.state);
+            Assertions.assertEquals(1, workerExecutions.get());
+            Mockito.verify(first).cancel();
+            Mockito.verify(second).cancel();
+        } finally {
+            releaseWorker.countDown();
+            execution.cancel(true);
+        }
     }
 
     // test build async job

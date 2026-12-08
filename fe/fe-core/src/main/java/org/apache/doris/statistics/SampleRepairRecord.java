@@ -17,8 +17,6 @@
 
 package org.apache.doris.statistics;
 
-import com.google.gson.annotations.SerializedName;
-
 final class SampleRepairRecord {
     enum State {
         PENDING,
@@ -27,21 +25,14 @@ final class SampleRepairRecord {
         SUCCEEDED,
         INVALID,
         CANCELLED,
-        EXHAUSTED,
-        REMOVED
+        EXHAUSTED
     }
 
-    @SerializedName("repair")
     final SampleStatsRepair repair;
-    @SerializedName("id")
     final long id;
-    @SerializedName("firstSeenMillis")
     final long firstSeenMillis;
-    @SerializedName("attempts")
     final int attempts;
-    @SerializedName("ownerEpoch")
     final long ownerEpoch;
-    @SerializedName("state")
     final State state;
 
     SampleRepairRecord(SampleStatsRepair repair, long id, long firstSeenMillis, int attempts, long ownerEpoch,
@@ -64,9 +55,5 @@ final class SampleRepairRecord {
 
     boolean isPending() {
         return state == State.PENDING || state == State.RETRY_WAIT;
-    }
-
-    boolean sameAttempt(SampleRepairRecord other) {
-        return other != null && id == other.id && attempts == other.attempts && ownerEpoch == other.ownerEpoch;
     }
 }

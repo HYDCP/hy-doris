@@ -33,6 +33,7 @@ import org.mockito.Mockito;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 class SampleStatsRepairTest {
@@ -42,6 +43,7 @@ class SampleStatsRepairTest {
         MaterializedIndexMeta index = Mockito.mock(MaterializedIndexMeta.class);
         Column column = Mockito.mock(Column.class);
         Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.tryReadLock(0, TimeUnit.NANOSECONDS)).thenReturn(true);
         Mockito.when(table.getBaseIndexId()).thenReturn(44L);
         Mockito.when(table.getIndexMetaByIndexId(44L)).thenReturn(index);
         Mockito.when(index.getSchemaVersion()).thenReturn(5);
@@ -68,6 +70,8 @@ class SampleStatsRepairTest {
         rows.set(Collections.emptyList());
         Assertions.assertEquals(SourceStatus.REPLACED, repair.checkSource(table, 2));
         Assertions.assertEquals(SourceStatus.REPLACED, repair.checkSource(null, 2));
+        Mockito.when(table.tryReadLock(0, TimeUnit.NANOSECONDS)).thenReturn(false);
+        Assertions.assertEquals(SourceStatus.UNKNOWN, repair.checkSource(table, 2));
     }
 
     private ResultRow statRow(String ndv) {

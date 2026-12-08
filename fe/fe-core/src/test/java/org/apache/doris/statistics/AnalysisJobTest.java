@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.StatisticsUtil;
@@ -310,19 +311,47 @@ public class AnalysisJobTest {
     }
 
     @Test
-    public void testRegistersRepairAfterReleasingPublicationLock() {
+    public void testNoDataCompletionRetainsColumnProvenanceForSynchronousMetadata() {
+        AnalysisInfo info = new AnalysisInfoBuilder().setTblId(26).build();
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = new AnalysisInfoBuilder().setIndexId(-1L).setColName("a").build();
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.getBaseIndexId()).thenReturn(1L);
+        Mockito.when(table.getIndexNameById(1)).thenReturn("idx");
+        task.tbl = table;
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(26)).thenReturn(new ReentrantLock());
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
+        job.analysisManager = manager;
+
+        job.taskDoneWithoutData(task);
+
+        Mockito.verify(manager).updateTaskStatus(Mockito.same(task.info), Mockito.eq(AnalysisState.FINISHED),
+                Mockito.anyString(), Mockito.anyLong());
+        Mockito.verify(manager).removeJob(info.jobId);
+        Assertions.assertEquals(Collections.singleton(Pair.of("idx", "a")), info.sampleRepairUnchangedColumns);
+        Assertions.assertNull(info.sampleRepairSources);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRegistersRepairAfterReleasingPublicationLock(boolean killedDuringFollowerUpdate) throws Exception {
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(26).setJobType(AnalysisInfo.JobType.SYSTEM).build();
         info.sampleRepairAllowed = true;
         OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = info;
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.getIndexNameById(1)).thenReturn("idx");
         task.tbl = table;
         ColStatsData sample = new ColStatsData(new ResultRow(Arrays.asList("sample", "0", "1", "26", "-1", "a",
                 null, "10", "0", "10", "1", "1", "40", "2026-01-01 00:00:00")));
+        SampleStatsRepair repair = new SampleStatsRepair(sample, 1, 2, 3);
         new MockUp<SampleStatsRepair>() {
             @Mock
             SampleStatsRepair forSample(ColStatsData stats, OlapTable ignored) {
-                return new SampleStatsRepair(stats, 1, 2, 3);
+                return repair;
             }
         };
         new MockUp<StatisticsUtil>() {
@@ -330,17 +359,43 @@ public class AnalysisJobTest {
             public boolean enableAutoAnalyzeSampleRepair() {
                 return true;
             }
+
+            @Mock
+            public int getInsertMergeCount() {
+                return 1;
+            }
         };
-        StatisticsCache cache = Mockito.mock(StatisticsCache.class);
+        CountDownLatch sendingToFollower = new CountDownLatch(1);
+        CountDownLatch releaseFollower = new CountDownLatch(1);
+        AtomicInteger localUpdates = new AtomicInteger();
+        AtomicInteger followerUpdates = new AtomicInteger();
+        StatisticsCache cache = new StatisticsCache();
+        new MockUp<StatisticsCache>() {
+            @Mock
+            void updateLocalColumnStats(ColStatsData stats) {
+                Assertions.assertSame(sample, stats);
+                localUpdates.incrementAndGet();
+            }
+
+            @Mock
+            void sendColumnStatsToFollowers(List<ColStatsData> stats) throws InterruptedException {
+                Assertions.assertEquals(Collections.singletonList(sample), stats);
+                sendingToFollower.countDown();
+                Assertions.assertTrue(releaseFollower.await(10, TimeUnit.SECONDS));
+                followerUpdates.incrementAndGet();
+            }
+        };
         new MockUp<Env>() {
             @Mock
             public StatisticsCache getStatisticsCache() {
                 return cache;
             }
         };
-        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
+        AtomicInteger inserts = new AtomicInteger();
+        AnalysisJob job = new AnalysisJob(info, Arrays.asList(task, new OlapAnalysisTask())) {
             @Override
             protected boolean executeWithExceptionOnFail(StmtExecutor executor) {
+                inserts.incrementAndGet();
                 return true;
             }
 
@@ -349,23 +404,50 @@ public class AnalysisJobTest {
             }
         };
         ReentrantLock lock = new ReentrantLock();
-        List<SampleRepairJournal> edits = new ArrayList<>();
-        SampleRepairLedger ledger = new SampleRepairLedger(edit -> {
-            Assertions.assertFalse(lock.isHeldByCurrentThread());
-            Assertions.assertFalse(Thread.holdsLock(job));
-            edits.add(edit);
-        }, () -> true, () -> 1);
+        SampleRepairQueue queue = new SampleRepairQueue(() -> true, () -> 1);
+        new MockUp<SampleRepairQueue>() {
+            @Mock
+            void register(Invocation invocation, List<SampleRepairRecord> staged) {
+                Assertions.assertFalse(lock.isHeldByCurrentThread());
+                Assertions.assertFalse(Thread.holdsLock(job));
+                invocation.proceed(staged);
+            }
+        };
         AnalysisManager manager = Mockito.mock(AnalysisManager.class);
         Mockito.when(manager.getStatisticsPublishLock(26)).thenReturn(lock);
-        Mockito.when(manager.getSampleRepairLedger()).thenReturn(ledger);
+        Mockito.when(manager.getSampleRepairQueue()).thenReturn(queue);
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertEquals(repair.sourceSignature(), info.sampleRepairSources.get(Pair.of("idx", "a")));
+            return null;
+        }).when(manager).updateTaskStatus(Mockito.same(info), Mockito.eq(AnalysisState.FINISHED),
+                Mockito.anyString(), Mockito.anyLong());
         job.analysisManager = manager;
 
-        job.appendColumnStats(task, sample, true);
-
-        Assertions.assertEquals(1, edits.size());
-        ledger.refill(1);
-        Assertions.assertTrue(ledger.peekReady().repair.matches(sample));
-        Mockito.verify(cache).updateLocalColumnStats(sample);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> publication = executor.submit(() -> job.appendColumnStats(task, sample, true));
+            Assertions.assertTrue(sendingToFollower.await(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, inserts.get());
+            Assertions.assertEquals(1, localUpdates.get());
+            Assertions.assertNull(queue.peekReady());
+            Assertions.assertTrue(queue.isTracked(repair.columnKey));
+            if (killedDuringFollowerUpdate) {
+                executor.submit(job::markKilled).get(10, TimeUnit.SECONDS);
+                Assertions.assertNull(info.sampleRepairSources);
+            }
+            releaseFollower.countDown();
+            publication.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, followerUpdates.get());
+            if (killedDuringFollowerUpdate) {
+                Assertions.assertNull(queue.peekReady());
+                Assertions.assertFalse(queue.isTracked(repair.columnKey));
+            } else {
+                Assertions.assertTrue(queue.peekReady().repair.matches(sample));
+            }
+        } finally {
+            releaseFollower.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test
@@ -378,6 +460,7 @@ public class AnalysisJobTest {
         task.info = info;
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getType()).thenReturn(TableType.OLAP);
+        Mockito.when(table.getIndexNameById(1)).thenReturn("idx");
         task.tbl = table;
         ColStatsData sample = new ColStatsData(new ResultRow(Arrays.asList("sample", "0", "1",
                 String.valueOf(tableId), "-1", "a", null, "10", "0", "10", "1", "1", "40", "2026-01-01 00:00:00")));
@@ -436,8 +519,9 @@ public class AnalysisJobTest {
             }
             publication.get(10, TimeUnit.SECONDS);
             Assertions.assertTrue(job.buf.isEmpty());
+            Assertions.assertNull(info.sampleRepairSources);
             Mockito.verifyNoInteractions(cache);
-            Mockito.verify(manager, Mockito.never()).getSampleRepairLedger();
+            Mockito.verify(manager, Mockito.never()).getSampleRepairQueue();
             Mockito.verify(manager, Mockito.never()).updateTaskStatus(
                     Mockito.any(), Mockito.eq(AnalysisState.FINISHED), Mockito.anyString(), Mockito.anyLong());
         } finally {

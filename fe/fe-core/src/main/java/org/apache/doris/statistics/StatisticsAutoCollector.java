@@ -108,11 +108,11 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
                 job = getHighOrMidJob(manager);
                 if (job == null) {
-                    SampleRepairLedger ledger = manager.getSampleRepairLedger();
-                    SampleRepairRecord repair = peekRunnableRepair(ledger);
+                    SampleRepairQueue queue = manager.getSampleRepairQueue();
+                    SampleRepairRecord repair = peekRunnableRepair(queue);
                     job = getLowJob(manager, repair == null ? Long.MAX_VALUE : repair.firstSeenMillis);
                     if (job == null) {
-                        if (repair != null && tryRunSampleRepair(manager, ledger, repair)) {
+                        if (repair != null && tryRunSampleRepair(manager, queue, repair)) {
                             continue;
                         }
                         // A concurrently disabled or superseded candidate cannot block ordinary work.
@@ -140,12 +140,12 @@ public class StatisticsAutoCollector extends MasterDaemon {
         }
     }
 
-    private SampleRepairRecord peekRunnableRepair(SampleRepairLedger ledger) {
-        return nanoTime.getAsLong() - nextSampleRepairNanos < 0 ? null : ledger.peekReady();
+    private SampleRepairRecord peekRunnableRepair(SampleRepairQueue queue) {
+        return nanoTime.getAsLong() - nextSampleRepairNanos < 0 ? null : queue.peekReady();
     }
 
     @VisibleForTesting
-    boolean tryRunSampleRepair(AnalysisManager manager, SampleRepairLedger ledger, SampleRepairRecord queued) {
+    boolean tryRunSampleRepair(AnalysisManager manager, SampleRepairQueue queue, SampleRepairRecord queued) {
         SampleStatsRepair repair = queued.repair;
         StatisticsCacheKey key = repair.key;
         TableIf table;
@@ -154,7 +154,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         } catch (RuntimeException e) {
             // findTable throws when the catalog, database or table no longer exists.
             LOG.info("Automatic sample repair skipped for missing table, {}", key);
-            ledger.invalidate(queued);
+            queue.invalidate(queued);
             return true;
         }
         SampleRepairRecord claim = null;
@@ -165,7 +165,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
                     return false;
                 }
                 LOG.info("Automatic sample repair skipped because the source is superseded or disabled, {}", key);
-                ledger.invalidate(queued);
+                queue.invalidate(queued);
                 return true;
             }
             OlapTable olapTable = (OlapTable) table;
@@ -178,7 +178,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
             }
             if (indexName == null) {
                 LOG.info("Automatic sample repair skipped for missing index, {}", key);
-                ledger.invalidate(queued);
+                queue.invalidate(queued);
                 return true;
             }
             Set<Pair<String, String>> columns = new HashSet<>(
@@ -186,18 +186,18 @@ public class StatisticsAutoCollector extends MasterDaemon {
             job = createAnalyzeJobForTbl(table, columns, JobPriority.LOW, AnalysisMethod.FULL,
                     table.getRowCount(), manager.findTableStatsStatus(key.tableId),
                     StatisticsUtil.getOlapTableVersion(olapTable), AutoAnalyzeMode.FULL, false);
-            claim = ledger.claim(queued);
+            claim = queue.claim(queued);
             if (claim == null) {
                 return false;
             }
-            if (!ledger.ownsClaim(claim)) {
-                ledger.complete(claim, SampleRepairRecord.State.INVALID);
+            if (!queue.ownsClaim(claim)) {
+                queue.complete(claim, SampleRepairRecord.State.INVALID);
                 return false;
             }
             job.sampleRepair = repair;
             job.sampleRepairClaim = claim;
             if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                ledger.complete(claim, SampleRepairRecord.State.RETRY_WAIT);
+                queue.complete(claim, SampleRepairRecord.State.RETRY_WAIT);
                 return false;
             }
             // Full repairs share the automatic executor and at most one starts per collection interval.
@@ -207,7 +207,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         } catch (InterruptedException e) {
             // The executor may still be running this claim after the collector is interrupted.
             if (claim != null) {
-                ledger.markInterrupted(claim);
+                queue.markInterrupted(claim);
             }
             Thread.currentThread().interrupt();
             return false;
@@ -215,11 +215,11 @@ public class StatisticsAutoCollector extends MasterDaemon {
             LOG.warn("Automatic sample repair failed for {}", repair.key, e);
             deferNextRepair();
             if (claim == null) {
-                ledger.failValidation(queued);
+                queue.failValidation(queued);
             }
         }
         if (claim != null) {
-            ledger.complete(claim, repairOutcome(job));
+            queue.complete(claim, repairOutcome(job));
         }
         return true;
     }

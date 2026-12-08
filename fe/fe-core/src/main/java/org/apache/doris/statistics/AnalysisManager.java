@@ -127,45 +127,40 @@ import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
     private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
-    private final SampleRepairLedger sampleRepairLedger = new SampleRepairLedger(
-            event -> Env.getCurrentEnv().getEditLog().logSampleRepairJournal(event),
+    private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL = TimeUnit.MINUTES.toNanos(1);
+    private final SampleRepairQueue sampleRepairQueue = new SampleRepairQueue(
             () -> Env.getCurrentEnv().isMaster() && StatisticsUtil.enableAutoAnalyzeSampleRepair(),
             () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
-    private long lastSampleRepairReconciliation = System.nanoTime() - SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS;
+    private final SampleRepairRecovery sampleRepairRecovery = new SampleRepairRecovery();
+    private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL;
     private final ConcurrentMap<Long, Lock> statisticsPublishLocks = new MapMaker().weakValues().makeMap();
 
     Lock getStatisticsPublishLock(long tableId) {
         return statisticsPublishLocks.computeIfAbsent(tableId, id -> new ReentrantLock());
     }
 
-    SampleRepairLedger getSampleRepairLedger() {
-        return sampleRepairLedger;
+    SampleRepairQueue getSampleRepairQueue() {
+        return sampleRepairQueue;
     }
 
-    public void replaySampleRepairJournal(SampleRepairJournal journal) {
-        sampleRepairLedger.replay(journal);
-    }
-
-    public SampleRepairJournal snapshotSampleRepairs() {
-        return sampleRepairLedger.snapshot();
-    }
-
-    void reconcileInterruptedSampleRepair() {
+    void recoverSampleRepairs() {
+        if (!Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+            return;
+        }
+        long observedEpoch = Env.getCurrentEnv().getEpoch();
+        sampleRepairRecovery.recover(this, idToTblStats.values(), observedEpoch);
         long now = System.nanoTime();
-        if (now - lastSampleRepairReconciliation < SampleRepairLedger.RECONCILIATION_INTERVAL_NANOS
-                || !Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+        if (now - lastSampleRepairReconciliation < SAMPLE_REPAIR_RECONCILIATION_INTERVAL) {
             return;
         }
         lastSampleRepairReconciliation = now;
-        long observedEpoch = Env.getCurrentEnv().getEpoch();
-        SampleRepairRecord interrupted = sampleRepairLedger.nextInterrupted();
-        if (interrupted != null) {
-            SourceStatus source = checkRepairSource(interrupted);
-            sampleRepairLedger.reconcileInterrupted(interrupted, source, observedEpoch, System.nanoTime());
+        SampleRepairRecord interrupted = sampleRepairQueue.nextInterrupted();
+        if (interrupted != null && checkRepairSource(interrupted) == SourceStatus.REPLACED) {
+            sampleRepairQueue.resolveInterrupted(interrupted, observedEpoch);
         }
-        SampleRepairRecord stopped = sampleRepairLedger.nextStopped();
+        SampleRepairRecord stopped = sampleRepairQueue.nextStopped();
         if (stopped != null && checkRepairSource(stopped) == SourceStatus.REPLACED) {
-            sampleRepairLedger.forget(stopped);
+            sampleRepairQueue.forget(stopped);
         }
     }
 
@@ -585,10 +580,20 @@ public class AnalysisManager implements Writable {
                     job.markFailed();
                 } else {
                     job.markFinished();
+                    BaseAnalysisTask completedTask = tasks.get(info.taskId);
+                    if (completedTask != null && completedTask.job != null) {
+                        // Partition fallback can replace the history entry with another AnalysisInfo instance.
+                        AnalysisInfo liveJob = completedTask.job.getJobInfo();
+                        job.sampleRepairSources = liveJob.sampleRepairSources;
+                        job.sampleRepairUnchangedColumns = liveJob.sampleRepairUnchangedColumns;
+                    }
                     try {
                         updateTableStats(job);
                     } catch (Throwable e) {
                         LOG.warn("Failed to update Table statistics in job: {}", info.toString(), e);
+                    } finally {
+                        job.sampleRepairSources = null;
+                        job.sampleRepairUnchangedColumns = null;
                     }
                 }
                 logCreateAnalysisJob(job);
@@ -616,6 +621,7 @@ public class AnalysisManager implements Writable {
         if (jobInfo.partitionUpdateRows != null) {
             jobInfo.partitionUpdateRows.clear();
         }
+        jobInfo.sampleRepairUnchangedColumns = null;
     }
 
     @VisibleForTesting
@@ -1073,7 +1079,7 @@ public class AnalysisManager implements Writable {
             analysisJobIdToTaskMap.remove(jobId, tasks);
         }
         if (job.sampleRepairClaim != null) {
-            sampleRepairLedger.complete(job.sampleRepairClaim, SampleRepairRecord.State.CANCELLED);
+            sampleRepairQueue.complete(job.sampleRepairClaim, SampleRepairRecord.State.CANCELLED);
         }
         Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(job);
         // Cancellation can call updateTaskStatus again.
@@ -1161,7 +1167,7 @@ public class AnalysisManager implements Writable {
     }
 
     private static class SyncTaskCollection {
-        public volatile boolean cancelled;
+        private volatile boolean cancelled;
 
         public final Collection<BaseAnalysisTask> tasks;
 
@@ -1171,7 +1177,13 @@ public class AnalysisManager implements Writable {
 
         public void cancel() {
             cancelled = true;
-            tasks.forEach(BaseAnalysisTask::cancel);
+            for (BaseAnalysisTask task : tasks) {
+                try {
+                    task.cancel();
+                } catch (RuntimeException e) {
+                    LOG.warn("Failed to cancel sync analysis task {}", task, e);
+                }
+            }
         }
 
         public void execute(ThreadPoolExecutor executor) {
@@ -1182,8 +1194,6 @@ public class AnalysisManager implements Writable {
                 executor.submit(() -> {
                     try {
                         if (cancelled) {
-                            errorMessages.add("Query Timeout or user Cancelled."
-                                    + "Could set analyze_timeout to a bigger value.");
                             return;
                         }
                         try {
@@ -1200,13 +1210,18 @@ public class AnalysisManager implements Writable {
             }
             try {
                 countDownLatch.await();
-            } catch (InterruptedException t) {
-                LOG.warn("Thread got interrupted when waiting sync analyze task execution finished", t);
+            } catch (InterruptedException e) {
+                try {
+                    cancel();
+                } finally {
+                    Thread.currentThread().interrupt();
+                }
+                throw new RuntimeException("Interrupted while waiting for sync analyze tasks.", e);
+            }
+            if (cancelled) {
+                throw new RuntimeException("User Cancelled or Timeout.");
             }
             if (!colNames.isEmpty()) {
-                if (cancelled) {
-                    throw new RuntimeException("User Cancelled or Timeout.");
-                }
                 throw new RuntimeException("Failed to analyze following columns:[" + String.join(",", colNames)
                         + "] Reasons: " + String.join(",", errorMessages));
             }

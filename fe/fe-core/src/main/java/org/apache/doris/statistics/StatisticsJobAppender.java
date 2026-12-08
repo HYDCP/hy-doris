@@ -107,8 +107,7 @@ public class StatisticsJobAppender extends MasterDaemon {
             appendToLowJobs(manager.lowPriorityJobs, manager.veryLowPriorityJobs);
         }
         if (StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-            manager.getSampleRepairLedger().refill(TABLE_BATCH_SIZE);
-            manager.reconcileInterruptedSampleRepair();
+            manager.recoverSampleRepairs();
         }
     }
 

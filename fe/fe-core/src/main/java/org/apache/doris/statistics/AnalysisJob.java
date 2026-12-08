@@ -20,6 +20,7 @@ package org.apache.doris.statistics;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Pair;
 import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -35,8 +36,11 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -56,7 +60,7 @@ public class AnalysisJob {
     protected List<ColStatsData> buf;
 
     private final List<ColStatsData> pendingCacheUpdates = new ArrayList<>();
-    private final List<SampleStatsRepair> pendingSampleRepairs = new ArrayList<>();
+    private final Map<Pair<String, String>, SampleStatsRepair> pendingSampleRepairs = new LinkedHashMap<>();
 
     protected StmtExecutor stmtExecutor;
 
@@ -87,6 +91,9 @@ public class AnalysisJob {
     public void appendBuf(BaseAnalysisTask task, List<ColStatsData> statsData) {
         try (BatchPublication publication = new BatchPublication()) {
             synchronized (this) {
+                if (statsData.isEmpty()) {
+                    rememberUnchangedColumn(task);
+                }
                 finishTask(task, statsData, publication);
             }
         }
@@ -101,15 +108,50 @@ public class AnalysisJob {
                     LOG.info("Automatic sample missed all non-NULL values, job {}, table {}, index {}, column {}",
                             jobInfo.jobId, stats.statsId.tblId, stats.statsId.idxId, stats.statsId.colId);
                     if (jobInfo.sampleRepairAllowed && StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-                        SampleStatsRepair repair = SampleStatsRepair.forSample(stats, (OlapTable) task.tbl);
-                        // The index or column may have been dropped while the sample query was running.
-                        if (repair != null) {
-                            pendingSampleRepairs.add(repair);
-                        }
+                        addPendingSampleRepair(stats, (OlapTable) task.tbl);
                     }
                 }
                 finishTask(task, Collections.singletonList(stats), publication);
             }
+        }
+    }
+
+    private void addPendingSampleRepair(ColStatsData stats, OlapTable table) {
+        SampleStatsRepair repair = SampleStatsRepair.forSample(stats, table);
+        // The index or column may have been dropped while the sample query was running.
+        if (repair == null) {
+            return;
+        }
+        String indexName = findIndexName(table, repair.indexId);
+        if (indexName != null) {
+            pendingSampleRepairs.put(Pair.of(indexName, stats.statsId.colId), repair);
+        }
+    }
+
+    private void rememberUnchangedColumn(BaseAnalysisTask task) {
+        if (!SampleStatsRepair.supports(task.tbl)) {
+            return;
+        }
+        String indexName = findIndexName((OlapTable) task.tbl, task.info.indexId);
+        if (indexName == null) {
+            return;
+        }
+        synchronized (taskStateLock) {
+            if (!killed) {
+                if (jobInfo.sampleRepairUnchangedColumns == null) {
+                    jobInfo.sampleRepairUnchangedColumns = new HashSet<>();
+                }
+                jobInfo.sampleRepairUnchangedColumns.add(Pair.of(indexName, task.info.colName));
+            }
+        }
+    }
+
+    private static String findIndexName(OlapTable table, long indexId) {
+        table.readLock();
+        try {
+            return table.getIndexNameById(indexId == -1 ? table.getBaseIndexId() : indexId);
+        } finally {
+            table.readUnlock();
         }
     }
 
@@ -176,6 +218,8 @@ public class AnalysisJob {
     void markKilled() {
         synchronized (taskStateLock) {
             killed = true;
+            jobInfo.sampleRepairSources = null;
+            jobInfo.sampleRepairUnchangedColumns = null;
         }
     }
 
@@ -237,12 +281,31 @@ public class AnalysisJob {
                 cache.updateLocalColumnStats(stats);
             }
             if (!killed && !isSampleRepairStopped()) {
+                rememberCommittedSampleRepairs();
                 updateTaskState(AnalysisState.FINISHED, "");
                 stagePendingSampleRepairs(publication);
             }
             clearFinishedTasks();
         } finally {
             clearBuffer();
+        }
+    }
+
+    private void rememberCommittedSampleRepairs() {
+        if (pendingSampleRepairs.isEmpty()) {
+            return;
+        }
+        Map<Pair<String, String>, String> committed = new HashMap<>();
+        pendingSampleRepairs.forEach((key, repair) -> committed.put(key, repair.sourceSignature()));
+        synchronized (taskStateLock) {
+            if (killed) {
+                return;
+            }
+            if (jobInfo.sampleRepairSources == null) {
+                jobInfo.sampleRepairSources = committed;
+            } else {
+                jobInfo.sampleRepairSources.putAll(committed);
+            }
         }
     }
 
@@ -273,7 +336,7 @@ public class AnalysisJob {
     }
 
     private boolean ownsSampleRepairClaim() {
-        return jobInfo.sampleRepairClaim == null || analysisManager.getSampleRepairLedger()
+        return jobInfo.sampleRepairClaim == null || analysisManager.getSampleRepairQueue()
                 .ownsClaim(jobInfo.sampleRepairClaim);
     }
 
@@ -289,14 +352,15 @@ public class AnalysisJob {
             if (killed || isSampleRepairStopped()) {
                 return;
             }
-            SampleRepairLedger ledger = analysisManager.getSampleRepairLedger();
-            SampleRepairJournal staged = ledger.stage(pendingSampleRepairs);
+            SampleRepairQueue queue = analysisManager.getSampleRepairQueue();
+            List<SampleRepairRecord> staged = queue.stage(new ArrayList<>(pendingSampleRepairs.values()));
             publication.repairRegistration = () -> {
-                try {
-                    ledger.register(staged);
-                } catch (RuntimeException e) {
-                    ledger.discard(staged);
-                    LOG.warn("Failed to register sample repairs for analysis job {}", jobInfo.jobId, e);
+                synchronized (taskStateLock) {
+                    if (killed || isSampleRepairStopped()) {
+                        queue.discard(staged);
+                    } else {
+                        queue.register(staged);
+                    }
                 }
             };
         }
@@ -364,6 +428,11 @@ public class AnalysisJob {
         analysisManager.removeJob(jobInfo.jobId);
         List<BaseAnalysisTask> tasks;
         synchronized (taskStateLock) {
+            jobInfo.sampleRepairSources = null;
+            // A synchronous ANALYZE publishes its metadata after the tasks finish.
+            if (killed) {
+                jobInfo.sampleRepairUnchangedColumns = null;
+            }
             tasks = new ArrayList<>(queryingTask);
             tasks.addAll(queryFinished);
         }

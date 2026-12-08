@@ -103,7 +103,8 @@ public class ColStatsDataTest {
         AtomicInteger repositoryReads = new AtomicInteger();
         new MockUp<StatisticsRepository>() {
             @Mock
-            public List<ResultRow> loadColStats(long catalogId, long dbId, long tableId, long indexId, String colName) {
+            public List<ResultRow> loadColStatsForRepair(long catalogId, long dbId, long tableId, long indexId,
+                    String colName, int timeoutSeconds) {
                 Assertions.assertFalse(locked.get());
                 Assertions.assertEquals(4, indexId);
                 repositoryReads.incrementAndGet();

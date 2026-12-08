@@ -82,21 +82,13 @@ public class StatisticsJobAppenderTest {
     }
 
     @Test
-    public void testRepairRefillOnlyRunsWhenEnabled() {
+    public void testRepairRecoveryOnlyRunsWhenEnabled() {
         AtomicBoolean enabled = new AtomicBoolean(false);
-        AtomicInteger reconciliations = new AtomicInteger();
-        SampleRepairLedger ledger = new SampleRepairLedger(journal -> {}, () -> true, () -> 1L);
-        ColStatsData stats = new ColStatsData(new StatsId("stats", 0, 1, 2, -1, "col", null));
-        ledger.register(ledger.stage(Collections.singletonList(new SampleStatsRepair(stats, 3, 4, 5))));
+        AtomicInteger recoveries = new AtomicInteger();
         AnalysisManager manager = new AnalysisManager() {
             @Override
-            SampleRepairLedger getSampleRepairLedger() {
-                return ledger;
-            }
-
-            @Override
-            void reconcileInterruptedSampleRepair() {
-                reconciliations.incrementAndGet();
+            void recoverSampleRepairs() {
+                recoveries.incrementAndGet();
             }
         };
         new MockUp<Env>() {
@@ -118,12 +110,10 @@ public class StatisticsJobAppenderTest {
         };
         StatisticsJobAppender appender = new StatisticsJobAppender();
         appender.appendJobs();
-        Assertions.assertNull(ledger.peekReady());
-        Assertions.assertEquals(0, reconciliations.get());
+        Assertions.assertEquals(0, recoveries.get());
         enabled.set(true);
         appender.appendJobs();
-        Assertions.assertEquals("col", ledger.peekReady().repair.key.colName);
-        Assertions.assertEquals(1, reconciliations.get());
+        Assertions.assertEquals(1, recoveries.get());
     }
 
     @Test

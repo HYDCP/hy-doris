@@ -62,6 +62,10 @@ public class ColStatsMeta {
     @SerializedName("fullPartitionSnapshot")
     public volatile boolean fullPartitionSnapshot;
 
+    // Identifies an anomalous automatic sample in the existing column statistics row.
+    @SerializedName("sampleRepairSource")
+    volatile String sampleRepairSource;
+
     public ColStatsMeta(long updatedTime, AnalysisMethod analysisMethod, AnalysisType analysisType,
                         JobType jobType, long queriedTimes, long rowCount, long updatedRows,
                         long tableVersion, Map<Long, Long> partitionUpdateRows) {
