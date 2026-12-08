@@ -23,9 +23,12 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -43,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.locks.Lock;
 
 /**
  * All the logic that interacts with internal statistics table should be placed here.
@@ -373,26 +377,37 @@ public class StatisticsRepository {
         params.put("dataSize", String.valueOf(columnStatistic.dataSize));
 
         if (partitionIds.isEmpty()) {
-            // update table granularity statistics
             params.put("partId", "NULL");
-            StatisticsUtil.execUpdate(INSERT_INTO_COLUMN_STATISTICS_FOR_ALTER, params);
-            ColStatsData data = new ColStatsData(constructId(objects.table.getId(), indexId, colName),
-                    objects.catalog.getId(), objects.db.getId(), objects.table.getId(), indexId, colName,
-                    null, columnStatistic);
-            Env.getCurrentEnv().getStatisticsCache().syncColStats(data);
-            AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
-                    .setTblUpdateTime(objects.table.getUpdateTime())
-                    .setColName("")
-                    .setRowCount((long) Double.parseDouble(rowCount))
-                    .setJobColumns(Sets.newHashSet())
-                    .setUserInject(true)
-                    .setJobType(AnalysisInfo.JobType.MANUAL)
-                    .build();
-            if (objects.table instanceof OlapTable) {
-                indexId = indexId == -1 ? ((OlapTable) objects.table).getBaseIndexId() : indexId;
-                mockedJobInfo.addIndexRowCount(indexId, (long) Double.parseDouble(rowCount));
+            AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
+            Lock publishLock = manager.getStatisticsPublishLock(objects.table.getId());
+            Runnable followerUpdate;
+            publishLock.lock();
+            try {
+                StatisticsUtil.execUpdate(INSERT_INTO_COLUMN_STATISTICS_FOR_ALTER, params);
+                ColStatsData data = new ColStatsData(constructId(objects.table.getId(), indexId, colName),
+                        objects.catalog.getId(), objects.db.getId(), objects.table.getId(), indexId, colName,
+                        null, columnStatistic);
+                StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
+                cache.updateLocalColumnStats(data);
+                AnalysisInfo mockedJobInfo = new AnalysisInfoBuilder()
+                        .setTblUpdateTime(objects.table.getUpdateTime())
+                        .setColName("")
+                        .setRowCount((long) Double.parseDouble(rowCount))
+                        .setJobColumns(Sets.newHashSet())
+                        .setUserInject(true)
+                        .setJobType(AnalysisInfo.JobType.MANUAL)
+                        .build();
+                if (objects.table instanceof OlapTable) {
+                    indexId = indexId == -1 ? ((OlapTable) objects.table).getBaseIndexId() : indexId;
+                    mockedJobInfo.addIndexRowCount(indexId, (long) Double.parseDouble(rowCount));
+                }
+                manager.updateTableStatsForAlterStats(mockedJobInfo, objects.table);
+                followerUpdate = cache.orderFollowerUpdate(objects.table.getId(),
+                        () -> cache.sendColumnStatsToFollowers(Collections.singletonList(data)));
+            } finally {
+                publishLock.unlock();
             }
-            Env.getCurrentEnv().getAnalysisManager().updateTableStatsForAlterStats(mockedJobInfo, objects.table);
+            followerUpdate.run();
         } else {
             // update partition granularity statistics
             for (Long partitionId : partitionIds) {
@@ -419,12 +434,32 @@ public class StatisticsRepository {
     }
 
     public static List<ResultRow> loadColStats(long ctlId, long dbId, long tableId, long idxId, String colName) {
+        return StatisticsUtil.execStatisticQuery(colStatsQuery(ctlId, dbId, tableId, idxId, colName));
+    }
+
+    static List<ResultRow> loadColStatsForRepair(long ctlId, long dbId, long tableId, long idxId, String colName,
+            int timeoutSeconds) {
+        try (AutoCloseConnectContext context = StatisticsUtil.buildConnectContext(false)) {
+            context.connectContext.getSessionVariable().setQueryTimeoutS(timeoutSeconds);
+            if (Config.isCloudMode()) {
+                try {
+                    context.connectContext.getCloudCluster();
+                } catch (ComputeGroupException e) {
+                    // An unavailable compute group is a failed lookup, not a missing statistics row.
+                    throw new IllegalStateException("Could not select a compute group for sample repair", e);
+                }
+            }
+            return new StmtExecutor(context.connectContext, colStatsQuery(ctlId, dbId, tableId, idxId, colName))
+                    .executeInternalQuery();
+        }
+    }
+
+    private static String colStatsQuery(long ctlId, long dbId, long tableId, long idxId, String colName) {
         Map<String, String> params = new HashMap<>();
         String id = constructId(tableId, idxId, colName);
         params.put("id", StatisticsUtil.escapeSQL(id));
         generateCtlDbIdParams(ctlId, dbId, params);
-        return StatisticsUtil.execStatisticQuery(new StringSubstitutor(params)
-                .replace(FETCH_COLUMN_STATISTIC_TEMPLATE));
+        return new StringSubstitutor(params).replace(FETCH_COLUMN_STATISTIC_TEMPLATE);
     }
 
     public static List<ResultRow> loadPartitionColumnStats(long ctlId, long dbId, long tableId, long idxId,

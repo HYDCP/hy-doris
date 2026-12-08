@@ -26,6 +26,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
@@ -40,6 +41,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -48,20 +50,29 @@ import java.util.StringJoiner;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 public class StatisticsAutoCollector extends MasterDaemon {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsAutoCollector.class);
-
     protected final AnalysisTaskExecutor analysisTaskExecutor;
+    private final LongSupplier nanoTime;
+    private long nextSampleRepairNanos;
     // Waited flag. Wait once when FE started for TabletStatMgr has received BE report at least once.
     // This couldn't guarantee getRowCount will return up-to-date value,
     // but could reduce the chance to get wrong row count. e.g. 0 after FE restart.
     private boolean waited = false;
 
     public StatisticsAutoCollector() {
+        this(System::nanoTime);
+    }
+
+    @VisibleForTesting
+    StatisticsAutoCollector(LongSupplier nanoTime) {
         super("Automatic Analyzer", TimeUnit.MINUTES.toMillis(Config.auto_check_statistics_in_minutes));
+        this.nanoTime = nanoTime;
+        nextSampleRepairNanos = nanoTime.getAsLong();
         this.analysisTaskExecutor = new AnalysisTaskExecutor(Config.auto_analyze_simultaneously_running_task_num,
                 StatisticConstants.TASK_QUEUE_CAP, "Auto Analysis Job Executor");
     }
@@ -92,9 +103,26 @@ public class StatisticsAutoCollector extends MasterDaemon {
 
     protected void collect() {
         while (StatisticsUtil.canCollect()) {
-            Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job = getJob();
+            Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job;
+            if (StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
+                job = getHighOrMidJob(manager);
+                if (job == null) {
+                    SampleRepairQueue queue = manager.getSampleRepairQueue();
+                    SampleRepairRecord repair = peekRunnableRepair(queue);
+                    job = getLowJob(manager, repair == null ? Long.MAX_VALUE : repair.firstSeenMillis);
+                    if (job == null) {
+                        if (repair != null && tryRunSampleRepair(manager, queue, repair)) {
+                            continue;
+                        }
+                        // A concurrently disabled or superseded candidate cannot block ordinary work.
+                        job = getJob();
+                    }
+                }
+            } else {
+                job = getJob();
+            }
             if (job == null) {
-                // No more job to process, break and sleep.
                 LOG.info("No auto analyze jobs to process.");
                 break;
             }
@@ -112,22 +140,130 @@ public class StatisticsAutoCollector extends MasterDaemon {
         }
     }
 
+    private SampleRepairRecord peekRunnableRepair(SampleRepairQueue queue) {
+        return nanoTime.getAsLong() - nextSampleRepairNanos < 0 ? null : queue.peekReady();
+    }
+
+    @VisibleForTesting
+    boolean tryRunSampleRepair(AnalysisManager manager, SampleRepairQueue queue, SampleRepairRecord queued) {
+        SampleStatsRepair repair = queued.repair;
+        StatisticsCacheKey key = repair.key;
+        TableIf table;
+        try {
+            table = StatisticsUtil.findTable(key.catalogId, key.dbId, key.tableId);
+        } catch (RuntimeException e) {
+            // findTable throws when the catalog, database or table no longer exists.
+            LOG.info("Automatic sample repair skipped for missing table, {}", key);
+            queue.invalidate(queued);
+            return true;
+        }
+        SampleRepairRecord claim = null;
+        AnalysisInfo job = null;
+        try {
+            if (!repair.isCurrent(table, manager)) {
+                if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                    return false;
+                }
+                LOG.info("Automatic sample repair skipped because the source is superseded or disabled, {}", key);
+                queue.invalidate(queued);
+                return true;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            String indexName;
+            olapTable.readLock();
+            try {
+                indexName = olapTable.getIndexNameById(repair.indexId);
+            } finally {
+                olapTable.readUnlock();
+            }
+            if (indexName == null) {
+                LOG.info("Automatic sample repair skipped for missing index, {}", key);
+                queue.invalidate(queued);
+                return true;
+            }
+            Set<Pair<String, String>> columns = new HashSet<>(
+                    Collections.singleton(Pair.of(indexName, key.colName)));
+            job = createAnalyzeJobForTbl(table, columns, JobPriority.LOW, AnalysisMethod.FULL,
+                    table.getRowCount(), manager.findTableStatsStatus(key.tableId),
+                    StatisticsUtil.getOlapTableVersion(olapTable), AutoAnalyzeMode.FULL, false);
+            claim = queue.claim(queued);
+            if (claim == null) {
+                return false;
+            }
+            if (!queue.ownsClaim(claim)) {
+                queue.complete(claim, SampleRepairRecord.State.INVALID);
+                return false;
+            }
+            job.sampleRepair = repair;
+            job.sampleRepairClaim = claim;
+            if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+                queue.complete(claim, SampleRepairRecord.State.RETRY_WAIT);
+                return false;
+            }
+            // Full repairs share the automatic executor and at most one starts per collection interval.
+            deferNextRepair();
+            LOG.info("Starting automatic sample repair, job {}, {}", job.jobId, key);
+            executeSystemAnalysisJob(job);
+        } catch (InterruptedException e) {
+            // The executor may still be running this claim after the collector is interrupted.
+            if (claim != null) {
+                queue.markInterrupted(claim);
+            }
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            LOG.warn("Automatic sample repair failed for {}", repair.key, e);
+            deferNextRepair();
+            if (claim == null) {
+                queue.failValidation(queued);
+            }
+        }
+        if (claim != null) {
+            queue.complete(claim, repairOutcome(job));
+        }
+        return true;
+    }
+
+    private SampleRepairRecord.State repairOutcome(AnalysisInfo job) {
+        if (job.sampleRepairCancelled) {
+            return SampleRepairRecord.State.CANCELLED;
+        }
+        if (job.state == AnalysisState.FINISHED) {
+            return SampleRepairRecord.State.SUCCEEDED;
+        }
+        return job.suppressSampleRepairRetry && StatisticsUtil.enableAutoAnalyzeSampleRepair()
+                ? SampleRepairRecord.State.INVALID : SampleRepairRecord.State.RETRY_WAIT;
+    }
+
+    private void deferNextRepair() {
+        nextSampleRepairNanos = nanoTime.getAsLong()
+                + TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes));
+    }
+
     protected Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getJob() {
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
+        Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> job = getHighOrMidJob(manager);
+        if (job != null) {
+            return job;
+        }
+        job = getLowJob(manager, Long.MAX_VALUE);
+        return job != null ? job : fetchJobFromMap(manager.veryLowPriorityJobs)
+                .map(entry -> Pair.of(entry, JobPriority.VERY_LOW)).orElse(null);
+    }
+
+    private Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getHighOrMidJob(AnalysisManager manager) {
         Optional<Entry<TableName, Set<Pair<String, String>>>> job = fetchJobFromMap(manager.highPriorityJobs);
         if (job.isPresent()) {
             return Pair.of(job.get(), JobPriority.HIGH);
         }
-        job = fetchJobFromMap(manager.midPriorityJobs);
-        if (job.isPresent()) {
-            return Pair.of(job.get(), JobPriority.MID);
-        }
-        job = fetchJobFromMap(manager.lowPriorityJobs);
-        if (job.isPresent()) {
-            return Pair.of(job.get(), JobPriority.LOW);
-        }
-        job = fetchJobFromMap(manager.veryLowPriorityJobs);
-        return job.map(tableNameSetEntry -> Pair.of(tableNameSetEntry, JobPriority.VERY_LOW)).orElse(null);
+        return fetchJobFromMap(manager.midPriorityJobs).map(entry -> Pair.of(entry, JobPriority.MID)).orElse(null);
+    }
+
+    private Pair<Entry<TableName, Set<Pair<String, String>>>, JobPriority> getLowJob(
+            AnalysisManager manager, long latestMillis) {
+        Entry<TableName, Set<Pair<String, String>>> entry = Env.getServingEnv().getStatisticsJobAppender()
+                .pollLowJob(manager.lowPriorityJobs, latestMillis);
+        return entry == null ? null : Pair.of(entry, JobPriority.LOW);
     }
 
     protected Optional<Map.Entry<TableName, Set<Pair<String, String>>>> fetchJobFromMap(
@@ -139,17 +275,29 @@ public class StatisticsAutoCollector extends MasterDaemon {
         }
     }
 
-    protected void processOneJob(TableIf table, Set<Pair<String, String>> columns, JobPriority priority) {
-        AnalysisMethod analysisMethod = (StatisticsUtil.getHugeTableLowerBoundSizeInBytes() == 0
-                || table.getDataSize(true) >= StatisticsUtil.getHugeTableLowerBoundSizeInBytes())
-                ? AnalysisMethod.SAMPLE : AnalysisMethod.FULL;
-        if (StatisticsUtil.enablePartitionAnalyze() && table.isPartitionedTable()) {
+    protected void processOneJob(TableIf table, Set<Pair<String, String>> columns, JobPriority priority)
+            throws DdlException {
+        AutoAnalyzeMode mode = StatisticsUtil.getAutoAnalyzeMode(table);
+        boolean enablePartition = mode != AutoAnalyzeMode.SAMPLE && StatisticsUtil.enablePartitionAnalyze();
+        AnalysisMethod analysisMethod;
+        if (mode == AutoAnalyzeMode.SAMPLE) {
+            analysisMethod = AnalysisMethod.SAMPLE;
+        } else if (mode == AutoAnalyzeMode.FULL || (enablePartition && table.isPartitionedTable())) {
             analysisMethod = AnalysisMethod.FULL;
+        } else {
+            long hugeTableSize = StatisticsUtil.getHugeTableLowerBoundSizeInBytes();
+            analysisMethod = hugeTableSize == 0 || table.getDataSize(true) >= hugeTableSize
+                    ? AnalysisMethod.SAMPLE : AnalysisMethod.FULL;
         }
         boolean isSampleAnalyze = analysisMethod.equals(AnalysisMethod.SAMPLE);
         OlapTable olapTable = table instanceof OlapTable ? (OlapTable) table : null;
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
         TableStatsMeta tableStatsStatus = manager.findTableStatsStatus(table.getId());
+        // The sample readiness check may remove statistics from an empty table.
+        if (isSampleAnalyze && (!table.autoAnalyzeEnabled()
+                || (tableStatsStatus != null && tableStatsStatus.userInjected))) {
+            return;
+        }
         long rowCount = table.getRowCount();
         if (!readyToSample(table, rowCount, manager, tableStatsStatus, isSampleAnalyze)) {
             return;
@@ -157,18 +305,18 @@ public class StatisticsAutoCollector extends MasterDaemon {
         appendAllColumns(table, columns);
         long olapTableVersion = StatisticsUtil.getOlapTableVersion(olapTable);
         columns = columns.stream()
-                .filter(c -> StatisticsUtil.needAnalyzeColumn(table, c)
+                .filter(c -> StatisticsUtil.needAnalyzeColumn(table, c, mode, enablePartition)
                         || StatisticsUtil.isLongTimeColumn(table, c, olapTableVersion))
                 .filter(c -> olapTable == null || StatisticsUtil.canCollectColumn(
                         olapTable.getIndexMetaByIndexId(olapTable.getIndexIdByName(c.first)).getColumnByName(c.second),
                         table, isSampleAnalyze, olapTable.getIndexIdByName(c.first)))
             .collect(Collectors.toSet());
         AnalysisInfo analyzeJob = createAnalyzeJobForTbl(table, columns, priority, analysisMethod,
-                rowCount, tableStatsStatus, olapTableVersion);
+                rowCount, tableStatsStatus, olapTableVersion, mode, enablePartition);
         if (analyzeJob == null) {
             return;
         }
-        LOG.debug("Auto analyze job : {}", analyzeJob.toString());
+        LOG.debug("Auto analyze mode {}, job: {}", mode.toPropertyValue(), analyzeJob);
         try {
             executeSystemAnalysisJob(analyzeJob);
         } catch (Exception e) {
@@ -234,16 +382,20 @@ public class StatisticsAutoCollector extends MasterDaemon {
 
     protected AnalysisInfo createAnalyzeJobForTbl(TableIf table, Set<Pair<String, String>> jobColumns,
             JobPriority priority, AnalysisMethod analysisMethod, long rowCount, TableStatsMeta tableStatsStatus,
-            long version) {
+            long version, AutoAnalyzeMode mode, boolean enablePartition) throws DdlException {
         if (jobColumns == null || jobColumns.isEmpty()) {
             return null;
+        }
+        long sampleRows = analysisMethod == AnalysisMethod.SAMPLE ? StatisticsUtil.getHugeTableSampleRows() : -1;
+        if (mode == AutoAnalyzeMode.SAMPLE && sampleRows <= 0) {
+            throw new DdlException("huge_table_default_sample_rows must be positive with auto_analyze_mode=sample");
         }
         LOG.info("Auto analyze table {} row count is {}", table.getName(), rowCount);
         StringJoiner stringJoiner = new StringJoiner(",", "[", "]");
         for (Pair<String, String> pair : jobColumns) {
             stringJoiner.add(pair.toString());
         }
-        return new AnalysisInfoBuilder()
+        AnalysisInfo job = new AnalysisInfoBuilder()
                 .setJobId(Env.getCurrentEnv().getNextId())
                 .setCatalogId(table.getDatabase().getCatalog().getId())
                 .setDBId(table.getDatabase().getId())
@@ -253,8 +405,8 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 .setAnalysisType(AnalysisInfo.AnalysisType.FUNDAMENTALS)
                 .setAnalysisMethod(analysisMethod)
                 .setPartitionNames(Collections.emptySet())
-                .setSampleRows(analysisMethod.equals(AnalysisMethod.SAMPLE)
-                    ? StatisticsUtil.getHugeTableSampleRows() : -1)
+                .setForceFull(mode == AutoAnalyzeMode.FULL)
+                .setSampleRows(sampleRows)
                 .setScheduleType(ScheduleType.AUTOMATIC)
                 .setState(AnalysisState.PENDING)
                 .setTaskIds(new ArrayList<>())
@@ -266,8 +418,10 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 .setTableVersion(version)
                 .setPriority(priority)
                 .setPartitionUpdateRows(tableStatsStatus == null ? null : tableStatsStatus.partitionUpdateRows)
-                .setEnablePartition(StatisticsUtil.enablePartitionAnalyze())
+                .setEnablePartition(enablePartition)
                 .build();
+        job.sampleRepairAllowed = mode == AutoAnalyzeMode.DEFAULT && SampleStatsRepair.supports(table);
+        return job;
     }
 
     // Analysis job created by the system

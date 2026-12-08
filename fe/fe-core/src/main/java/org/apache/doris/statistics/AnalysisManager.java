@@ -71,17 +71,18 @@ import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
+import org.apache.doris.statistics.SampleStatsRepair.SourceStatus;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.thrift.TInvalidateFollowerStatsCacheRequest;
 import org.apache.doris.thrift.TQueryColumn;
 import org.apache.doris.thrift.TUpdateFollowerPartitionStatsCacheRequest;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.common.collect.MapMaker;
 import com.google.common.reflect.TypeToken;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.commons.lang3.StringUtils;
@@ -120,9 +121,62 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
+    private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
+    private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL = TimeUnit.MINUTES.toNanos(1);
+    private final SampleRepairQueue sampleRepairQueue = new SampleRepairQueue(
+            () -> Env.getCurrentEnv().isMaster() && StatisticsUtil.enableAutoAnalyzeSampleRepair(),
+            () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
+    private final SampleRepairRecovery sampleRepairRecovery = new SampleRepairRecovery();
+    private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL;
+    private final ConcurrentMap<Long, Lock> statisticsPublishLocks = new MapMaker().weakValues().makeMap();
+
+    Lock getStatisticsPublishLock(long tableId) {
+        return statisticsPublishLocks.computeIfAbsent(tableId, id -> new ReentrantLock());
+    }
+
+    SampleRepairQueue getSampleRepairQueue() {
+        return sampleRepairQueue;
+    }
+
+    void recoverSampleRepairs() {
+        if (!Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+            return;
+        }
+        long observedEpoch = Env.getCurrentEnv().getEpoch();
+        sampleRepairRecovery.recover(this, idToTblStats.values(), observedEpoch);
+        long now = System.nanoTime();
+        if (now - lastSampleRepairReconciliation < SAMPLE_REPAIR_RECONCILIATION_INTERVAL) {
+            return;
+        }
+        lastSampleRepairReconciliation = now;
+        SampleRepairRecord interrupted = sampleRepairQueue.nextInterrupted();
+        if (interrupted != null && checkRepairSource(interrupted) == SourceStatus.REPLACED) {
+            sampleRepairQueue.resolveInterrupted(interrupted, observedEpoch);
+        }
+        SampleRepairRecord stopped = sampleRepairQueue.nextStopped();
+        if (stopped != null && checkRepairSource(stopped) == SourceStatus.REPLACED) {
+            sampleRepairQueue.forget(stopped);
+        }
+    }
+
+    private SourceStatus checkRepairSource(SampleRepairRecord candidate) {
+        StatisticsCacheKey key = candidate.repair.key;
+        try {
+            TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(key.catalogId))
+                    .flatMap(catalog -> catalog.getDb(key.dbId))
+                    .flatMap(db -> db.getTable(key.tableId))
+                    .orElse(null);
+            return candidate.repair.checkSource(table, SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS);
+        } catch (RuntimeException e) {
+            LOG.debug("Could not verify source statistics for repair {}", key, e);
+            return SourceStatus.UNKNOWN;
+        }
+    }
 
     private static final Logger LOG = LogManager.getLogger(AnalysisManager.class);
 
@@ -168,7 +222,7 @@ public class AnalysisManager implements Writable {
             this.dropStatsExecutors = ThreadPoolManager.newDaemonThreadPool(
                 1, 3, 10,
                 TimeUnit.DAYS, new LinkedBlockingQueue<>(20),
-                new ThreadPoolExecutor.DiscardPolicy(),
+                new ThreadPoolExecutor.AbortPolicy(),
                 "Drop stats executor", true);
         }
     }
@@ -470,30 +524,34 @@ public class AnalysisManager implements Writable {
     }
 
     public void updateTaskStatus(AnalysisInfo info, AnalysisState taskState, String message, long time) {
-        if (analysisJobIdToTaskMap.get(info.jobId) == null) {
+        Map<Long, BaseAnalysisTask> tasks = analysisJobIdToTaskMap.get(info.jobId);
+        if (tasks == null) {
             return;
         }
-        info.state = taskState;
-        info.message = message;
-        // Update the task cost time when task finished or failed. And only log the final state.
-        if (taskState.equals(AnalysisState.FINISHED) || taskState.equals(AnalysisState.FAILED)) {
-            info.timeCostInMs = time - info.lastExecTimeInMs;
-            info.lastExecTimeInMs = time;
-            // Persist task info for manual job.
-            if (info.jobType.equals(JobType.MANUAL)) {
-                logCreateAnalysisTask(info);
-            } else {
-                replayCreateAnalysisTask(info);
+        // KILL and task completion arbitrate using the same active task map.
+        synchronized (tasks) {
+            if (analysisJobIdToTaskMap.get(info.jobId) != tasks) {
+                return;
             }
-        }
-        info.lastExecTimeInMs = time;
-        AnalysisInfo job = analysisJobInfoMap.get(info.jobId);
-        // Job may get deleted during execution.
-        if (job == null) {
-            return;
-        }
-        // Synchronize the job state change in job level.
-        synchronized (job) {
+            info.state = taskState;
+            info.message = message;
+            // Update the task cost time when task finished or failed. And only log the final state.
+            if (taskState.equals(AnalysisState.FINISHED) || taskState.equals(AnalysisState.FAILED)) {
+                info.timeCostInMs = time - info.lastExecTimeInMs;
+                info.lastExecTimeInMs = time;
+                // Persist task info for manual job.
+                if (info.jobType.equals(JobType.MANUAL)) {
+                    logCreateAnalysisTask(info);
+                } else {
+                    replayCreateAnalysisTask(info);
+                }
+            }
+            info.lastExecTimeInMs = time;
+            AnalysisInfo job = analysisJobInfoMap.get(info.jobId);
+            // Job may get deleted from history during execution.
+            if (job == null) {
+                return;
+            }
             job.lastExecTimeInMs = time;
             if (taskState.equals(AnalysisState.FAILED)) {
                 String errMessage = String.format("%s:[%s] ", info.colName, message);
@@ -507,7 +565,7 @@ public class AnalysisManager implements Writable {
             }
             boolean allFinished = true;
             boolean hasFailure = false;
-            for (BaseAnalysisTask task : analysisJobIdToTaskMap.get(info.jobId).values()) {
+            for (BaseAnalysisTask task : tasks.values()) {
                 AnalysisInfo taskInfo = task.info;
                 if (taskInfo.state.equals(AnalysisState.RUNNING) || taskInfo.state.equals(AnalysisState.PENDING)) {
                     allFinished = false;
@@ -522,14 +580,24 @@ public class AnalysisManager implements Writable {
                     job.markFailed();
                 } else {
                     job.markFinished();
+                    BaseAnalysisTask completedTask = tasks.get(info.taskId);
+                    if (completedTask != null && completedTask.job != null) {
+                        // Partition fallback can replace the history entry with another AnalysisInfo instance.
+                        AnalysisInfo liveJob = completedTask.job.getJobInfo();
+                        job.sampleRepairSources = liveJob.sampleRepairSources;
+                        job.sampleRepairUnchangedColumns = liveJob.sampleRepairUnchangedColumns;
+                    }
                     try {
                         updateTableStats(job);
                     } catch (Throwable e) {
                         LOG.warn("Failed to update Table statistics in job: {}", info.toString(), e);
+                    } finally {
+                        job.sampleRepairSources = null;
+                        job.sampleRepairUnchangedColumns = null;
                     }
                 }
                 logCreateAnalysisJob(job);
-                analysisJobIdToTaskMap.remove(job.jobId);
+                analysisJobIdToTaskMap.remove(job.jobId, tasks);
             }
         }
     }
@@ -553,6 +621,7 @@ public class AnalysisManager implements Writable {
         if (jobInfo.partitionUpdateRows != null) {
             jobInfo.partitionUpdateRows.clear();
         }
+        jobInfo.sampleRepairUnchangedColumns = null;
     }
 
     @VisibleForTesting
@@ -686,30 +755,41 @@ public class AnalysisManager implements Writable {
             return;
         }
 
-        TableStatsMeta tableStats = findTableStatsStatus(dropStatsStmt.getTblId());
-        if (tableStats == null) {
-            return;
-        }
-        Set<String> cols = dropStatsStmt.getColumnNames();
-        PartitionNames partitionNames = dropStatsStmt.getPartitionNames();
-        long catalogId = dropStatsStmt.getCatalogIdId();
-        long dbId = dropStatsStmt.getDbId();
         long tblId = dropStatsStmt.getTblId();
-        TableIf table = StatisticsUtil.findTable(catalogId, dbId, tblId);
-        // Remove tableMetaStats if drop whole table stats.
-        if (cols == null && (!table.isPartitionedTable() || partitionNames == null
-                || partitionNames.isStar() || partitionNames.getPartitionNames() == null)) {
-            removeTableStats(tblId);
-            Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tblId));
+        Lock publishLock = getStatisticsPublishLock(tblId);
+        Runnable followerUpdate;
+        publishLock.lock();
+        try {
+            TableStatsMeta tableStats = findTableStatsStatus(tblId);
+            if (tableStats == null) {
+                return;
+            }
+            Set<String> cols = dropStatsStmt.getColumnNames();
+            PartitionNames partitionNames = dropStatsStmt.getPartitionNames();
+            long catalogId = dropStatsStmt.getCatalogIdId();
+            long dbId = dropStatsStmt.getDbId();
+            TableIf table = StatisticsUtil.findTable(catalogId, dbId, tblId);
+            // Drop stats ddl is master only operation.
+            Set<String> partitions = null;
+            if (partitionNames != null && !partitionNames.isStar() && partitionNames.getPartitionNames() != null) {
+                partitions = new HashSet<>(partitionNames.getPartitionNames());
+            }
+            StatisticsRepository.dropStatistics(catalogId, dbId, tblId, cols, partitions);
+            // Remove tableMetaStats if drop whole table stats.
+            if (cols == null && (!table.isPartitionedTable() || partitions == null)) {
+                removeTableStats(tblId);
+                Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tblId));
+            }
+            invalidateLocalStats(catalogId, dbId, tblId, cols, tableStats, partitionNames);
+            TableStatsMeta remainingStats = findTableStatsStatus(tblId);
+            if (remainingStats != null) {
+                logCreateTableStats(remainingStats);
+            }
+            followerUpdate = orderFollowerInvalidation(catalogId, dbId, tblId, cols, partitions);
+        } finally {
+            publishLock.unlock();
         }
-        invalidateLocalStats(catalogId, dbId, tblId, cols, tableStats, partitionNames);
-        // Drop stats ddl is master only operation.
-        Set<String> partitions = null;
-        if (partitionNames != null && !partitionNames.isStar() && partitionNames.getPartitionNames() != null) {
-            partitions = new HashSet<>(partitionNames.getPartitionNames());
-        }
-        invalidateRemoteStats(catalogId, dbId, tblId, cols, partitions, false);
-        StatisticsRepository.dropStatistics(catalogId, dbId, tblId, cols, partitions);
+        followerUpdate.run();
     }
 
     public void dropStats(TableIf table, PartitionNames partitionNames) {
@@ -745,19 +825,35 @@ public class AnalysisManager implements Writable {
 
         @Override
         public void run() {
+            Lock publishLock = getStatisticsPublishLock(tableId);
             try {
-                if (isMaster) {
-                    // Drop stats ddl is master only operation.
+                StatisticsCache.FollowerUpdate followerUpdate = null;
+                publishLock.lock();
+                try {
                     Set<String> partitions = null;
-                    if (partitionNames != null && !partitionNames.isStar()
-                            && partitionNames.getPartitionNames() != null) {
-                        partitions = new HashSet<>(partitionNames.getPartitionNames());
+                    if (isMaster) {
+                        if (partitionNames != null && !partitionNames.isStar()
+                                && partitionNames.getPartitionNames() != null) {
+                            partitions = new HashSet<>(partitionNames.getPartitionNames());
+                        }
+                        StatisticsRepository.dropStatistics(catalogId, dbId, tableId, null, partitions);
                     }
-                    // Drop stats ddl is master only operation.
-                    StatisticsRepository.dropStatistics(catalogId, dbId, tableId, null, partitions);
-                    invalidateRemoteStats(catalogId, dbId, tableId, null, partitions, true);
+                    TableStatsMeta currentStats = isMaster ? findTableStatsStatus(tableId) : tableStats;
+                    invalidateLocalStats(catalogId, dbId, tableId, columns, currentStats, partitionNames);
+                    if (isMaster) {
+                        if (currentStats == null) {
+                            Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
+                        } else {
+                            logCreateTableStats(currentStats);
+                        }
+                        followerUpdate = orderFollowerInvalidation(catalogId, dbId, tableId, null, partitions);
+                    }
+                } finally {
+                    publishLock.unlock();
                 }
-                invalidateLocalStats(catalogId, dbId, tableId, columns, tableStats, partitionNames);
+                if (followerUpdate != null) {
+                    followerUpdate.dispatch();
+                }
             } catch (Throwable t) {
                 LOG.info("Failed to async drop stats for table {}.{}.{}, reason: {}",
                         catalogId, dbId, tableId, t.getMessage());
@@ -771,7 +867,8 @@ public class AnalysisManager implements Writable {
             dropStatsExecutors.submit(new DropStatsTask(catalogId, dbId, tableId, null,
                     findTableStatsStatus(tableId), partitionNames, isMaster));
         } catch (Throwable t) {
-            LOG.info("Failed to submit async drop stats job. reason: {}", t.getMessage());
+            LOG.warn("Failed to submit async drop stats for table {}.{}.{}, reason: {}",
+                    catalogId, dbId, tableId, t.getMessage());
         }
     }
 
@@ -862,27 +959,31 @@ public class AnalysisManager implements Writable {
         }
     }
 
-    public void invalidateRemoteStats(long catalogId, long dbId, long tableId,
-                                      Set<String> columns, Set<String> partitions, boolean isTruncate) {
+    private StatisticsCache.FollowerUpdate orderFollowerInvalidation(long catalogId, long dbId, long tableId,
+            Set<String> columns, Set<String> partitions) {
         InvalidateStatsTarget target = new InvalidateStatsTarget(
-                catalogId, dbId, tableId, columns, partitions, isTruncate);
-        TInvalidateFollowerStatsCacheRequest request = new TInvalidateFollowerStatsCacheRequest();
-        request.key = GsonUtils.GSON.toJson(target);
+                catalogId, dbId, tableId, columns, partitions);
         StatisticsCache statisticsCache = Env.getCurrentEnv().getStatisticsCache();
-        SystemInfoService.HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
-        for (Frontend frontend : Env.getCurrentEnv().getFrontends(null)) {
-            // Skip master
-            if (selfNode.getHost().equals(frontend.getHost())) {
-                continue;
+        return statisticsCache.orderFollowerUpdate(tableId, () -> {
+            if (statisticsCache.invalidateFollowerStats(target)) {
+                // A legacy follower may also invalidate metadata. Replay the latest state after its acknowledgement.
+                Lock publishLock = getStatisticsPublishLock(tableId);
+                publishLock.lock();
+                try {
+                    if (!Env.getCurrentEnv().isMaster()) {
+                        return;
+                    }
+                    TableStatsMeta current = findTableStatsStatus(tableId);
+                    if (current == null) {
+                        Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
+                    } else {
+                        logCreateTableStats(current);
+                    }
+                } finally {
+                    publishLock.unlock();
+                }
             }
-            statisticsCache.invalidateStats(frontend, request);
-        }
-        if (!isTruncate) {
-            TableStatsMeta tableStats = findTableStatsStatus(tableId);
-            if (tableStats != null) {
-                logCreateTableStats(tableStats);
-            }
-        }
+        });
     }
 
     public void updatePartitionStatsCache(long catalogId, long dbId, long tableId, long indexId,
@@ -940,44 +1041,60 @@ public class AnalysisManager implements Writable {
     }
 
     public void handleKillAnalyzeJob(KillAnalyzeJobCommand killAnalyzeJobCommand) throws DdlException {
-        Map<Long, BaseAnalysisTask> analysisTaskMap = analysisJobIdToTaskMap.remove(killAnalyzeJobCommand.getJobId());
-        if (analysisTaskMap == null) {
-            throw new DdlException("Job not exists or already finished");
-        }
-        BaseAnalysisTask anyTask = analysisTaskMap.values().stream().findFirst().orElse(null);
-        if (anyTask == null) {
-            return;
-        }
-        checkPriv(anyTask);
-        logKilled(analysisJobInfoMap.get(anyTask.getJobId()));
-        for (BaseAnalysisTask taskInfo : analysisTaskMap.values()) {
-            taskInfo.cancel();
-            logKilled(taskInfo.info);
-        }
+        killAnalyzeJob(killAnalyzeJobCommand.getJobId());
     }
 
     public void handleKillAnalyzeStmt(KillAnalysisJobStmt killAnalysisJobStmt) throws DdlException {
-        Map<Long, BaseAnalysisTask> analysisTaskMap = analysisJobIdToTaskMap.remove(killAnalysisJobStmt.jobId);
-        if (analysisTaskMap == null) {
+        killAnalyzeJob(killAnalysisJobStmt.jobId);
+    }
+
+    private void killAnalyzeJob(long jobId) throws DdlException {
+        Map<Long, BaseAnalysisTask> tasks = analysisJobIdToTaskMap.get(jobId);
+        if (tasks == null) {
             throw new DdlException("Job not exists or already finished");
         }
-        BaseAnalysisTask anyTask = analysisTaskMap.values().stream().findFirst().orElse(null);
-        if (anyTask == null) {
-            return;
+        BaseAnalysisTask anyTask = tasks.values().stream().findFirst().orElse(null);
+        if (anyTask != null) {
+            checkPriv(anyTask);
         }
-        checkPriv(anyTask);
-        logKilled(analysisJobInfoMap.get(anyTask.getJobId()));
-        for (BaseAnalysisTask taskInfo : analysisTaskMap.values()) {
-            taskInfo.cancel();
-            logKilled(taskInfo.info);
+        AnalysisInfo job;
+        synchronized (tasks) {
+            if (analysisJobIdToTaskMap.get(jobId) != tasks) {
+                throw new DdlException("Job not exists or already finished");
+            }
+            if (anyTask == null) {
+                analysisJobIdToTaskMap.remove(jobId, tasks);
+                return;
+            }
+            AnalysisJob activeJob = anyTask.job;
+            job = analysisJobInfoMap.get(jobId);
+            if (job == null) {
+                job = activeJob.getJobInfo();
+            }
+            if (job.sampleRepairClaim != null) {
+                job.sampleRepairCancelled = true;
+            }
+            activeJob.markKilled();
+            markKilled(job);
+            analysisJobIdToTaskMap.remove(jobId, tasks);
+        }
+        if (job.sampleRepairClaim != null) {
+            sampleRepairQueue.complete(job.sampleRepairClaim, SampleRepairRecord.State.CANCELLED);
+        }
+        Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(job);
+        // Cancellation can call updateTaskStatus again.
+        for (BaseAnalysisTask task : tasks.values()) {
+            task.cancel();
+            markKilled(task.info);
+            Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(task.info);
         }
     }
 
-    private void logKilled(AnalysisInfo info) {
+    private void markKilled(AnalysisInfo info) {
+        info.suppressSampleRepairRetry = true;
         info.state = AnalysisState.FAILED;
         info.message = "Killed by user: " + ConnectContext.get().getQualifiedUser();
         info.lastExecTimeInMs = System.currentTimeMillis();
-        Env.getCurrentEnv().getEditLog().logCreateAnalysisTasks(info);
     }
 
     private void checkPriv(BaseAnalysisTask analysisTask) {
@@ -1050,7 +1167,7 @@ public class AnalysisManager implements Writable {
     }
 
     private static class SyncTaskCollection {
-        public volatile boolean cancelled;
+        private volatile boolean cancelled;
 
         public final Collection<BaseAnalysisTask> tasks;
 
@@ -1060,7 +1177,13 @@ public class AnalysisManager implements Writable {
 
         public void cancel() {
             cancelled = true;
-            tasks.forEach(BaseAnalysisTask::cancel);
+            for (BaseAnalysisTask task : tasks) {
+                try {
+                    task.cancel();
+                } catch (RuntimeException e) {
+                    LOG.warn("Failed to cancel sync analysis task {}", task, e);
+                }
+            }
         }
 
         public void execute(ThreadPoolExecutor executor) {
@@ -1071,8 +1194,6 @@ public class AnalysisManager implements Writable {
                 executor.submit(() -> {
                     try {
                         if (cancelled) {
-                            errorMessages.add("Query Timeout or user Cancelled."
-                                    + "Could set analyze_timeout to a bigger value.");
                             return;
                         }
                         try {
@@ -1089,13 +1210,18 @@ public class AnalysisManager implements Writable {
             }
             try {
                 countDownLatch.await();
-            } catch (InterruptedException t) {
-                LOG.warn("Thread got interrupted when waiting sync analyze task execution finished", t);
+            } catch (InterruptedException e) {
+                try {
+                    cancel();
+                } finally {
+                    Thread.currentThread().interrupt();
+                }
+                throw new RuntimeException("Interrupted while waiting for sync analyze tasks.", e);
+            }
+            if (cancelled) {
+                throw new RuntimeException("User Cancelled or Timeout.");
             }
             if (!colNames.isEmpty()) {
-                if (cancelled) {
-                    throw new RuntimeException("User Cancelled or Timeout.");
-                }
                 throw new RuntimeException("Failed to analyze following columns:[" + String.join(",", colNames)
                         + "] Reasons: " + String.join(",", errorMessages));
             }

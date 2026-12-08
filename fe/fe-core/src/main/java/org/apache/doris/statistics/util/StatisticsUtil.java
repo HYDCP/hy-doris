@@ -53,6 +53,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalTable;
@@ -871,6 +872,16 @@ public class StatisticsUtil {
         return false;
     }
 
+    public static boolean enableAutoAnalyzeSampleRepair() {
+        try {
+            return findConfigFromGlobalSessionVar(SessionVariable.ENABLE_AUTO_ANALYZE_SAMPLE_REPAIR)
+                    .enableAutoAnalyzeSampleRepair;
+        } catch (Exception e) {
+            LOG.warn("Failed to get enable_auto_analyze_sample_repair", e);
+            return false;
+        }
+    }
+
     public static boolean enableAutoAnalyzeInternalCatalog() {
         try {
             return findConfigFromGlobalSessionVar(
@@ -1047,7 +1058,17 @@ public class StatisticsUtil {
         return rowCount == 0;
     }
 
+    public static AutoAnalyzeMode getAutoAnalyzeMode(TableIf table) {
+        return table instanceof OlapTable ? ((OlapTable) table).getAutoAnalyzeMode() : AutoAnalyzeMode.DEFAULT;
+    }
+
     public static boolean needAnalyzeColumn(TableIf table, Pair<String, String> column) {
+        AutoAnalyzeMode mode = getAutoAnalyzeMode(table);
+        return needAnalyzeColumn(table, column, mode, mode != AutoAnalyzeMode.SAMPLE && enablePartitionAnalyze());
+    }
+
+    public static boolean needAnalyzeColumn(TableIf table, Pair<String, String> column,
+            AutoAnalyzeMode mode, boolean enablePartition) {
         if (column == null) {
             return false;
         }
@@ -1070,8 +1091,8 @@ public class StatisticsUtil {
             return true;
         }
         // Partition table partition stats never been collected.
-        if (StatisticsUtil.enablePartitionAnalyze() && table.isPartitionedTable()
-                && columnStatsMeta.partitionUpdateRows == null) {
+        boolean analyzePartitions = enablePartition && table.isPartitionedTable();
+        if (analyzePartitions && columnStatsMeta.partitionUpdateRows == null) {
             return true;
         }
         if (table instanceof OlapTable) {
@@ -1111,7 +1132,8 @@ public class StatisticsUtil {
                 return true;
             }
             // 3. Check partition
-            return needAnalyzePartition(olapTable, tableStatsStatus, columnStatsMeta);
+            return analyzePartitions && needAnalyzePartition(olapTable, tableStatsStatus, columnStatsMeta,
+                    mode == AutoAnalyzeMode.FULL);
         } else {
             // Now, we only support Hive external table auto analyze.
             if (!(table instanceof HMSExternalTable)) {
@@ -1127,12 +1149,13 @@ public class StatisticsUtil {
         }
     }
 
-    public static boolean needAnalyzePartition(OlapTable table, TableStatsMeta tableStatsStatus,
-                                               ColStatsMeta columnStatsMeta) {
-        if (!StatisticsUtil.enablePartitionAnalyze() || !table.isPartitionedTable()) {
-            return false;
-        }
+    private static boolean needAnalyzePartition(OlapTable table, TableStatsMeta tableStatsStatus,
+            ColStatsMeta columnStatsMeta, boolean includeHugePartitions) {
         if (tableStatsStatus.partitionChanged != null && tableStatsStatus.partitionChanged.get()) {
+            return true;
+        }
+        // Legacy jobs may have copied update counters for large partitions they did not scan.
+        if (includeHugePartitions && !columnStatsMeta.fullPartitionSnapshot) {
             return true;
         }
         ConcurrentMap<Long, Long> partitionUpdateRows = columnStatsMeta.partitionUpdateRows;
@@ -1149,7 +1172,7 @@ public class StatisticsUtil {
         for (Partition p : partitions) {
             long id = p.getId();
             // Skip partition that is too large.
-            if (p.getBaseIndex().getRowCount() > hugePartitionLowerBoundRows) {
+            if (!includeHugePartitions && p.getBaseIndex().getRowCount() > hugePartitionLowerBoundRows) {
                 continue;
             }
             // New partition added.

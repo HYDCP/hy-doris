@@ -38,12 +38,16 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 public class StatisticsJobAppender extends MasterDaemon {
@@ -58,9 +62,18 @@ public class StatisticsJobAppender extends MasterDaemon {
     private long currentTableId = 0;
     private long lastRoundFinishTime = 0;
     private final long lowJobIntervalMs = TimeUnit.MINUTES.toMillis(1);
+    // Guarded by the ordinary LOW queue's monitor.
+    private final Map<TableName, Long> lowJobFirstSeen = new HashMap<>();
+    private final LongSupplier currentTimeMillis;
 
     public StatisticsJobAppender() {
+        this(System::currentTimeMillis);
+    }
+
+    @VisibleForTesting
+    StatisticsJobAppender(LongSupplier currentTimeMillis) {
         super("Statistics Job Appender", INTERVAL);
+        this.currentTimeMillis = currentTimeMillis;
     }
 
     @Override
@@ -92,6 +105,9 @@ public class StatisticsJobAppender extends MasterDaemon {
         appendColumnsToJobs(manager.midPriorityColumns, manager.midPriorityJobs);
         if (StatisticsUtil.enableAutoAnalyzeInternalCatalog()) {
             appendToLowJobs(manager.lowPriorityJobs, manager.veryLowPriorityJobs);
+        }
+        if (StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
+            manager.recoverSampleRepairs();
         }
     }
 
@@ -151,6 +167,7 @@ public class StatisticsJobAppender extends MasterDaemon {
         if (System.currentTimeMillis() - lastRoundFinishTime < lowJobIntervalMs) {
             return 0;
         }
+        boolean trackLowJobAge = StatisticsUtil.enableAutoAnalyzeSampleRepair();
         InternalCatalog catalog = Env.getCurrentInternalCatalog();
         List<Long> sortedDbs = catalog.getDbIds().stream().sorted().collect(Collectors.toList());
         int processed = 0;
@@ -183,7 +200,7 @@ public class StatisticsJobAppender extends MasterDaemon {
                     // Append to low job map first.
                     if (StatisticsUtil.needAnalyzeColumn(t, p)) {
                         // If low job map is full, stop this iteration.
-                        if (!doAppend(lowPriorityJobs, p, tableName)) {
+                        if (!doAppend(lowPriorityJobs, p, tableName, trackLowJobAge)) {
                             LOG.debug("Low Priority job map is full.");
                             return processed;
                         }
@@ -227,6 +244,11 @@ public class StatisticsJobAppender extends MasterDaemon {
     public boolean doAppend(Map<TableName, Set<Pair<String, String>>> jobMap,
                          Pair<String, String> columnIndexPair,
                          TableName tableName) {
+        return doAppend(jobMap, columnIndexPair, tableName, false);
+    }
+
+    boolean doAppend(Map<TableName, Set<Pair<String, String>>> jobMap,
+            Pair<String, String> columnIndexPair, TableName tableName, boolean trackLowJobAge) {
         synchronized (jobMap) {
             if (!jobMap.containsKey(tableName) && jobMap.size() >= JOB_MAP_SIZE) {
                 return false;
@@ -237,9 +259,30 @@ public class StatisticsJobAppender extends MasterDaemon {
                 Set<Pair<String, String>> columnSet = Sets.newHashSet();
                 columnSet.add(columnIndexPair);
                 jobMap.put(tableName, columnSet);
+                if (trackLowJobAge) {
+                    lowJobFirstSeen.put(tableName, currentTimeMillis.getAsLong());
+                }
             }
         }
         return true;
+    }
+
+    Entry<TableName, Set<Pair<String, String>>> pollLowJob(
+            Map<TableName, Set<Pair<String, String>>> lowJobs, long latestMillis) {
+        synchronized (lowJobs) {
+            Iterator<Entry<TableName, Set<Pair<String, String>>>> jobs = lowJobs.entrySet().iterator();
+            if (!jobs.hasNext()) {
+                return null;
+            }
+            Entry<TableName, Set<Pair<String, String>>> head = jobs.next();
+            // Keep the existing FIFO backlog ahead of new timestamped work after enabling repair.
+            if (lowJobFirstSeen.getOrDefault(head.getKey(), Long.MIN_VALUE) > latestMillis) {
+                return null;
+            }
+            lowJobFirstSeen.remove(head.getKey());
+            jobs.remove();
+            return head;
+        }
     }
 
     // For unit test only.

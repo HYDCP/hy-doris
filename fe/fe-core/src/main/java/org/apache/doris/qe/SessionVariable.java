@@ -591,6 +591,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String EXPAND_RUNTIME_FILTER_BY_INNER_JION = "expand_runtime_filter_by_inner_join";
 
     public static final String ENABLE_AUTO_ANALYZE = "enable_auto_analyze";
+    public static final String ENABLE_AUTO_ANALYZE_SAMPLE_REPAIR = "enable_auto_analyze_sample_repair";
 
     public static final String FORCE_SAMPLE_ANALYZE = "force_sample_analyze";
 
@@ -2110,6 +2111,11 @@ public class SessionVariable implements Serializable, Writable {
             description = {"该参数控制是否开启自动收集", "Set false to disable auto analyze"},
             flag = VariableMgr.GLOBAL)
     public boolean enableAutoAnalyze = true;
+
+    @VariableMgr.VarAttr(name = ENABLE_AUTO_ANALYZE_SAMPLE_REPAIR, flag = VariableMgr.GLOBAL,
+            description = {"自动抽样统计出现全 NULL 矛盾时，是否对默认采集模式的异常列执行全量重算",
+                    "Retry inconsistent all-NULL automatic samples with full column analysis in default mode."})
+    public boolean enableAutoAnalyzeSampleRepair = false;
 
     @VariableMgr.VarAttr(name = FORCE_SAMPLE_ANALYZE, needForward = true,
             description = {"是否将 full analyze 自动转换成 sample analyze", "Set true to force sample analyze"},

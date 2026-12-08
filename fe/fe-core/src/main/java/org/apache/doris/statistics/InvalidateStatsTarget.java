@@ -41,13 +41,19 @@ public class InvalidateStatsTarget {
     @SerializedName("it")
     public final boolean isTruncate;
 
+    // Receivers of older requests still apply the legacy in-memory metadata invalidation.
+    @SerializedName("cacheOnly")
+    public final boolean cacheOnly;
+
     public InvalidateStatsTarget(long catalogId, long dbId, long tableId, Set<String> columns,
-                                 Set<String> partitions, boolean isTruncate) {
+                                 Set<String> partitions) {
         this.catalogId = catalogId;
         this.dbId = dbId;
         this.tableId = tableId;
         this.columns = columns;
         this.partitions = partitions;
-        this.isTruncate = isTruncate;
+        // Old receivers must finish the invalidation before acknowledging it.
+        this.isTruncate = false;
+        this.cacheOnly = true;
     }
 }

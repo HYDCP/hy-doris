@@ -21,11 +21,15 @@ import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
@@ -35,21 +39,31 @@ import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class StatisticsAutoCollectorTest {
 
@@ -158,7 +172,7 @@ public class StatisticsAutoCollectorTest {
     }
 
     @Test
-    public void testCreateAnalyzeJobForTbl() {
+    public void testCreateAnalyzeJobForTbl() throws DdlException {
         StatisticsAutoCollector collector = new StatisticsAutoCollector();
         OlapTable table = Mockito.mock(OlapTable.class);
         Database db = Mockito.mock(Database.class);
@@ -169,18 +183,30 @@ public class StatisticsAutoCollectorTest {
         Mockito.when(catalog.getId()).thenReturn(10L);
 
 
-        Assertions.assertNull(collector.createAnalyzeJobForTbl(table, null, null, AnalysisMethod.SAMPLE, 100, null, 10));
+        Assertions.assertNull(collector.createAnalyzeJobForTbl(table, null, null, AnalysisMethod.SAMPLE, 100, null, 10,
+                AutoAnalyzeMode.DEFAULT, true));
 
         Set<Pair<String, String>> jobColumns = Sets.newHashSet();
         jobColumns.add(Pair.of("a", "b"));
         jobColumns.add(Pair.of("c", "d"));
-        AnalysisInfo analyzeJobForTbl = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH, AnalysisMethod.SAMPLE, 100,
-                null, 10);
+        AnalysisInfo analyzeJobForTbl = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH,
+                AnalysisMethod.SAMPLE, 100, null, 10, AutoAnalyzeMode.SAMPLE, false);
         Assertions.assertEquals("[a:b,c:d]", analyzeJobForTbl.colName);
         Assertions.assertEquals(JobPriority.HIGH, analyzeJobForTbl.priority);
         Assertions.assertEquals(AnalysisMethod.SAMPLE, analyzeJobForTbl.analysisMethod);
         Assertions.assertEquals(100, analyzeJobForTbl.rowCount);
         Assertions.assertEquals(10, analyzeJobForTbl.tableVersion);
+        Assertions.assertFalse(analyzeJobForTbl.forceFull);
+        Assertions.assertFalse(analyzeJobForTbl.enablePartition);
+        Assertions.assertTrue(analyzeJobForTbl.sampleRows > 0);
+
+        AnalysisInfo fullJob = collector.createAnalyzeJobForTbl(table, jobColumns, JobPriority.HIGH,
+                AnalysisMethod.FULL, 100, null, 10, AutoAnalyzeMode.FULL, true);
+        AnalysisInfo fullTask = new AnalysisInfoBuilder(fullJob).build();
+        Assertions.assertEquals(AnalysisMethod.FULL, fullTask.analysisMethod);
+        Assertions.assertEquals(-1, fullTask.sampleRows);
+        Assertions.assertTrue(fullTask.isForcedFullAutoAnalyze());
+        Assertions.assertTrue(fullTask.enablePartition);
     }
 
     @Test
@@ -200,5 +226,308 @@ public class StatisticsAutoCollectorTest {
         // ready to sample
         Assertions.assertTrue(collector.readyToSample(table, 100, null, null, true));
 
+    }
+
+    @Test
+    public void testProcessOneJobUsesModeSnapshot() throws DdlException {
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enablePartitionAnalyze() {
+                return true;
+            }
+        };
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Database db = Mockito.mock(Database.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        MaterializedIndexMeta index = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.SAMPLE, AutoAnalyzeMode.FULL,
+                AutoAnalyzeMode.DEFAULT);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.when(table.getRowCount()).thenReturn(100L);
+        Mockito.when(table.getIndexIdByName("t")).thenReturn(1L);
+        Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(index);
+        Mockito.when(index.getColumnByName("v")).thenReturn(new Column("v", PrimitiveType.INT));
+        Mockito.when(index.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+        List<AnalysisInfo> jobs = new ArrayList<>();
+        StatisticsAutoCollector collector = new StatisticsAutoCollector() {
+            @Override
+            protected void executeSystemAnalysisJob(AnalysisInfo jobInfo) {
+                jobs.add(jobInfo);
+            }
+        };
+        Set<Pair<String, String>> columns = Sets.newHashSet(Pair.of("t", "v"));
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Assertions.assertEquals(3, jobs.size());
+        Assertions.assertEquals(AnalysisMethod.SAMPLE, jobs.get(0).analysisMethod);
+        Assertions.assertFalse(jobs.get(0).enablePartition);
+        Assertions.assertEquals(AnalysisMethod.FULL, jobs.get(1).analysisMethod);
+        Assertions.assertTrue(jobs.get(1).isForcedFullAutoAnalyze());
+        Assertions.assertTrue(jobs.get(1).enablePartition);
+        Assertions.assertEquals(AnalysisMethod.FULL, jobs.get(2).analysisMethod);
+        Assertions.assertFalse(jobs.get(2).isForcedFullAutoAnalyze());
+        Mockito.verify(table, Mockito.times(3)).getAutoAnalyzeMode();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = AutoAnalyzeMode.class, names = {"DEFAULT", "SAMPLE"})
+    public void testSampleChecksEligibilityBeforeEmptyTableCleanup(AutoAnalyzeMode mode) throws DdlException {
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+
+            @Mock
+            public EditLog getEditLog() {
+                return editLog;
+            }
+        };
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enablePartitionAnalyze() {
+                return false;
+            }
+
+            @Mock
+            public long getHugeTableLowerBoundSizeInBytes() {
+                return 0;
+            }
+        };
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(1L);
+        Mockito.when(table.getAutoAnalyzeMode()).thenReturn(mode);
+        Mockito.when(table.getRowCount()).thenReturn(0L);
+        Mockito.when(table.getRowCountForIndex(Mockito.anyLong(), Mockito.eq(true))).thenReturn(0L);
+        Set<Pair<String, String>> columns = Collections.singleton(Pair.of("t", "v"));
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        tableMeta.update(new AnalysisInfoBuilder().setJobColumns(columns).build(), null);
+        Mockito.when(manager.findTableStatsStatus(1L)).thenReturn(tableMeta);
+        StatisticsAutoCollector collector = new StatisticsAutoCollector();
+
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        tableMeta.userInjected = true;
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Mockito.verify(table, Mockito.never()).getRowCount();
+        Mockito.verify(manager, Mockito.never()).removeTableStats(1L);
+        Mockito.verify(editLog, Mockito.never()).logDeleteTableStats(Mockito.any());
+        Mockito.verify(manager, Mockito.never()).dropStats(table, null);
+
+        tableMeta.userInjected = false;
+        collector.processOneJob(table, columns, JobPriority.HIGH);
+
+        Mockito.verify(manager).removeTableStats(1L);
+        Mockito.verify(editLog).logDeleteTableStats(Mockito.argThat(log -> log.id == 1L));
+        Mockito.verify(manager).dropStats(table, null);
+    }
+
+    @Test
+    public void testRepairSharesLowPriorityByFirstSeenWithoutBlockingReadyWork() {
+        List<String> order = new ArrayList<>();
+        AtomicLong nanoTime = new AtomicLong();
+        AtomicLong firstSeen = new AtomicLong(100L);
+        AtomicBoolean enabled = new AtomicBoolean(true);
+        StatisticsJobAppender appender = new StatisticsJobAppender(firstSeen::get);
+        SampleRepairQueue queue = new SampleRepairQueue(enabled::get, () -> 1L);
+        AnalysisManager manager = useQueue(queue, appender);
+        OlapTable table = mockRepairTable(17);
+        manager.highPriorityJobs.put(new TableName("internal", "db", "high"),
+                Collections.singleton(Pair.of("idx", "high")));
+        manager.midPriorityJobs.put(new TableName("internal", "db", "mid"),
+                Collections.singleton(Pair.of("idx", "mid")));
+        manager.veryLowPriorityJobs.put(new TableName("internal", "db", "veryLow"),
+                Collections.singleton(Pair.of("idx", "veryLow")));
+        // Legacy LOW work retains its FIFO position. New work remembers its first insertion.
+        appender.doAppend(manager.lowPriorityJobs, Pair.of("idx", "legacy"),
+                new TableName("internal", "db", "legacy"));
+        appender.doAppend(manager.lowPriorityJobs, Pair.of("idx", "older"),
+                new TableName("internal", "db", "older"), true);
+        firstSeen.set(150L);
+        appender.doAppend(manager.lowPriorityJobs, Pair.of("idx", "tie"),
+                new TableName("internal", "db", "tie"), true);
+        firstSeen.set(200L);
+        appender.doAppend(manager.lowPriorityJobs, Pair.of("idx", "newer"),
+                new TableName("internal", "db", "newer"), true);
+        queue.register(queue.stage(Arrays.asList(repairFor("repair1", 17, 0, 150),
+                repairFor("repair2", 17, 0, 151))));
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean canCollect() {
+                return true;
+            }
+
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return enabled.get();
+            }
+
+            @Mock
+            public TableIf findTable(String catalog, String db, String name) {
+                return table;
+            }
+
+            @Mock
+            public TableIf findTable(long catalog, long db, long tableId) {
+                return table;
+            }
+        };
+        mockCurrentSampleRepairs();
+        StatisticsAutoCollector collector = new StatisticsAutoCollector(nanoTime::get) {
+
+            @Override
+            protected void processOneJob(TableIf table, Set<Pair<String, String>> columns, JobPriority priority) {
+                order.add(columns.iterator().next().second);
+            }
+
+            @Override
+            protected void executeSystemAnalysisJob(AnalysisInfo jobInfo) {
+                Assertions.assertEquals(JobPriority.LOW, jobInfo.priority);
+                Assertions.assertEquals(AnalysisMethod.FULL, jobInfo.analysisMethod);
+                Assertions.assertFalse(jobInfo.enablePartition);
+                Assertions.assertEquals(1, jobInfo.jobColumns.size());
+                Assertions.assertNotNull(jobInfo.sampleRepairClaim);
+                order.add(jobInfo.sampleRepair.key.colName);
+                jobInfo.state = AnalysisState.FINISHED;
+            }
+        };
+        collector.collect();
+        Assertions.assertEquals(Arrays.asList("high", "mid", "legacy", "older", "tie",
+                "repair1", "newer", "veryLow"), order);
+
+        enabled.set(false);
+        nanoTime.addAndGet(TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes)));
+        collector.collect();
+        Assertions.assertNull(queue.peekReady());
+        Assertions.assertFalse(order.contains("repair2"));
+
+        enabled.set(true);
+        collector.collect();
+        Assertions.assertEquals("repair2", order.get(order.size() - 1));
+        Assertions.assertNull(queue.peekReady());
+    }
+
+    @Test
+    public void testRepairRetainsWideTableBacklogAndRetriesTransientFailure() {
+        long tableId = 17;
+        OlapTable table = mockRepairTable(tableId);
+        SampleRepairQueue queue = new SampleRepairQueue(() -> true, () -> 1L);
+        useQueue(queue, new StatisticsJobAppender());
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return true;
+            }
+
+            @Mock
+            public boolean canCollect() {
+                return true;
+            }
+
+            @Mock
+            public TableIf findTable(long catalog, long db, long id) {
+                if (id != tableId) {
+                    throw new RuntimeException("Table not exists");
+                }
+                return table;
+            }
+        };
+        mockCurrentSampleRepairs();
+        List<String> dispatched = new ArrayList<>();
+        AtomicLong clock = new AtomicLong(System.nanoTime());
+        StatisticsAutoCollector collector = new StatisticsAutoCollector(clock::get) {
+            @Override
+            protected void executeSystemAnalysisJob(AnalysisInfo jobInfo) {
+                String column = jobInfo.sampleRepair.key.colName;
+                dispatched.add(column);
+                jobInfo.state = column.equals("c0") ? AnalysisState.FAILED : AnalysisState.FINISHED;
+            }
+        };
+        long droppedIndexId = 19;
+        List<SampleStatsRepair> repairs = new ArrayList<>();
+        repairs.add(repairFor("missing", 18, 0));
+        repairs.add(repairFor("stale", tableId, 0));
+        repairs.add(repairFor("rollup_col", tableId, droppedIndexId));
+        for (int i = 0; i < 101; i++) {
+            repairs.add(repairFor("c" + i, tableId, 0));
+        }
+        queue.register(queue.stage(repairs));
+        collector.collect();
+        collector.collect();
+        Assertions.assertEquals(1, dispatched.size());
+        for (int i = 0; i < 104; i++) {
+            clock.addAndGet(TimeUnit.MINUTES.toNanos(Math.max(1, Config.auto_check_statistics_in_minutes)));
+            collector.collect();
+        }
+        Assertions.assertEquals(103, dispatched.size());
+        Assertions.assertEquals("c100", dispatched.get(102));
+        Assertions.assertEquals(3, Collections.frequency(dispatched, "c0"));
+        Mockito.verify(table).getIndexNameById(droppedIndexId);
+    }
+
+    private AnalysisManager useQueue(SampleRepairQueue queue, StatisticsJobAppender appender) {
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            SampleRepairQueue getSampleRepairQueue() {
+                return queue;
+            }
+        };
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
+
+            @Mock
+            public StatisticsJobAppender getStatisticsJobAppender() {
+                return appender;
+            }
+        };
+        return manager;
+    }
+
+    private OlapTable mockRepairTable(long tableId) {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Database db = Mockito.mock(Database.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(table.getId()).thenReturn(tableId);
+        Mockito.when(table.getIndexNameById(0)).thenReturn("idx");
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        return table;
+    }
+
+    private void mockCurrentSampleRepairs() {
+        new MockUp<SampleStatsRepair>() {
+            @Mock
+            boolean isCurrent(Invocation invocation, TableIf table, AnalysisManager manager) {
+                SampleStatsRepair repair = invocation.getInvokedInstance();
+                return !repair.key.colName.equals("stale");
+            }
+        };
+    }
+
+    private SampleStatsRepair repairFor(String column, long tableId, long indexId) {
+        return repairFor(column, tableId, indexId, System.currentTimeMillis());
+    }
+
+    private SampleStatsRepair repairFor(String column, long tableId, long indexId, long firstSeenMillis) {
+        ColStatsData stats = new ColStatsData(new StatsId(column, 0, 1, tableId, indexId, column, null));
+        return new SampleStatsRepair(stats, indexId, 0, 0, firstSeenMillis);
     }
 }

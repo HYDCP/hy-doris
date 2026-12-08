@@ -41,17 +41,31 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.transport.TTransportException;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 
 public class StatisticsCache {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsCache.class);
+    private static final int ASYNC_FOLLOWER_UPDATE_LIMIT = 64;
+
+    private final ConcurrentMap<Long, CompletableFuture<Void>> followerUpdates = new ConcurrentHashMap<>();
+    private final Semaphore asyncFollowerSlots = new Semaphore(ASYNC_FOLLOWER_UPDATE_LIMIT);
+    private final ThreadPoolExecutor followerUpdateExecutor = ThreadPoolManager.newDaemonFixedThreadPool(
+            2, ASYNC_FOLLOWER_UPDATE_LIMIT, "Stats Follower Cache Update", false, (task, executor) -> {
+                // Run even after shutdown so the notification releases its slot and unblocks its successors.
+                LOG.warn("Running rejected statistics follower cache update in the submitting thread");
+                task.run();
+            });
 
     /**
      * Use a standalone thread pool to avoid interference between this and any other jdk function
@@ -264,7 +278,7 @@ public class StatisticsCache {
     /**
      * Refresh stats cache, invalidate cache if the new data is unknown.
      */
-    public void syncColStats(ColStatsData data) {
+    void updateLocalColumnStats(ColStatsData data) {
         StatsId statsId = data.statsId;
         final StatisticsCacheKey k = new StatisticsCacheKey(statsId.catalogId, statsId.dbId, statsId.tblId,
                 statsId.idxId, statsId.colId);
@@ -274,34 +288,120 @@ public class StatisticsCache {
         } else {
             putCache(k, columnStatistic);
         }
-        TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest = new TUpdateFollowerStatsCacheRequest();
-        updateFollowerStatsCacheRequest.key = GsonUtils.GSON.toJson(k);
-        updateFollowerStatsCacheRequest.colStatsData = GsonUtils.GSON.toJson(data);
-        // For compatible only, to be deprecated.
-        updateFollowerStatsCacheRequest.statsRows = new ArrayList<>();
+    }
+
+    void sendColumnStatsToFollowers(List<ColStatsData> stats) {
         SystemInfoService.HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
         for (Frontend frontend : Env.getCurrentEnv().getFrontends(null)) {
             if (selfNode.getHost().equals(frontend.getHost())) {
                 continue;
             }
-            sendStats(frontend, updateFollowerStatsCacheRequest);
+            for (ColStatsData data : stats) {
+                if (!sendStats(frontend, buildFollowerColumnStatsRequest(data))) {
+                    break;
+                }
+            }
         }
     }
 
+    private TUpdateFollowerStatsCacheRequest buildFollowerColumnStatsRequest(ColStatsData data) {
+        StatsId id = data.statsId;
+        StatisticsCacheKey key = new StatisticsCacheKey(id.catalogId, id.dbId, id.tblId, id.idxId, id.colId);
+        TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest = new TUpdateFollowerStatsCacheRequest();
+        updateFollowerStatsCacheRequest.key = GsonUtils.GSON.toJson(key);
+        updateFollowerStatsCacheRequest.colStatsData = GsonUtils.GSON.toJson(data);
+        // For compatible only, to be deprecated.
+        updateFollowerStatsCacheRequest.statsRows = new ArrayList<>();
+        return updateFollowerStatsCacheRequest;
+    }
+
+    boolean invalidateFollowerStats(InvalidateStatsTarget target) {
+        TInvalidateFollowerStatsCacheRequest request = new TInvalidateFollowerStatsCacheRequest();
+        request.key = GsonUtils.GSON.toJson(target);
+        SystemInfoService.HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
+        boolean acknowledged = false;
+        for (Frontend frontend : Env.getCurrentEnv().getFrontends(null)) {
+            if (selfNode.getHost().equals(frontend.getHost())) {
+                continue;
+            }
+            acknowledged |= invalidateStats(frontend, request);
+        }
+        return acknowledged;
+    }
+
+    // Register while holding the publication lock. Run or dispatch the action after releasing it.
+    FollowerUpdate orderFollowerUpdate(long tableId, Runnable update) {
+        return new FollowerUpdate(tableId, update);
+    }
+
+    final class FollowerUpdate implements Runnable {
+        private final long tableId;
+        private final Runnable update;
+        private final CompletableFuture<Void> current = new CompletableFuture<>();
+        private final CompletableFuture<Void> previous;
+
+        private FollowerUpdate(long tableId, Runnable update) {
+            this.tableId = tableId;
+            this.update = update;
+            previous = followerUpdates.put(tableId, current);
+        }
+
+        @Override
+        public void run() {
+            try {
+                if (previous != null) {
+                    previous.join();
+                }
+                update.run();
+            } finally {
+                current.complete(null);
+                followerUpdates.remove(tableId, current);
+            }
+        }
+
+        void dispatch() {
+            // Bound notifications waiting for an earlier batch as well as those already queued to an executor.
+            if (!asyncFollowerSlots.tryAcquire()) {
+                run();
+                return;
+            }
+            Runnable send = () -> {
+                try {
+                    run();
+                } finally {
+                    asyncFollowerSlots.release();
+                }
+            };
+            if (previous == null) {
+                followerUpdateExecutor.execute(send);
+            } else {
+                previous.thenRunAsync(send, followerUpdateExecutor);
+            }
+        }
+    }
+
+    // Continue with later columns after a rejected update, but stop this batch on a broken connection.
     @VisibleForTesting
-    public void sendStats(Frontend frontend, TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
+    public boolean sendStats(Frontend frontend, TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
         TNetworkAddress address = new TNetworkAddress(frontend.getHost(), frontend.getRpcPort());
         FrontendService.Client client = null;
+        boolean connectionAvailable = true;
         try {
             client = ClientPool.frontendPool.borrowObject(address);
             client.updateStatsCache(updateFollowerStatsCacheRequest);
         } catch (Throwable t) {
+            connectionAvailable = client != null && !(t instanceof TTransportException);
             LOG.warn("Failed to sync stats to follower: {}", address, t);
         } finally {
             if (client != null) {
-                ClientPool.frontendPool.returnObject(address, client);
+                if (connectionAvailable) {
+                    ClientPool.frontendPool.returnObject(address, client);
+                } else {
+                    ClientPool.frontendPool.invalidateObject(address, client);
+                }
             }
         }
+        return connectionAvailable;
     }
 
     @VisibleForTesting

@@ -67,6 +67,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -239,6 +240,27 @@ public class PropertyAnalyzer {
     public static final String ENABLE_AUTO_ANALYZE_POLICY = "enable";
     public static final String DISABLE_AUTO_ANALYZE_POLICY = "disable";
     public static final String USE_CATALOG_AUTO_ANALYZE_POLICY = "base_on_catalog";
+    public static final String PROPERTIES_AUTO_ANALYZE_MODE = "auto_analyze_mode";
+
+    public enum AutoAnalyzeMode {
+        DEFAULT, SAMPLE, FULL;
+
+        public static AutoAnalyzeMode fromPropertyValue(String value) {
+            return valueOf(value.toUpperCase(Locale.ROOT));
+        }
+
+        public String toPropertyValue() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    public static String analyzeAutoAnalyzeMode(String value) throws AnalysisException {
+        try {
+            return AutoAnalyzeMode.fromPropertyValue(Strings.nullToEmpty(value)).toPropertyValue();
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException(PROPERTIES_AUTO_ANALYZE_MODE + " must be default, sample or full");
+        }
+    }
 
     // compaction policy
     public static final String SIZE_BASED_COMPACTION_POLICY = "size_based";

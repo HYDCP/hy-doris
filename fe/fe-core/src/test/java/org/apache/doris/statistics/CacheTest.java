@@ -305,9 +305,9 @@ public class CacheTest extends TestWithFeService {
 
         new MockUp<StatisticsCache>() {
             @Mock
-            private void sendStats(Frontend frontend,
+            private boolean sendStats(Frontend frontend,
                     TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
-                // DO NONTHING
+                return true;
             }
         };
         StatisticsCache statisticsCache = new StatisticsCache();
@@ -349,9 +349,9 @@ public class CacheTest extends TestWithFeService {
 
         new MockUp<StatisticsCache>() {
             @Mock
-            private void sendStats(Frontend frontend,
+            private boolean sendStats(Frontend frontend,
                     TUpdateFollowerStatsCacheRequest updateFollowerStatsCacheRequest) {
-                // DO NOTHING
+                return true;
             }
         };
         StatisticsCache statisticsCache = new StatisticsCache();

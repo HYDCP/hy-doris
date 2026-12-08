@@ -50,6 +50,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.mtmv.MTMVRefreshContext;
@@ -3558,6 +3559,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
         return properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_POLICY)
                 .equalsIgnoreCase(PropertyAnalyzer.ENABLE_AUTO_ANALYZE_POLICY);
+    }
+
+    public AutoAnalyzeMode getAutoAnalyzeMode() {
+        readLock();
+        try {
+            Map<String, String> properties = tableProperty == null ? null : tableProperty.getProperties();
+            String value = properties == null ? null : properties.get(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE);
+            return value == null ? AutoAnalyzeMode.DEFAULT : AutoAnalyzeMode.fromPropertyValue(value);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    // The caller holds the table write lock or is constructing the table.
+    public void setAutoAnalyzeMode(String value) {
+        getOrCreatTableProperty().modifyTableProperties(PropertyAnalyzer.PROPERTIES_AUTO_ANALYZE_MODE, value);
     }
 
     @VisibleForTesting

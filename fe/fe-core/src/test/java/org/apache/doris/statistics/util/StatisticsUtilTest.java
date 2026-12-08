@@ -19,8 +19,10 @@ package org.apache.doris.statistics.util;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Type;
@@ -29,6 +31,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
@@ -44,6 +47,7 @@ import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.rpc.RpcException;
+import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.statistics.ColStatsMeta;
 import org.apache.doris.statistics.ResultRow;
@@ -64,9 +68,11 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 class StatisticsUtilTest {
     @Test
@@ -373,6 +379,52 @@ class StatisticsUtilTest {
         tableMeta.partitionChanged.set(false);
         tableMeta.updatedRows.set(85);
         Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, Pair.of("index", column.getName())));
+    }
+
+    @Test
+    void testAutoAnalyzeModePartitionRefresh() {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        Mockito.when(table.getRowCount()).thenReturn(100L);
+        MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(index.getRowCount()).thenReturn(Long.MAX_VALUE);
+        Mockito.when(table.getPartitions()).thenReturn(Collections.singletonList(new Partition(1, "p", index, null)));
+        TableStatsMeta tableMeta = new TableStatsMeta();
+        tableMeta.partitionChanged.set(false);
+        tableMeta.partitionUpdateRows.put(1L, 10L);
+        ColStatsMeta columnMeta = new ColStatsMeta(0, AnalysisInfo.AnalysisMethod.SAMPLE,
+                AnalysisInfo.AnalysisType.FUNDAMENTALS, AnalysisInfo.JobType.SYSTEM, 0, 100, 0, 0, null);
+        new MockUp<AnalysisManager>() {
+            @Mock
+            public TableStatsMeta findTableStatsStatus(long tblId) {
+                return tableMeta;
+            }
+        };
+        new MockUp<TableStatsMeta>() {
+            @Mock
+            public ColStatsMeta findColumnStatsMeta(String indexName, String colName) {
+                return columnMeta;
+            }
+        };
+        Pair<String, String> column = Pair.of("t", "v");
+        columnMeta.partitionUpdateRows = null;
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.SAMPLE, false));
+        Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.DEFAULT, true));
+        columnMeta.partitionUpdateRows = new ConcurrentHashMap<>();
+        columnMeta.partitionUpdateRows.put(1L, 5L);
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.DEFAULT, true));
+        Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
+        columnMeta.partitionUpdateRows.put(1L, 10L);
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, false));
+        Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
+        columnMeta.analysisMethod = AnalysisInfo.AnalysisMethod.FULL;
+        columnMeta.fullPartitionSnapshot = true;
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
+        columnMeta.partitionUpdateRows.put(1L, -1L);
+        Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
+        tableMeta.userInjected = true;
+        Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
     }
 
     @Test

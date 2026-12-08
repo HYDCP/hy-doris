@@ -3802,15 +3802,19 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     public TStatus invalidateStatsCache(TInvalidateFollowerStatsCacheRequest request) throws TException {
         InvalidateStatsTarget target = GsonUtils.GSON.fromJson(request.key, InvalidateStatsTarget.class);
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
-        TableStatsMeta tableStats = analysisManager.findTableStatsStatus(target.tableId);
         PartitionNames partitionNames = null;
         if (target.partitions != null) {
             partitionNames = new PartitionNames(false, new ArrayList<>(target.partitions));
         }
-        if (target.isTruncate) {
+        if (target.cacheOnly) {
+            // The journal orders metadata changes independently of this cache notification.
+            analysisManager.invalidateLocalStats(target.catalogId, target.dbId, target.tableId,
+                    target.columns, null, partitionNames);
+        } else if (target.isTruncate) {
             analysisManager.submitAsyncDropStatsTask(target.catalogId, target.dbId,
                     target.tableId, partitionNames, false);
         } else {
+            TableStatsMeta tableStats = analysisManager.findTableStatsStatus(target.tableId);
             analysisManager.invalidateLocalStats(target.catalogId, target.dbId, target.tableId,
                     target.columns, tableStats, partitionNames);
         }

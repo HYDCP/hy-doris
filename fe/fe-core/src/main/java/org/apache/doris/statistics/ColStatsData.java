@@ -186,6 +186,10 @@ public class ColStatsData {
         return value == null || value.equalsIgnoreCase("NULL");
     }
 
+    boolean isInconsistentAllNullSample() {
+        return count > 0 && ndv == 0 && nullCount == count && (!isNull(minLit) || !isNull(maxLit));
+    }
+
     public boolean isValid() {
         if (ndv > 10 * count) {
             String message = String.format("ColStatsData ndv too large. %s", toSQL(true));
