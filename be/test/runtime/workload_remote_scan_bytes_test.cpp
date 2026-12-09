@@ -17,6 +17,8 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "runtime/runtime_query_statistics_mgr.h"
 #include "runtime/workload_management/workload_sched_policy.h"
 
@@ -66,7 +68,7 @@ TEST(WorkloadRemoteScanBytesTest, PublishesOnlyEligibleHdfsBytes) {
     RuntimeQueryStatisticsMgr mgr;
     auto unsupported = std::make_shared<QueryStatistics>();
     unsupported->add_scan_bytes_from_remote_storage(1000);
-    mgr.register_query_statistics("mixed", unsupported, {}, TQueryType::SELECT);
+    mgr.register_query_statistics("mixed", unsupported, {}, TQueryType::SELECT, std::nullopt);
 
     WorkloadQueryInfo query {};
     mgr.get_metric_map("mixed", query.metric_map);
@@ -87,10 +89,10 @@ TEST(WorkloadRemoteScanBytesTest, PublishesOnlyEligibleHdfsBytes) {
 
     auto hive = std::make_shared<QueryStatistics>();
     hive->add_hdfs_workload_scan_bytes(25);
-    mgr.register_query_statistics("mixed", hive, {}, TQueryType::SELECT);
+    mgr.register_query_statistics("mixed", hive, {}, TQueryType::SELECT, std::nullopt);
     auto paimon = std::make_shared<QueryStatistics>();
     paimon->add_hdfs_workload_scan_bytes(40);
-    mgr.register_query_statistics("mixed", paimon, {}, TQueryType::SELECT);
+    mgr.register_query_statistics("mixed", paimon, {}, TQueryType::SELECT, std::nullopt);
     mgr.get_metric_map("mixed", query.metric_map);
     EXPECT_EQ("65", query.metric_map.at(SCAN_BYTES_FROM_REMOTE_STORAGE));
     EXPECT_TRUE(policy.is_match(&query));
