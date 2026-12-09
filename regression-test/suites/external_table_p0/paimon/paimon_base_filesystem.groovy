@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_docker_doris,new_catalog_property") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
 
@@ -172,16 +174,34 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
             order by i.id, p.c13
         """
         sql "set enable_preload_external_metadata = true"
+        sql "set enable_profile = true"
+        def profileAction = new ProfileAction(context)
         for (boolean useJni : [false, true]) {
             sql "set force_jni_scanner = ${useJni}"
-            sql "set enable_paimon_split_outside_lock = false"
+            sql "set external_scan_split_outside_lock_mode = 'OFF'"
             def expected = sql mixedQuery
-            sql "set enable_paimon_split_outside_lock = true"
-            assertEquals(expected, sql(mixedQuery))
+            sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
+            def token = "external_split_" + UUID.randomUUID().toString()
+            def profiledQuery = mixedQuery.replaceFirst("select", "select /* " + token + " */")
+            assertEquals(expected, sql(profiledQuery))
+            String profile = ""
+            for (int retry = 0; retry < 20 && !profile.contains("paimon_plan_splits/outside_lock"); retry++) {
+                def entry = profileAction.getProfileList().find {
+                    it["Sql Statement"].toString().contains(token)
+                }
+                if (entry != null) {
+                    profile = profileAction.getProfile(entry["Profile ID"].toString())
+                }
+                if (!profile.contains("paimon_plan_splits/outside_lock")) {
+                    Thread.sleep(200)
+                }
+            }
+            assertTrue(profile.contains("paimon_plan_splits/outside_lock"))
         }
     } finally {
-        sql "set enable_paimon_split_outside_lock = false"
+        sql "set external_scan_split_outside_lock_mode = 'OFF'"
         sql "set enable_preload_external_metadata = false"
+        sql "set enable_profile = false"
         sql """set force_jni_scanner=false"""
     }
 }

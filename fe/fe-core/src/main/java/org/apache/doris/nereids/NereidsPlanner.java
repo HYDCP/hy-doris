@@ -35,6 +35,11 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.FileQueryScanNode;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.hive.HiveMetaStoreCache;
+import org.apache.doris.datasource.hive.source.HiveScanNode;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.PreparedSplits;
@@ -85,10 +90,12 @@ import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.thrift.TQueryCacheParam;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.logging.log4j.LogManager;
@@ -98,8 +105,10 @@ import java.io.IOException;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -129,8 +138,48 @@ public class NereidsPlanner extends Planner {
     // The cost of optimized plan
     private double cost = 0;
     private LogicalPlanAdapter logicalPlanAdapter;
-    private boolean preparePaimonSplits;
-    private Map<SplitRequest, PreparedSplits> preparedPaimonSplits;
+    private boolean prepareExternalSplits;
+    private ExternalSplits preparedExternalSplits;
+    private Map<List<String>, TableIf> splitSourceBindings;
+
+    static final class RetryWithoutPreparedSplits extends RuntimeException {
+        RetryWithoutPreparedSplits(String reason) {
+            super(reason);
+        }
+    }
+
+    private static final class HiveCacheVersion {
+        private final HiveMetaStoreCache cache;
+        private final long generation;
+
+        private HiveCacheVersion(HiveMetaStoreCache cache, long generation) {
+            this.cache = cache;
+            this.generation = generation;
+        }
+
+        boolean isCurrent() {
+            return generation >= 0 && cache.getScanGeneration() == generation;
+        }
+    }
+
+    private static final class ExternalSplits {
+        final Map<SplitRequest, PreparedSplits> paimon = new LinkedHashMap<>();
+        final Map<HiveScanNode.SplitRequest, Deque<HiveScanNode.PreparedSplits>> hive = new LinkedHashMap<>();
+        final List<HiveScanNode.PreparedSplits> hiveResources = new ArrayList<>();
+        final List<HiveScanNode> attached = new ArrayList<>();
+        int appliedScans;
+
+        void abort() {
+            hiveResources.forEach(HiveScanNode.PreparedSplits::close);
+            for (HiveScanNode scan : attached) {
+                try {
+                    scan.stop();
+                } catch (RuntimeException e) {
+                    LOG.debug("Failed to stop an abandoned Hive scan", e);
+                }
+            }
+        }
+    }
 
     public NereidsPlanner(StatementContext statementContext) {
         this.statementContext = statementContext;
@@ -158,21 +207,46 @@ public class NereidsPlanner extends Planner {
 
         PhysicalProperties requireProperties = buildInitRequireProperties();
         statementContext.getStopwatch().reset().start();
+        boolean planned = false;
         try {
             boolean showPlanProcess = showPlanProcess(queryStmt.getExplainOptions());
-            preparePaimonSplits = explainLevel == ExplainLevel.NONE && !Config.isCloudMode()
+            prepareExternalSplits = explainLevel == ExplainLevel.NONE && !Config.isCloudMode()
                     && !statementContext.isPrepareStage() && statementContext.getPlaceholders().isEmpty()
                     && statementContext.getPlannerHooks().isEmpty();
-            planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, plan -> {
+            Consumer<Plan> finishPlan = plan -> {
                 setOptimizedPlan(plan);
                 if (plan instanceof PhysicalPlan) {
                     physicalPlan = (PhysicalPlan) plan;
                     distribute(physicalPlan, explainLevel);
                 }
-            });
+            };
+            try {
+                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+            } catch (RetryWithoutPreparedSplits e) {
+                // planWithLock has already released the locks. Recollect the whole statement once.
+                clearPreparedSplits();
+                prepareExternalSplits = false;
+                checkExternalSplitDeadline(statementContext.getConnectContext());
+                recordSplitPlanning("fallback", e.getMessage());
+                statementContext.clearCollectedTables();
+                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+            }
+            if (preparedExternalSplits != null) {
+                if (preparedExternalSplits.appliedScans > 0) {
+                    recordSplitPlanning("used", "");
+                } else {
+                    clearPreparedSplits();
+                    recordSplitPlanning("skipped", "no external scans in the final plan");
+                }
+            }
+            planned = true;
         } finally {
-            preparePaimonSplits = false;
-            preparedPaimonSplits = null;
+            if (!planned) {
+                clearPreparedSplits();
+            }
+            prepareExternalSplits = false;
+            preparedExternalSplits = null;
+            splitSourceBindings = null;
             statementContext.getStopwatch().stop();
         }
     }
@@ -390,14 +464,44 @@ public class NereidsPlanner extends Planner {
             LOG.debug("Start collect and lock table");
         }
         collectTables(showPlanProcess);
+        if (!prepareExternalSplits && splitSourceBindings != null) {
+            statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
+        }
+        ExternalScanSplitOutsideLockMode mode = statementContext.getConnectContext().getSessionVariable()
+                .getExternalScanSplitOutsideLockMode();
+        boolean eligible = canPrepareExternalSplits(mode);
+        Map<HMSExternalTable, HiveCacheVersion> hiveVersions = new IdentityHashMap<>();
+        if (eligible) {
+            splitSourceBindings = new LinkedHashMap<>(statementContext.getTables());
+            recordSplitPlanning("preparing", "");
+            for (TableIf table : statementContext.getTables().values()) {
+                if (table instanceof HMSExternalTable) {
+                    HMSExternalTable hive = (HMSExternalTable) table;
+                    HiveMetaStoreCache cache = statementContext.getConnectContext().getEnv().getExtMetaCacheMgr()
+                            .getMetaStoreCache((HMSExternalCatalog) hive.getCatalog());
+                    hiveVersions.put(hive, new HiveCacheVersion(cache, cache.getScanGeneration()));
+                }
+            }
+        } else if (prepareExternalSplits && mode != ExternalScanSplitOutsideLockMode.OFF) {
+            recordSplitPlanning("skipped", "statement or scan not eligible");
+        }
+
         ExternalMetadataPreloadResult preloadResult = new PreloadExternalMetadata().executePreload(statementContext);
-        if (canPreparePaimonSplits()) {
-            List<ExternalTablePreloadInfo> pinnedTables =
-                    new ArrayList<>(statementContext.getExternalTablePreloadInfos());
-            preparedPaimonSplits = preparePaimonSplitsOutsideLock(pinnedTables);
+        if (eligible && preloadResult.isExecuted()) {
+            verifyHiveVersions(hiveVersions);
+            Map<List<String>, TableIf> originalBindings = splitSourceBindings;
+            Map<List<String>, TableIf> originalTargets = new LinkedHashMap<>(statementContext.getInsertTargetTables());
+            Stopwatch timer = statementContext.getStopwatch();
+            timer.stop();
+            try {
+                preparedExternalSplits = prepareSplitsOutsideLock(originalBindings, originalTargets, hiveVersions);
+            } finally {
+                timer.start();
+            }
             statementContext.clearCollectedTables();
             collectTables(showPlanProcess);
-            verifyPinnedPaimonTables(statementContext, pinnedTables);
+            verifySplitBindings(statementContext, originalBindings, originalTargets);
+            verifyHiveVersions(hiveVersions);
         }
         statementContext.setExternalMetadataPreloadResult(preloadResult);
         if (statementContext.getConnectContext().getExecutor() != null && preloadResult.isExecuted()) {
@@ -422,7 +526,7 @@ public class NereidsPlanner extends Planner {
                     .setNereidsLockTableStartTime(TimeUtils.getStartTimeMs());
         }
         PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES, statementContext::lock);
-        if (preparedPaimonSplits != null) {
+        if (preparedExternalSplits != null) {
             statementContext.verifyCollectedOlapBindings();
         }
         cascadesContext.setCteContext(new CTEContext());
@@ -441,101 +545,214 @@ public class NereidsPlanner extends Planner {
                 () -> keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector().collect()));
     }
 
-    private boolean canPreparePaimonSplits() {
-        SessionVariable variables = statementContext.getConnectContext().getSessionVariable();
-        return preparePaimonSplits && variables.isEnablePaimonSplitOutsideLock()
+    private boolean canPrepareExternalSplits(ExternalScanSplitOutsideLockMode mode) {
+        return prepareExternalSplits && mode != ExternalScanSplitOutsideLockMode.OFF
+                && statementContext.getConnectContext().getSessionVariable().isEnablePreloadExternalMetadata()
                 && statementContext.hasAnyPlanReadLockTable()
-                && statementContext.getTables().values().stream().allMatch(
-                        table -> table instanceof PaimonExternalTable || table.getClass() == OlapTable.class)
+                && statementContext.getInsertTargetTables().values().stream()
+                        .allMatch(table -> table.getClass() == OlapTable.class)
+                && statementContext.getTables().values().stream().allMatch(table -> table.getClass() == OlapTable.class
+                        || allowsSplitPreparation(mode, table))
                 && !statementContext.getExternalTablePreloadInfos().isEmpty()
                 && statementContext.getExternalTablePreloadInfos().stream().allMatch(info ->
-                        info.getTable() instanceof PaimonExternalTable && info.shouldPreloadLatestSnapshot()
-                                && statementContext.getSnapshot(info.getTable()).isPresent());
+                        allowsSplitPreparation(mode, info.getTable()) && info.shouldPreloadLatestSnapshot());
     }
 
-    private void verifyPinnedPaimonTables(StatementContext state, Collection<ExternalTablePreloadInfo> pinned) {
+    static boolean allowsSplitPreparation(ExternalScanSplitOutsideLockMode mode, TableIf table) {
+        if (table instanceof PaimonExternalTable) {
+            return mode.includesPaimon();
+        }
+        if (mode.includesHive() && table instanceof HMSExternalTable) {
+            HMSExternalTable hive = (HMSExternalTable) table;
+            return hive.getDlaType() == HMSExternalTable.DLAType.HIVE && !hive.isHiveTransactionalTable();
+        }
+        return false;
+    }
+
+    private void recordSplitPlanning(String status, String reason) {
+        ConnectContext context = statementContext.getConnectContext();
+        SummaryProfile summary = SummaryProfile.getSummaryProfile(context);
+        if (summary != null) {
+            summary.setExternalScanSplitPlanning(
+                    context.getSessionVariable().getExternalScanSplitOutsideLockMode().name(), status, reason);
+        }
+    }
+
+    private void clearPreparedSplits() {
+        if (preparedExternalSplits != null) {
+            preparedExternalSplits.abort();
+            preparedExternalSplits = null;
+        }
+    }
+
+    private static void verifyHiveVersions(Map<HMSExternalTable, HiveCacheVersion> versions) {
+        if (versions.values().stream().anyMatch(version -> !version.isCurrent())) {
+            throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
+        }
+    }
+
+    static void verifySplitBindings(StatementContext state, Map<List<String>, TableIf> source,
+            Map<List<String>, TableIf> target) {
+        if (!sameSplitBindings(state.getTables(), source)
+                || !sameSplitBindings(state.getInsertTargetTables(), target)) {
+            throw new RetryWithoutPreparedSplits("table binding changed during split preparation");
+        }
         for (ExternalTablePreloadInfo info : state.getExternalTablePreloadInfos()) {
-            if (info.getTable() instanceof PaimonExternalTable && pinned.stream()
-                    .noneMatch(previous -> previous.getTable() == info.getTable())) {
-                throw new AnalysisException("Paimon table binding changed during planning; retry the statement");
+            if (info.getTable() instanceof PaimonExternalTable
+                    && (!info.shouldPreloadLatestSnapshot() || !state.getSnapshot(info.getTable()).isPresent())) {
+                throw new RetryWithoutPreparedSplits("Paimon latest snapshot could not be reused");
             }
         }
     }
 
-    private Map<SplitRequest, PreparedSplits> preparePaimonSplitsOutsideLock(
-            List<ExternalTablePreloadInfo> pinnedTables) {
-        ConnectContext connectContext = statementContext.getConnectContext();
-        StatementContext original = connectContext.getStatementContext();
-        SessionVariable sessionVariables = connectContext.getSessionVariable();
+    private static boolean sameSplitBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
+        return actual.size() == saved.size() && saved.entrySet().stream()
+                .allMatch(entry -> actual.get(entry.getKey()) == entry.getValue());
+    }
+
+    private ExternalSplits prepareSplitsOutsideLock(Map<List<String>, TableIf> sources,
+            Map<List<String>, TableIf> targets, Map<HMSExternalTable, HiveCacheVersion> hiveVersions) {
+        ConnectContext context = statementContext.getConnectContext();
+        StatementContext original = context.getStatementContext();
+        SessionVariable session = context.getSessionVariable();
         LogicalPlan plan = (LogicalPlan) cascadesContext.getRewritePlan();
         PhysicalProperties properties = cascadesContext.getCurrentJobContext().getRequiredProperties();
-        StatementContext previewContext = statementContext.newPaimonSplitPreview();
+        StatementContext previewContext = statementContext.newExternalSplitPreview();
         NereidsPlanner preview = new NereidsPlanner(previewContext);
+        ExternalSplits prepared = new ExternalSplits();
+        boolean success = false;
         try {
-            connectContext.setSessionVariable(VariableMgr.cloneSessionVariable(sessionVariables));
-            connectContext.setStatementContext(previewContext);
-            Map<SplitRequest, PaimonScanNode> requests = previewContext.collectPaimonSplitRequests(() -> {
-                preview.initCascadesContext(plan, properties);
-                preview.collectTables(false);
-                verifyPinnedPaimonTables(previewContext, pinnedTables);
-                PlanningDiagnostics.runPhase(connectContext, Phase.LOCK_TABLES, previewContext::lock);
-                previewContext.verifyCollectedOlapBindings();
-                preview.cascadesContext.setCteContext(new CTEContext());
-                PhysicalPlan physical = (PhysicalPlan) preview.planWithoutLock(plan, properties,
-                        ExplainLevel.NONE, false);
-                Map<SplitRequest, PaimonScanNode> scans = new LinkedHashMap<>();
-                PlanTranslatorContext translation = new PlanTranslatorContext(preview.cascadesContext);
-                new PhysicalPlanTranslator(translation, null).translatePlan(physical, nodes -> {
-                    for (ScanNode node : nodes) {
-                        if (node instanceof PaimonScanNode) {
-                            PaimonScanNode scan = (PaimonScanNode) node;
-                            if (scan.supportsSplitPreparation()) {
-                                scans.putIfAbsent(scan.splitRequest(), scan);
+            context.setSessionVariable(VariableMgr.cloneSessionVariable(session));
+            context.setStatementContext(previewContext);
+            Map<SplitRequest, PaimonScanNode> paimonRequests = new LinkedHashMap<>();
+            Map<HiveScanNode, HiveScanNode.SplitRequest> hiveRequests = new LinkedHashMap<>();
+            PlanningDiagnostics.runPhase(context, Phase.EXTERNAL_SPLIT_PREVIEW, () -> {
+                previewContext.getStopwatch().start();
+                try {
+                    previewContext.collectExternalSplitRequests(() -> {
+                        preview.initCascadesContext(plan, properties);
+                        preview.collectTables(false);
+                        verifySplitBindings(previewContext, sources, targets);
+                        PlanningDiagnostics.runPhase(context, Phase.LOCK_TABLES, previewContext::lock);
+                        previewContext.verifyCollectedOlapBindings();
+                        preview.cascadesContext.setCteContext(new CTEContext());
+                        PhysicalPlan physical = (PhysicalPlan) preview.planWithoutLock(plan, properties,
+                                ExplainLevel.NONE, false);
+                        PlanTranslatorContext translation = new PlanTranslatorContext(preview.cascadesContext);
+                        new PhysicalPlanTranslator(translation, null).translatePlan(physical, nodes -> {
+                            for (ScanNode node : nodes) {
+                                if (node instanceof PaimonScanNode) {
+                                    PaimonScanNode scan = (PaimonScanNode) node;
+                                    if (!scan.supportsSplitPreparation()) {
+                                        throw new RetryWithoutPreparedSplits("unsupported Paimon scan");
+                                    }
+                                    paimonRequests.putIfAbsent(scan.splitRequest(), scan);
+                                } else if (node instanceof HiveScanNode) {
+                                    HiveScanNode scan = (HiveScanNode) node;
+                                    HiveCacheVersion version = hiveVersions.get(scan.getTargetTable());
+                                    if (version == null) {
+                                        throw new RetryWithoutPreparedSplits(
+                                                "Hive scan binding changed during preview");
+                                    }
+                                    hiveRequests.put(scan, scan.splitRequest(version.cache, version.generation));
+                                } else if (node instanceof FileQueryScanNode) {
+                                    throw new RetryWithoutPreparedSplits("unsupported external file scan");
+                                }
                             }
-                        }
-                    }
-                }, false);
-                return scans;
+                        }, false);
+                        return null;
+                    });
+                } finally {
+                    previewContext.getStopwatch().stop();
+                }
             });
-
-            Map<SplitRequest, PreparedSplits> prepared = new LinkedHashMap<>();
-            for (Map.Entry<SplitRequest, PaimonScanNode> entry : requests.entrySet()) {
-                checkPaimonSplitDeadline(connectContext);
-                prepared.put(entry.getKey(), entry.getValue().prepareSplits(entry.getKey()));
-            }
-            checkPaimonSplitDeadline(connectContext);
+            PlanningDiagnostics.runPhase(context, Phase.PREPARE_EXTERNAL_SPLITS, () -> {
+                try {
+                    for (Map.Entry<SplitRequest, PaimonScanNode> entry : paimonRequests.entrySet()) {
+                        checkExternalSplitDeadline(context);
+                        prepared.paimon.put(entry.getKey(), entry.getValue().prepareSplits(entry.getKey()));
+                    }
+                    for (Map.Entry<HiveScanNode, HiveScanNode.SplitRequest> entry : hiveRequests.entrySet()) {
+                        long remaining = checkExternalSplitDeadline(context);
+                        HiveScanNode.SplitRequest request = entry.getValue();
+                        if (!request.isCurrent()) {
+                            throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
+                        }
+                        HiveScanNode.PreparedSplits splits = entry.getKey().prepareSplits(request,
+                                Math.min(30000L, remaining));
+                        prepared.hiveResources.add(splits);
+                        prepared.hive.computeIfAbsent(request, key -> new ArrayDeque<>()).addLast(splits);
+                    }
+                } catch (UserException e) {
+                    throw new AnalysisException(e.getMessage(), e);
+                }
+                checkExternalSplitDeadline(context);
+                verifyHiveVersions(hiveVersions);
+            });
+            success = true;
             return prepared;
-        } catch (UserException e) {
-            throw new AnalysisException(e.getMessage(), e);
         } finally {
-            connectContext.setStatementContext(original);
-            connectContext.setSessionVariable(sessionVariables);
+            if (!success) {
+                prepared.abort();
+            }
+            context.setStatementContext(original);
+            context.setSessionVariable(session);
         }
     }
 
-    private void checkPaimonSplitDeadline(ConnectContext context) {
+    private static long checkExternalSplitDeadline(ConnectContext context) {
         if (context.isKilled() || Thread.currentThread().isInterrupted()) {
-            throw new AnalysisException("Query cancelled during Paimon split planning");
+            throw new AnalysisException("Query cancelled during external split planning");
         }
         long timeoutMs = context.getExecTimeout() * 1000L;
-        if (context.getStartTime() > 0 && timeoutMs > 0
-                && System.currentTimeMillis() - context.getStartTime() >= timeoutMs) {
-            throw new AnalysisException("Query timed out during Paimon split planning");
+        if (context.getStartTime() <= 0 || timeoutMs <= 0) {
+            return Long.MAX_VALUE;
         }
+        long remaining = timeoutMs - (System.currentTimeMillis() - context.getStartTime());
+        if (remaining <= 0) {
+            throw new AnalysisException("Query timed out during external split planning");
+        }
+        return remaining;
     }
 
-    private void usePreparedPaimonSplits(List<ScanNode> scanNodes) {
+    private void usePreparedExternalSplits(List<ScanNode> scanNodes) {
+        Map<PaimonScanNode, PreparedSplits> paimonMatches = new LinkedHashMap<>();
+        Map<HiveScanNode, HiveScanNode.PreparedSplits> hiveMatches = new LinkedHashMap<>();
         for (ScanNode node : scanNodes) {
             if (node instanceof PaimonScanNode) {
                 PaimonScanNode scan = (PaimonScanNode) node;
                 PreparedSplits splits = scan.supportsSplitPreparation()
-                        ? preparedPaimonSplits.get(scan.splitRequest()) : null;
+                        ? preparedExternalSplits.paimon.get(scan.splitRequest()) : null;
                 if (splits == null) {
-                    throw new AnalysisException("Paimon scan inputs changed during planning; retry the statement");
+                    throw new RetryWithoutPreparedSplits("Paimon scan inputs changed during planning");
                 }
-                scan.usePreparedSplits(splits);
+                paimonMatches.put(scan, splits);
+            } else if (node instanceof HiveScanNode) {
+                HiveScanNode scan = (HiveScanNode) node;
+                HiveMetaStoreCache cache = statementContext.getConnectContext().getEnv().getExtMetaCacheMgr()
+                        .getMetaStoreCacheIfPresent(scan.getTargetTable().getDatabase().getCatalog().getId());
+                if (cache == null) {
+                    throw new RetryWithoutPreparedSplits("Hive catalog cache changed during planning");
+                }
+                HiveScanNode.SplitRequest request = scan.splitRequest(cache, cache.getScanGeneration());
+                Deque<HiveScanNode.PreparedSplits> matches = preparedExternalSplits.hive.get(request);
+                if (!request.isCurrent() || matches == null || matches.isEmpty()) {
+                    throw new RetryWithoutPreparedSplits("Hive scan inputs changed during planning");
+                }
+                hiveMatches.put(scan, matches.removeFirst());
+            } else if (node instanceof FileQueryScanNode) {
+                throw new RetryWithoutPreparedSplits("external scan type changed during planning");
             }
         }
+        if (preparedExternalSplits.hive.keySet().stream().anyMatch(request -> !request.isCurrent())) {
+            throw new RetryWithoutPreparedSplits("Hive metadata changed before attaching prepared splits");
+        }
+        // Dispose of batches eliminated by the final optimizer before attaching any of the remaining batches.
+        preparedExternalSplits.hive.values().forEach(queue -> queue.forEach(HiveScanNode.PreparedSplits::close));
+        paimonMatches.forEach(PaimonScanNode::usePreparedSplits);
+        hiveMatches.forEach(HiveScanNode::usePreparedSplits);
+        preparedExternalSplits.attached.addAll(hiveMatches.keySet());
+        preparedExternalSplits.appliedScans = paimonMatches.size() + hiveMatches.size();
     }
 
     protected void analyze(boolean showPlanProcess) {
@@ -618,8 +835,8 @@ public class NereidsPlanner extends Planner {
         if (sessionVariable.isPlayNereidsDump()) {
             return;
         }
-        PlanFragment root = preparedPaimonSplits == null ? physicalPlanTranslator.translatePlan(physicalPlan)
-                : physicalPlanTranslator.translatePlan(physicalPlan, this::usePreparedPaimonSplits, true);
+        PlanFragment root = preparedExternalSplits == null ? physicalPlanTranslator.translatePlan(physicalPlan)
+                : physicalPlanTranslator.translatePlan(physicalPlan, this::usePreparedExternalSplits, true);
 
         if (statementContext.getConnectContext().getExecutor() != null) {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()

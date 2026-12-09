@@ -987,13 +987,20 @@ public class InternalCatalog implements CatalogIf<Database> {
             return;
         }
         try {
+            dropTableWithoutCheckUnderDbLock(db, table, isView, forceDrop);
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
+    private void dropTableWithoutCheckUnderDbLock(Database db, Table table, boolean isView, boolean forceDrop)
+            throws DdlException {
+        try {
             LOG.info("drop table {} without check, force: {}", table.getQualifiedName(), forceDrop);
             dropTableInternal(db, table, isView, forceDrop, null, null);
         } catch (Exception e) {
             LOG.warn("drop table without check", e);
             throw e;
-        } finally {
-            db.writeUnlock();
         }
     }
 
@@ -1006,7 +1013,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         try {
             Table table = db.getTableNullable(tableId);
             if (table != null) {
-                dropTableInternal(db, table, false, true, null, null);
+                dropTableWithoutCheckUnderDbLock(db, table, false, true);
             }
         } finally {
             db.writeUnlock();

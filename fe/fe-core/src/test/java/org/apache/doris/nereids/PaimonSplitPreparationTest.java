@@ -35,17 +35,22 @@ class PaimonSplitPreparationTest {
     void writerRunsWhileSplitPreparationIsWaiting() throws Exception {
         OlapTable table = Mockito.spy(new OlapTable());
         Mockito.doReturn("internal.db.t").when(table).getNameWithFullQualifiers();
+        OlapTable target = Mockito.spy(new OlapTable());
+        Mockito.doReturn(123L).when(target).getId();
+        Mockito.doReturn("internal.db.sink").when(target).getNameWithFullQualifiers();
         StatementContext statement = new StatementContext(null, null);
-        StatementContext preview = statement.newPaimonSplitPreview();
+        StatementContext preview = statement.newExternalSplitPreview();
         preview.getTables().put(Arrays.asList("internal", "db", "t"), table);
+        preview.getInsertTargetTables().put(Arrays.asList("internal", "db", "sink"), target);
         CountDownLatch splitStarted = new CountDownLatch(1);
         CountDownLatch finishSplit = new CountDownLatch(1);
         ExecutorService planner = Executors.newSingleThreadExecutor();
         try {
             Future<?> query = planner.submit(() -> {
-                preview.collectPaimonSplitRequests(() -> {
+                preview.collectExternalSplitRequests(() -> {
                     preview.lock();
                     Mockito.verify(table).tryReadLock(1, TimeUnit.MINUTES);
+                    Mockito.verify(target).tryReadLock(1, TimeUnit.MINUTES);
                     Mockito.verify(table, Mockito.never()).readUnlock();
                     return null;
                 });
@@ -56,6 +61,8 @@ class PaimonSplitPreparationTest {
             Assertions.assertTrue(table.tryWriteLock(1, TimeUnit.SECONDS));
             try {
                 Assertions.assertFalse(query.isDone());
+                Assertions.assertTrue(target.tryWriteLock(1, TimeUnit.SECONDS));
+                target.writeUnlock();
             } finally {
                 table.writeUnlock();
             }
@@ -72,9 +79,9 @@ class PaimonSplitPreparationTest {
     void failedPreviewReleasesItsReadLock() {
         OlapTable table = Mockito.spy(new OlapTable());
         Mockito.doReturn("internal.db.t").when(table).getNameWithFullQualifiers();
-        StatementContext preview = new StatementContext(null, null).newPaimonSplitPreview();
+        StatementContext preview = new StatementContext(null, null).newExternalSplitPreview();
         preview.getTables().put(Arrays.asList("internal", "db", "t"), table);
-        Assertions.assertThrows(IllegalStateException.class, () -> preview.collectPaimonSplitRequests(() -> {
+        Assertions.assertThrows(IllegalStateException.class, () -> preview.collectExternalSplitRequests(() -> {
             preview.lock();
             throw new IllegalStateException("injected preview failure");
         }));

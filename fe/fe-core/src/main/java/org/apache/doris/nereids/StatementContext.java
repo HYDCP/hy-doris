@@ -285,14 +285,14 @@ public class StatementContext implements Closeable {
         }
     }
 
-    StatementContext newPaimonSplitPreview() {
+    StatementContext newExternalSplitPreview() {
         StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
         preview.snapshots.putAll(snapshots);
         preview.parsedStatement = parsedStatement;
         return preview;
     }
 
-    <T> T collectPaimonSplitRequests(Supplier<T> collect) {
+    <T> T collectExternalSplitRequests(Supplier<T> collect) {
         try {
             return collect.get();
         } finally {
@@ -310,6 +310,15 @@ public class StatementContext implements Closeable {
         insertTargetSchema.clear();
     }
 
+    void discardSnapshotsForReplacedTables(Map<List<String>, TableIf> previousBindings) {
+        // Snapshot keys are name-based; retain the statement's snapshot only for the same table object.
+        previousBindings.forEach((name, table) -> {
+            if (table instanceof MvccTable && table != tables.get(name)) {
+                snapshots.remove(new MvccTableInfo(table));
+            }
+        });
+    }
+
     void verifyCollectedOlapBindings() {
         verifyOlapBindings(tables);
         verifyOlapBindings(insertTargetTables);
@@ -320,9 +329,16 @@ public class StatementContext implements Closeable {
         for (Map.Entry<List<String>, TableIf> binding : bindings.entrySet()) {
             if (binding.getValue() instanceof OlapTable) {
                 List<String> name = binding.getKey();
-                if (RelationUtil.getTable(name, connectContext.getEnv()) != binding.getValue()) {
-                    throw new AnalysisException("Table changed during Paimon split planning: "
-                            + String.join(".", name));
+                TableIf current;
+                try {
+                    current = RelationUtil.getTable(name, connectContext.getEnv());
+                } catch (AnalysisException e) {
+                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                            "OLAP table disappeared during split planning: " + String.join(".", name));
+                }
+                if (current != binding.getValue()) {
+                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                            "OLAP table changed during split planning: " + String.join(".", name));
                 }
             }
         }

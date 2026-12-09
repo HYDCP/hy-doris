@@ -23,18 +23,33 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.hive.HiveMetaStoreCache;
+import org.apache.doris.datasource.hive.HiveMetaStoreCache.FileCacheValue;
+import org.apache.doris.datasource.hive.HiveMetaStoreCache.HiveFileStatus;
+import org.apache.doris.datasource.hive.HivePartition;
+import org.apache.doris.datasource.hive.ThriftHMSCachedClient;
+import org.apache.doris.datasource.hive.source.HiveScanNode;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.PreparedSplits;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.SplitRequest;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.gson.JsonObject;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
+import mockit.Mocked;
+import org.apache.hadoop.fs.BlockLocation;
+import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.SerDeInfo;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -51,12 +66,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 class PaimonSplitPlanningTest extends TestWithFeService {
     @TempDir
     Path warehouse;
+
+    @Mocked
+    private ThriftHMSCachedClient mockedHiveClient;
 
     @Test
     void planningRebindsOlapTableReplacedDuringPaimonSplitPreparation() throws Exception {
@@ -70,24 +92,11 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         OlapTable fact = (OlapTable) database.getTableNullable("fact");
         OlapTable replacement = (OlapTable) database.getTableNullable("fact_replacement");
 
-        Options options = new Options();
-        options.set("warehouse", warehouse.toUri().toString());
-        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
-            catalog.createDatabase("external_db", false);
-            Identifier id = Identifier.create("external_db", "data");
-            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
-            BatchWriteBuilder builder = catalog.getTable(id).newBatchWriteBuilder();
-            try (BatchTableWrite writer = builder.newWrite(); BatchTableCommit committer = builder.newCommit()) {
-                writer.write(GenericRow.of(2));
-                committer.commit(writer.prepareCommit());
-            }
-        }
-        createCatalog("create catalog local_paimon_split properties ('type' = 'paimon', 'warehouse' = '"
-                + warehouse.toUri() + "', 'fs.local.support' = 'true')");
+        createPaimonCatalog("local_paimon_split");
         VariableMgr.setVar(connectContext.getSessionVariable(),
                 new SetVar("enable_preload_external_metadata", new StringLiteral("true")));
         VariableMgr.setVar(connectContext.getSessionVariable(),
-                new SetVar("enable_paimon_split_outside_lock", new StringLiteral("true")));
+                new SetVar("external_scan_split_outside_lock_mode", new StringLiteral("PAIMON")));
         VariableMgr.setVar(connectContext.getSessionVariable(),
                 new SetVar("force_jni_scanner", new StringLiteral("true")));
 
@@ -110,13 +119,202 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         statement.setConnectContext(connectContext);
         statement.setOriginStatement(new OriginStatement(sql, 0));
         connectContext.setStatementContext(statement);
+        StmtExecutor executor = new StmtExecutor(connectContext, adapter);
+        connectContext.setExecutor(executor);
         NereidsPlanner planner = new NereidsPlanner(statement);
         planner.plan(adapter, connectContext.getSessionVariable().toThrift());
 
+        Assertions.assertEquals("fallback", executor.getSummaryProfile().getPlanningDetails()
+                .getAsJsonObject("external_scan_split_planning").get("status").getAsString());
         Assertions.assertEquals(1, loads.get());
         Assertions.assertSame(replacement, database.getTableNullable("fact"));
         Assertions.assertTrue(statement.getTables().containsValue(replacement));
         Assertions.assertFalse(statement.getTables().containsValue(fact));
         Assertions.assertTrue(planner.getScanNodes().stream().anyMatch(node -> node instanceof PaimonScanNode));
     }
+
+    @Test
+    void mixedHivePaimonRequiresAllAndFallsBackAfterHiveRefresh() throws Exception {
+        createDatabase("mixed_lock_test");
+        connectContext.setDatabase("mixed_lock_test");
+        createTable("create table mixed_lock_test.fact (id int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        OlapTable fact = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("mixed_lock_test")
+                .getTableNullable("fact");
+        createPaimonCatalog("local_paimon_mixed");
+        createMockHiveCatalog();
+
+        AtomicBoolean invalidate = new AtomicBoolean();
+        AtomicInteger hiveFileListings = new AtomicInteger();
+        new MockUp<HiveMetaStoreCache>() {
+            @Mock
+            List<FileCacheValue> getFilesByPartitions(Invocation invocation,
+                    List<HivePartition> partitions, boolean withCache, boolean concurrent) {
+                hiveFileListings.incrementAndGet();
+                if (invalidate.getAndSet(false)) {
+                    Assertions.assertTrue(fact.tryWriteLock(0, TimeUnit.MILLISECONDS));
+                    fact.writeUnlock();
+                    HiveMetaStoreCache cache = invocation.getInvokedInstance();
+                    cache.invalidateAll();
+                }
+                FileCacheValue value = new FileCacheValue();
+                value.setPartitionValues(Collections.emptyList());
+                HiveFileStatus file = new HiveFileStatus();
+                file.setPath(LocationPath.of("hdfs://split-test:8020/warehouse/data/part.parquet"));
+                file.setLength(1024L);
+                file.setBlockSize(1024L);
+                file.setBlockLocations(new BlockLocation[0]);
+                value.getFiles().add(file);
+                return Collections.singletonList(value);
+            }
+        };
+        setVariable("enable_preload_external_metadata", "true");
+        setVariable("force_jni_scanner", "true");
+        setVariable("num_partitions_in_batch_mode", "-1");
+        // The mocked OLAP table has no rows. Keep Paimon on the preserved side so the
+        // optimizer cannot fold the whole mixed query to an empty relation.
+        String sql = "select h.id, p.id, f.id from local_paimon_mixed.external_db.data p "
+                + "left join local_hive_mixed.external_db.data h on p.id = h.id "
+                + "left join mixed_lock_test.fact f on f.id = p.id where p.id = 2";
+
+        setVariable("external_scan_split_outside_lock_mode", "PAIMON");
+        JsonObject skipped = planMixed(sql);
+        Assertions.assertEquals("skipped", splitStatus(skipped));
+        Assertions.assertEquals(1, hiveFileListings.get());
+        Assertions.assertTrue(skipped.getAsJsonObject("external_scan_split_metrics").has("hive_list_files/in_lock"));
+
+        setVariable("external_scan_split_outside_lock_mode", "ALL");
+        JsonObject used = planMixed(sql);
+        Assertions.assertEquals("used", splitStatus(used));
+        Assertions.assertEquals(2, hiveFileListings.get());
+        JsonObject metrics = used.getAsJsonObject("external_scan_split_metrics");
+        Assertions.assertTrue(metrics.has("hive_list_files/outside_lock"));
+        Assertions.assertTrue(metrics.has("paimon_plan_splits/outside_lock"));
+        Assertions.assertFalse(metrics.has("hive_list_files/in_lock"));
+        Assertions.assertFalse(metrics.has("paimon_plan_splits/in_lock"));
+
+        invalidate.set(true);
+        JsonObject fallback = planMixed(sql);
+        Assertions.assertEquals("fallback", splitStatus(fallback));
+        Assertions.assertTrue(fallback.getAsJsonObject("external_scan_split_planning").get("reason")
+                .getAsString().contains("Hive metadata changed"));
+        Assertions.assertEquals(4, hiveFileListings.get());
+        metrics = fallback.getAsJsonObject("external_scan_split_metrics");
+        Assertions.assertTrue(metrics.has("hive_list_files/outside_lock"));
+        Assertions.assertTrue(metrics.has("hive_list_files/in_lock"));
+
+        setVariable("num_partitions_in_batch_mode", "0");
+        JsonObject batch = planMixed(sql);
+        Assertions.assertEquals("used", splitStatus(batch));
+        metrics = batch.getAsJsonObject("external_scan_split_metrics");
+        Assertions.assertTrue(metrics.has("hive_wait_first_split/outside_lock"));
+        Assertions.assertTrue(metrics.has("hive_list_files/async"));
+        Assertions.assertEquals(5, hiveFileListings.get());
+    }
+
+    private void createMockHiveCatalog() throws Exception {
+        StorageDescriptor storage = new StorageDescriptor();
+        storage.setCols(Collections.singletonList(new FieldSchema("id", "int", "")));
+        storage.setLocation("hdfs://split-test:8020/warehouse/data");
+        storage.setInputFormat("org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat");
+        SerDeInfo serde = new SerDeInfo();
+        serde.setSerializationLib("org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe");
+        serde.setParameters(Collections.emptyMap());
+        storage.setSerdeInfo(serde);
+        Table table = new Table();
+        table.setDbName("external_db");
+        table.setTableName("data");
+        table.setTableType("EXTERNAL_TABLE");
+        table.setPartitionKeys(Collections.emptyList());
+        table.setSd(storage);
+        table.setParameters(Collections.singletonMap("numRows", "1"));
+        new MockUp<ThriftHMSCachedClient>() {
+            @Mock
+            List<String> getAllDatabases() {
+                return Collections.singletonList("external_db");
+            }
+
+            @Mock
+            List<String> getAllTables(String dbName) {
+                return Collections.singletonList("data");
+            }
+
+            @Mock
+            Table getTable(String dbName, String tableName) {
+                return table;
+            }
+
+            @Mock
+            List<FieldSchema> getSchema(String dbName, String tableName) {
+                return storage.getCols();
+            }
+
+            @Mock
+            Map<String, String> getDefaultColumnValues(String dbName, String tableName) {
+                return Collections.emptyMap();
+            }
+
+            @Mock
+            void close() {
+            }
+
+            @Mock
+            boolean tableExists(String dbName, String tableName) {
+                return true;
+            }
+
+            @Mock
+            org.apache.hadoop.hive.metastore.api.CurrentNotificationEventId getCurrentNotificationEventId() {
+                return new org.apache.hadoop.hive.metastore.api.CurrentNotificationEventId(0L);
+            }
+        };
+        createCatalog("create catalog local_hive_mixed properties ('type' = 'hms', "
+                + "'hive.metastore.uris' = 'thrift://127.0.0.1:1')");
+    }
+
+    private void setVariable(String name, String value) throws Exception {
+        VariableMgr.setVar(connectContext.getSessionVariable(), new SetVar(name, new StringLiteral(value)));
+    }
+
+    private JsonObject planMixed(String sql) throws UserException {
+        LogicalPlanAdapter adapter = (LogicalPlanAdapter) new NereidsParser().parseSQL(sql).get(0);
+        StatementContext statement = adapter.getStatementContext();
+        statement.setConnectContext(connectContext);
+        statement.setOriginStatement(new OriginStatement(sql, 0));
+        connectContext.setStatementContext(statement);
+        StmtExecutor executor = new StmtExecutor(connectContext, adapter);
+        connectContext.setExecutor(executor);
+        NereidsPlanner planner = new NereidsPlanner(statement);
+        planner.plan(adapter, connectContext.getSessionVariable().toThrift());
+        try {
+            Assertions.assertTrue(planner.getScanNodes().stream().anyMatch(HiveScanNode.class::isInstance),
+                    () -> planner.getPhysicalPlan().treeString());
+            Assertions.assertTrue(planner.getScanNodes().stream().anyMatch(PaimonScanNode.class::isInstance));
+            return executor.getSummaryProfile().getPlanningDetails();
+        } finally {
+            planner.getScanNodes().stream().filter(HiveScanNode.class::isInstance).forEach(node -> node.stop());
+        }
+    }
+
+    private String splitStatus(JsonObject details) {
+        return details.getAsJsonObject("external_scan_split_planning").get("status").getAsString();
+    }
+
+    private void createPaimonCatalog(String catalogName) throws Exception {
+        Options options = new Options();
+        options.set("warehouse", warehouse.toUri().toString());
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("external_db", false);
+            Identifier id = Identifier.create("external_db", "data");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+            BatchWriteBuilder builder = catalog.getTable(id).newBatchWriteBuilder();
+            try (BatchTableWrite writer = builder.newWrite(); BatchTableCommit committer = builder.newCommit()) {
+                writer.write(GenericRow.of(2));
+                committer.commit(writer.prepareCommit());
+            }
+        }
+        createCatalog("create catalog " + catalogName + " properties ('type' = 'paimon', 'warehouse' = '"
+                + warehouse.toUri() + "', 'fs.local.support' = 'true')");
+    }
+
 }

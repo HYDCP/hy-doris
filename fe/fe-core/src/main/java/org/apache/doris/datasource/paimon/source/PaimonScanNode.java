@@ -24,6 +24,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.PlanningDiagnostics;
 import org.apache.doris.common.util.FileFormatUtils;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.ExternalUtil;
@@ -36,6 +37,7 @@ import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonUtil;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.spi.Split;
 import org.apache.doris.statistics.StatisticalType;
@@ -252,7 +254,8 @@ public class PaimonScanNode extends FileQueryScanNode {
     private void putHistorySchemaInfo(Long schemaId) {
         if (currentQuerySchema.putIfAbsent(schemaId, Boolean.TRUE) == null) {
             TableSchema tableSchema = preparedSplits == null
-                    ? loadHistorySchema(schemaId) : preparedSplits.schemas.get(schemaId);
+                    ? measureSplit("paimon_load_history_schema", "in_lock", () -> loadHistorySchema(schemaId))
+                    : preparedSplits.schemas.get(schemaId);
             params.addToHistorySchemaInfo(PaimonUtil.getSchemaInfo(Objects.requireNonNull(tableSchema)));
         }
     }
@@ -459,8 +462,10 @@ public class PaimonScanNode extends FileQueryScanNode {
 
     @VisibleForTesting
     public List<org.apache.paimon.table.source.Split> getPaimonSplitFromAPI() throws UserException {
-        Table paimonTable = getProcessedTable();
-        return planSplits(paimonTable, predicates, getProjection(paimonTable));
+        return measureSplit("paimon_plan_splits", "in_lock", () -> {
+            Table paimonTable = getProcessedTable();
+            return planSplits(paimonTable, predicates, getProjection(paimonTable));
+        });
     }
 
     private int[] getProjection(Table paimonTable) {
@@ -494,28 +499,41 @@ public class PaimonScanNode extends FileQueryScanNode {
     }
 
     public PreparedSplits prepareSplits(SplitRequest request) throws UserException {
-        List<org.apache.paimon.table.source.Split> splits = planSplits(
-                request.table, request.predicates, request.projection);
+        List<org.apache.paimon.table.source.Split> splits = measureSplit("paimon_plan_splits", "outside_lock",
+                () -> planSplits(request.table, request.predicates, request.projection));
+        Map<Long, TableSchema> schemas = request.useNativeReader
+                ? measureSplit("paimon_load_history_schema", "outside_lock", () -> loadHistorySchemas(request, splits))
+                : ImmutableMap.of();
+        return new PreparedSplits(splits, schemas);
+    }
+
+    private Map<Long, TableSchema> loadHistorySchemas(SplitRequest request,
+            List<org.apache.paimon.table.source.Split> splits) throws UserException {
         Map<Long, TableSchema> schemas = new HashMap<>();
-        if (request.useNativeReader) {
-            for (org.apache.paimon.table.source.Split split : splits) {
-                if (!(split instanceof DataSplit)) {
-                    throw new UserException("PaimonSplit type should be DataSplit but got: "
-                            + split.getClass().getName());
-                }
-                DataSplit dataSplit = (DataSplit) split;
-                if (request.countPushdown && dataSplit.mergedRowCountAvailable()) {
-                    continue;
-                }
-                Optional<List<RawFile>> files = dataSplit.convertToRawFiles();
-                if (supportNativeReader(files)) {
-                    for (RawFile file : files.get()) {
-                        schemas.computeIfAbsent(file.schemaId(), this::loadHistorySchema);
-                    }
+        for (org.apache.paimon.table.source.Split split : splits) {
+            if (!(split instanceof DataSplit)) {
+                throw new UserException("PaimonSplit type should be DataSplit but got: "
+                        + split.getClass().getName());
+            }
+            DataSplit dataSplit = (DataSplit) split;
+            if (request.countPushdown && dataSplit.mergedRowCountAvailable()) {
+                continue;
+            }
+            Optional<List<RawFile>> files = dataSplit.convertToRawFiles();
+            if (supportNativeReader(files)) {
+                for (RawFile file : files.get()) {
+                    schemas.computeIfAbsent(file.schemaId(), this::loadHistorySchema);
                 }
             }
         }
-        return new PreparedSplits(splits, schemas);
+        return schemas;
+    }
+
+    private <T, E extends Exception> T measureSplit(String operation, String path,
+            PlanningDiagnostics.ScanAction<T, E> action) throws E {
+        return PlanningDiagnostics.scanOperation(ConnectContext.get(), operation,
+                () -> source.getTargetTable().getNameWithFullQualifiers() + " [scan " + getId().asInt() + "]",
+                path, action);
     }
 
     public void usePreparedSplits(PreparedSplits prepared) {

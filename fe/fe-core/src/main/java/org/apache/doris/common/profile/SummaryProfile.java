@@ -36,6 +36,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 
@@ -375,6 +376,17 @@ public class SummaryProfile {
     private PlanningPhaseCounters planningPhaseTotals = new PlanningPhaseCounters();
     @SerializedName("lastPlanningPass")
     private PassSnapshot lastPlanningPass;
+    private static final int MAX_EXTERNAL_SCAN_OPERATIONS = 32;
+
+    @SerializedName("externalScanSplitMetrics")
+    private final JsonObject externalScanSplitMetrics = new JsonObject();
+
+    @SerializedName("externalScanSplitOperations")
+    private final JsonArray externalScanSplitOperations = new JsonArray();
+
+    @SerializedName("externalScanSplitPlanning")
+    private final JsonObject externalScanSplitPlanning = new JsonObject();
+
     @SerializedName("planningNestedPassCount")
     private long planningNestedPassCount;
     @SerializedName("planningNestedFailedPassCount")
@@ -1188,6 +1200,58 @@ public class SummaryProfile {
         }
     }
 
+    public synchronized void setExternalScanSplitPlanning(String mode, String status, String reason) {
+        externalScanSplitPlanning.addProperty("mode", mode);
+        externalScanSplitPlanning.addProperty("status", status);
+        externalScanSplitPlanning.addProperty("reason", reason);
+    }
+
+    synchronized void recordScanOperation(long passId, String operation, String target, String path,
+            long elapsedMs, boolean success) {
+        String key = operation + "/" + path;
+        JsonObject aggregate = externalScanSplitMetrics.getAsJsonObject(key);
+        if (aggregate == null) {
+            aggregate = new JsonObject();
+            aggregate.addProperty("calls", 0L);
+            aggregate.addProperty("total_ms", 0L);
+            aggregate.addProperty("max_ms", 0L);
+            aggregate.addProperty("failures", 0L);
+            externalScanSplitMetrics.add(key, aggregate);
+        }
+        aggregate.addProperty("calls", aggregate.get("calls").getAsLong() + 1);
+        aggregate.addProperty("total_ms", aggregate.get("total_ms").getAsLong() + elapsedMs);
+        aggregate.addProperty("max_ms", Math.max(aggregate.get("max_ms").getAsLong(), elapsedMs));
+        aggregate.addProperty("failures", aggregate.get("failures").getAsLong() + (success ? 0 : 1));
+
+        int replace = -1;
+        if (externalScanSplitOperations.size() >= MAX_EXTERNAL_SCAN_OPERATIONS) {
+            int shortest = 0;
+            for (int i = 1; i < externalScanSplitOperations.size(); i++) {
+                if (externalScanSplitOperations.get(i).getAsJsonObject().get("elapsed_ms").getAsLong()
+                        < externalScanSplitOperations.get(shortest).getAsJsonObject().get("elapsed_ms").getAsLong()) {
+                    shortest = i;
+                }
+            }
+            if (elapsedMs <= externalScanSplitOperations.get(shortest).getAsJsonObject()
+                    .get("elapsed_ms").getAsLong()) {
+                return;
+            }
+            replace = shortest;
+        }
+        JsonObject event = new JsonObject();
+        event.addProperty("pass_id", passId);
+        event.addProperty("operation", operation);
+        event.addProperty("target", target);
+        event.addProperty("path", path);
+        event.addProperty("elapsed_ms", elapsedMs);
+        event.addProperty("status", success ? "completed" : "failed");
+        if (replace < 0) {
+            externalScanSplitOperations.add(event);
+        } else {
+            externalScanSplitOperations.set(replace, event);
+        }
+    }
+
     public synchronized JsonObject getPlanningDetails() {
         JsonObject result = new JsonObject();
         result.addProperty("passes", planningPassCount);
@@ -1197,6 +1261,9 @@ public class SummaryProfile {
         result.addProperty("elapsed_ms", planningElapsedMs);
         result.add("phase_time_ms", planningPhaseTotals.toJson());
         result.add("phase_failures", planningPhaseFailures.toJson());
+        result.add("external_scan_split_planning", externalScanSplitPlanning.deepCopy());
+        result.add("external_scan_split_metrics", externalScanSplitMetrics.deepCopy());
+        result.add("external_scan_split_operations", externalScanSplitOperations.deepCopy());
         result.add("last_pass", lastPlanningPass == null ? new JsonObject() : lastPlanningPass.toJson(true));
         result.add("last_nested_pass", lastNestedPlanningPass == null
                 ? new JsonObject() : lastNestedPlanningPass.toJson(true));
