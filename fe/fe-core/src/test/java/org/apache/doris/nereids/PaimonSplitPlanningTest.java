@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.hive.HiveMetaStoreCache;
 import org.apache.doris.datasource.hive.HiveMetaStoreCache.FileCacheValue;
@@ -36,6 +37,7 @@ import org.apache.doris.datasource.paimon.source.PaimonScanNode.SplitRequest;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.utframe.TestWithFeService;
@@ -210,6 +212,64 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         Assertions.assertTrue(metrics.has("hive_wait_first_split/outside_lock"));
         Assertions.assertTrue(metrics.has("hive_list_files/async"));
         Assertions.assertEquals(5, hiveFileListings.get());
+
+        verifyLateSplitFallbackWithCte();
+    }
+
+    private void verifyLateSplitFallbackWithCte() throws Exception {
+        setVariable("num_partitions_in_batch_mode", "-1");
+        setVariable("enable_cte_materialize", "true");
+        setVariable("external_scan_split_outside_lock_mode", "OFF");
+        String sql = "with h_rows as (select id from local_hive_mixed.external_db.data) "
+                + "select p.id, h.id, h2.id, f.id from local_paimon_mixed.external_db.data p "
+                + "left join h_rows h on h.id = p.id left join h_rows h2 on h2.id = p.id "
+                + "left join mixed_lock_test.fact f on f.id = p.id where p.id = 2";
+        NereidsPlanner baseline = planMixedQuery(sql);
+        int baselineConsumers = cteConsumers(baseline.getStatementContext());
+        Assertions.assertTrue(baselineConsumers >= 2);
+
+        String attemptCacheKey = "discardedExternalSplitAttempt";
+        AtomicInteger splitRequests = new AtomicInteger();
+        new MockUp<HiveScanNode>() {
+            @Mock
+            HiveScanNode.SplitRequest splitRequest(Invocation invocation, HiveMetaStoreCache cache, long generation) {
+                if (splitRequests.incrementAndGet() == 1) {
+                    return invocation.proceed(cache, generation);
+                }
+                // Only final translation sees the different split size. The table and cache are unchanged.
+                SessionVariable variables = connectContext.getSessionVariable();
+                long originalSize = variables.getFileSplitSize();
+                StatementContext attempt = connectContext.getStatementContext();
+                Assertions.assertTrue(cteConsumers(attempt) >= 2);
+                attempt.getOrRegisterCache(attemptCacheKey, () -> true);
+                try {
+                    variables.setFileSplitSize(originalSize + 1024);
+                    return invocation.proceed(cache, generation);
+                } finally {
+                    variables.setFileSplitSize(originalSize);
+                }
+            }
+        };
+
+        setVariable("external_scan_split_outside_lock_mode", "ALL");
+        NereidsPlanner retried = planMixedQuery(sql);
+        StatementContext retryContext = retried.getStatementContext();
+        JsonObject profile = connectContext.getExecutor().getSummaryProfile().getPlanningDetails();
+        Assertions.assertEquals(2, splitRequests.get());
+        Assertions.assertEquals("fallback", splitStatus(profile));
+        Assertions.assertEquals("Hive scan inputs changed during planning",
+                profile.getAsJsonObject("external_scan_split_planning").get("reason").getAsString());
+        Assertions.assertEquals(2, profile.get("passes").getAsInt());
+        Assertions.assertFalse(retryContext.getOrRegisterCache(attemptCacheKey, () -> false));
+        Assertions.assertEquals(baselineConsumers, cteConsumers(retryContext));
+        // The query has one CTE. Its generated ID advances between planning attempts.
+        String baselineShape = baseline.getPhysicalPlan().shape("").replaceAll("CTEId#[0-9]+", "CTEId");
+        String retryShape = retried.getPhysicalPlan().shape("").replaceAll("CTEId#[0-9]+", "CTEId");
+        Assertions.assertEquals(baselineShape, retryShape);
+    }
+
+    private static int cteConsumers(StatementContext context) {
+        return context.getCteIdToConsumers().values().stream().mapToInt(consumers -> consumers.size()).sum();
     }
 
     private void createMockHiveCatalog() throws Exception {
@@ -277,6 +337,11 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     private JsonObject planMixed(String sql) throws UserException {
+        planMixedQuery(sql);
+        return connectContext.getExecutor().getSummaryProfile().getPlanningDetails();
+    }
+
+    private NereidsPlanner planMixedQuery(String sql) throws UserException {
         LogicalPlanAdapter adapter = (LogicalPlanAdapter) new NereidsParser().parseSQL(sql).get(0);
         StatementContext statement = adapter.getStatementContext();
         statement.setConnectContext(connectContext);
@@ -290,7 +355,9 @@ class PaimonSplitPlanningTest extends TestWithFeService {
             Assertions.assertTrue(planner.getScanNodes().stream().anyMatch(HiveScanNode.class::isInstance),
                     () -> planner.getPhysicalPlan().treeString());
             Assertions.assertTrue(planner.getScanNodes().stream().anyMatch(PaimonScanNode.class::isInstance));
-            return executor.getSummaryProfile().getPlanningDetails();
+            planner.getScanNodes().stream().filter(HiveScanNode.class::isInstance)
+                    .forEach(node -> Assertions.assertNull(Deencapsulation.getField(node, "preparedSplits")));
+            return planner;
         } finally {
             planner.getScanNodes().stream().filter(HiveScanNode.class::isInstance).forEach(node -> node.stop());
         }

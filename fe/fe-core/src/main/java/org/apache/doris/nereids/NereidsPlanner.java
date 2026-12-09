@@ -228,7 +228,7 @@ public class NereidsPlanner extends Planner {
                 prepareExternalSplits = false;
                 checkExternalSplitDeadline(statementContext.getConnectContext());
                 recordSplitPlanning("fallback", e.getMessage());
-                statementContext.clearCollectedTables();
+                statementContext.resetForPlanRetry();
                 planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
             }
             if (preparedExternalSplits != null) {

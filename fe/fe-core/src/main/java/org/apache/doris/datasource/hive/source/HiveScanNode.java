@@ -117,10 +117,11 @@ public class HiveScanNode extends FileQueryScanNode {
         private final int backendCount;
         private final int parallelism;
         private final int batchThreshold;
+        private final long fileSplitSize;
 
         private SplitRequest(HMSExternalTable table, HiveMetaStoreCache cache, long generation,
                 List<String> partitionNames, long totalPartitions, String sample, boolean countPushdown,
-                int backendCount, int parallelism, int batchThreshold) {
+                int backendCount, int parallelism, int batchThreshold, long fileSplitSize) {
             this.table = table;
             this.cache = cache;
             this.generation = generation;
@@ -131,6 +132,7 @@ public class HiveScanNode extends FileQueryScanNode {
             this.backendCount = backendCount;
             this.parallelism = parallelism;
             this.batchThreshold = batchThreshold;
+            this.fileSplitSize = fileSplitSize;
         }
 
         public boolean isCurrent() {
@@ -149,13 +151,14 @@ public class HiveScanNode extends FileQueryScanNode {
                     && partitionNames.equals(request.partitionNames) && totalPartitions == request.totalPartitions
                     && sample.equals(request.sample) && countPushdown == request.countPushdown
                     && backendCount == request.backendCount && parallelism == request.parallelism
-                    && batchThreshold == request.batchThreshold;
+                    && batchThreshold == request.batchThreshold && fileSplitSize == request.fileSplitSize;
         }
 
         @Override
         public int hashCode() {
             return Objects.hash(System.identityHashCode(table), System.identityHashCode(cache), generation,
-                    partitionNames, totalPartitions, sample, countPushdown, backendCount, parallelism, batchThreshold);
+                    partitionNames, totalPartitions, sample, countPushdown, backendCount, parallelism,
+                    batchThreshold, fileSplitSize);
         }
     }
 
@@ -224,7 +227,7 @@ public class HiveScanNode extends FileQueryScanNode {
         return new SplitRequest(hmsTable, cache, generation, partitionNames, totalPartitions, sample,
                 getPushDownAggNoGroupingOp() == TPushAggOp.COUNT,
                 backendPolicy.numBackends(), sessionVariable.getParallelExecInstanceNum(),
-                sessionVariable.getNumPartitionsInBatchMode());
+                sessionVariable.getNumPartitionsInBatchMode(), sessionVariable.getFileSplitSize());
     }
 
     public PreparedSplits prepareSplits(SplitRequest request, long firstSplitTimeoutMs) throws UserException {
@@ -267,6 +270,16 @@ public class HiveScanNode extends FileQueryScanNode {
         prunedPartitions = prepared.partitions;
         totalPartitionNum = prepared.totalPartitions;
         selectedPartitionNum = prunedPartitions.size();
+    }
+
+    @Override
+    public void finalizeForNereids() throws UserException {
+        try {
+            super.finalizeForNereids();
+        } finally {
+            // The scan ranges own the converted splits, and the assignment owns a running batch.
+            preparedSplits = null;
+        }
     }
 
     @Override

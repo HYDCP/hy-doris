@@ -154,7 +154,7 @@ public class StatementContext implements Closeable {
     private final Map<CTEId, LogicalPlan> rewrittenCteProducer = new HashMap<>();
     private final Map<CTEId, LogicalPlan> rewrittenCteConsumer = new HashMap<>();
     private final Set<String> viewDdlSqlSet = Sets.newHashSet();
-    private final SqlCacheContext sqlCacheContext;
+    private SqlCacheContext sqlCacheContext;
 
     // generate for next id for prepared statement's placeholders, which is connection level
     private final IdGenerator<PlaceholderId> placeHolderIdGenerator = PlaceholderId.createGenerator();
@@ -272,17 +272,19 @@ public class StatementContext implements Closeable {
         objectIdGenerator = original == null ? ObjectId.createGenerator() : original.objectIdGenerator;
         relationIdGenerator = original == null ? RelationId.createGenerator() : original.relationIdGenerator;
         cteIdGenerator = original == null ? CTEId.createGenerator() : original.cteIdGenerator;
-        if (connectContext != null && connectContext.getSessionVariable() != null
-                && CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
-            // cannot set the queryId here because the queryId for the current query is set in the subsequent steps.
-            this.sqlCacheContext = new SqlCacheContext(
-                    connectContext.getCurrentUserIdentity());
-            if (originStatement != null) {
-                this.sqlCacheContext.setOriginSql(originStatement.originStmt);
-            }
-        } else {
-            this.sqlCacheContext = null;
+        sqlCacheContext = createSqlCacheContext();
+    }
+
+    private SqlCacheContext createSqlCacheContext() {
+        if (connectContext == null || connectContext.getSessionVariable() == null
+                || !CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
+            return null;
         }
+        SqlCacheContext cacheContext = new SqlCacheContext(connectContext.getCurrentUserIdentity());
+        if (originStatement != null) {
+            cacheContext.setOriginSql(originStatement.originStmt);
+        }
+        return cacheContext;
     }
 
     StatementContext newExternalSplitPreview() {
@@ -308,6 +310,49 @@ public class StatementContext implements Closeable {
         viewInfos.clear();
         externalTablePreloadInfos.clear();
         insertTargetSchema.clear();
+    }
+
+    /**
+     * Reset the discarded planning attempt on the statement context shared by the planner and executor.
+     * Keep the parsed inputs, ID generators, timeout and pinned snapshots for unchanged bindings.
+     */
+    synchronized void resetForPlanRetry() {
+        clearCollectedTables();
+        externalMetadataPreloadResult = null;
+        cteIdToConsumers.clear();
+        cteIdToOutputIds.clear();
+        consumerIdToFilters.clear();
+        cteIdToConsumerGroup.clear();
+        rewrittenCteProducer.clear();
+        rewrittenCteConsumer.clear();
+        joinCount = 0;
+        maxNAryInnerJoin = 0;
+        isDpHyp = false;
+        hasNondeterministic = false;
+        hasUnknownColStats = false;
+        disableJoinReorderReason = null;
+        joinFilters.clear();
+        hints.clear();
+        hintForcePreAggOn = false;
+        keySlots.clear();
+        tableIdMapping.clear();
+        relationIdToStatisticsMap.clear();
+        tableUsedPartitionNameMap.clear();
+        mvCanRewritePartitionsMap.clear();
+        viewDdlSqlSet.clear();
+        isShortCircuitQuery = false;
+        shortCircuitQueryContext = null;
+        privChecked = false;
+        contextCacheMap.clear();
+        disableRules = null;
+        materializedViewStopwatch.reset();
+        materializedViewRewriteDuration = 0L;
+        SqlCacheContext newCacheContext = createSqlCacheContext();
+        if (newCacheContext != null && sqlCacheContext != null) {
+            // Cache lookup before planning may already have selected a variable-aware cache key.
+            newCacheContext.setCacheKeyType(sqlCacheContext.getCacheKeyType());
+        }
+        sqlCacheContext = newCacheContext;
     }
 
     void discardSnapshotsForReplacedTables(Map<List<String>, TableIf> previousBindings) {
