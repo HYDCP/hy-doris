@@ -55,7 +55,7 @@ public class ShowBackupStmtTest {
     public void getMetaData() {
         ShowBackupStmt stmt = new ShowBackupStmt("", null);
         ShowResultSetMetaData result = stmt.getMetaData();
-        Assertions.assertEquals(result.getColumnCount(), 14);
+        Assertions.assertEquals(result.getColumnCount(), 15);
         result.getColumns().forEach(col -> Assertions.assertEquals(col.getType(), ScalarType.createVarchar(30)));
     }
 
