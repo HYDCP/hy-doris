@@ -187,7 +187,7 @@ public class ColStatsData {
     }
 
     boolean isInconsistentAllNullSample() {
-        return count > 0 && ndv == 0 && nullCount == count && (!isNull(minLit) || !isNull(maxLit));
+        return count > 0 && ndv == 0 && nullCount == count && (minLit != null || maxLit != null);
     }
 
     public boolean isValid() {

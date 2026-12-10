@@ -55,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -247,6 +248,42 @@ public class OlapAnalysisTaskTest {
             }
         };
         olapAnalysisTask.doSample();
+    }
+
+    @Test
+    public void testSampleSqlDistinguishesNullFromStringBound() {
+        List<String> queries = new ArrayList<>();
+        OlapAnalysisTask task = new OlapAnalysisTask() {
+            @Override
+            protected ResultRow collectMinMax() {
+                return new ResultRow(Arrays.asList(null, "NULL"));
+            }
+
+            @Override
+            protected Map<String, String> buildSqlParams() {
+                return Maps.newHashMap();
+            }
+
+            @Override
+            protected void getSampleParams(Map<String, String> params, long tableRowCount) {}
+
+            @Override
+            protected boolean useLinearAnalyzeTemplate() {
+                return true;
+            }
+
+            @Override
+            protected void runQuery(String sql, boolean sampled) {
+                queries.add(sql);
+            }
+        };
+        task.info = new AnalysisInfoBuilder().setIndexId(-1L).build();
+        task.tbl = Mockito.mock(OlapTable.class);
+        task.col = new Column("v", PrimitiveType.STRING);
+        task.doSample();
+        Assertions.assertEquals(1, queries.size());
+        Assertions.assertTrue(queries.get(0).contains("SUBSTRING(CAST(NULL AS STRING), 1, 1024) AS `min`"));
+        Assertions.assertTrue(queries.get(0).contains("SUBSTRING(CAST('NULL' AS STRING), 1, 1024) AS `max`"));
     }
 
     @Test

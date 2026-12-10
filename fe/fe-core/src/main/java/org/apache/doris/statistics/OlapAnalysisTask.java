@@ -116,8 +116,9 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
                 ? minMax.get(1) : null);
 
         Map<String, String> params = buildSqlParams();
-        params.put("min", StatisticsUtil.quote(min));
-        params.put("max", StatisticsUtil.quote(max));
+        // Preserve SQL NULL in the sampled result so repair can distinguish it from the string "NULL".
+        params.put("min", min == null ? "NULL" : StatisticsUtil.quote(min));
+        params.put("max", max == null ? "NULL" : StatisticsUtil.quote(max));
         long tableRowCount = info.indexId == -1
                 ? tbl.getRowCount()
                 : ((OlapTable) tbl).getRowCountForIndex(info.indexId, false);

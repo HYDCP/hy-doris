@@ -55,7 +55,7 @@ class SampleRepairRecoveryTest {
     private static final ResultRow PUBLISHED_SAMPLE = sampleAt("2026-01-01 00:00:00");
 
     @Test
-    void rediscoversPublishedSampleAfterEpochChangeWithoutDuplicateReads() {
+    void rediscoversPublishedNullLiteralSampleAfterEpochChangeWithoutDuplicateReads() {
         RecoverySetup setup = new RecoverySetup();
         setup.recover();
         Assertions.assertEquals(0, setup.lookups.get());
@@ -116,7 +116,7 @@ class SampleRepairRecoveryTest {
 
     private static ResultRow sampleAt(String time) {
         return new ResultRow(Arrays.asList(TABLE_ID + "--1-c", "0", String.valueOf(DB_ID), String.valueOf(TABLE_ID),
-                "-1", COLUMN.second, null, "10", "0", "10", "1", "1", "40", time));
+                "-1", COLUMN.second, null, "10", "0", "10", "NULL", "NULL", "40", time));
     }
 
     private static class RecoverySetup {
@@ -148,7 +148,7 @@ class SampleRepairRecoveryTest {
             Mockito.when(table.getAutoAnalyzeMode()).thenReturn(AutoAnalyzeMode.DEFAULT);
             Mockito.when(table.tryReadLock(0, TimeUnit.NANOSECONDS)).thenAnswer(invocation -> canReadTable.get());
             Mockito.when(index.getColumnByName(COLUMN.second)).thenReturn(column);
-            Mockito.when(column.getType()).thenReturn(Type.INT);
+            Mockito.when(column.getType()).thenReturn(Type.STRING);
 
             AnalysisInfo job = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM)
                     .setAnalysisMethod(AnalysisMethod.SAMPLE).setJobColumns(Collections.singleton(COLUMN)).build();
