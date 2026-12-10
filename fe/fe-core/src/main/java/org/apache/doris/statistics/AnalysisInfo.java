@@ -173,6 +173,7 @@ public class AnalysisInfo implements Writable {
 
     // Only the live automatic job needs its setting and the repair's source result.
     transient boolean sampleRepairAllowed;
+    transient AnalysisManager.StatisticsPublication statisticsPublication;
     transient SampleStatsRepair sampleRepair;
     transient SampleRepairRecord sampleRepairClaim;
     transient Map<Pair<String, String>, String> sampleRepairSources;

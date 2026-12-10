@@ -96,10 +96,6 @@ public class StatisticsRepository {
             + " WHERE `catalog_id` = '${catalogId}' AND `db_id` = '${dbId}' AND `tbl_id` = '${tblId}'"
             + "${columnCondition}";
 
-    private static final String DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE = "DELETE FROM "
-            + FeConstants.INTERNAL_DB_NAME + "." + StatisticConstants.TABLE_STATISTIC_TBL_NAME
-            + " WHERE `catalog_id` = '${catalogId}' AND `db_id` = '${dbId}' AND `tbl_id` = '${tblId}'";
-
     private static final String DELETE_PARTITION_STATISTICS_TEMPLATE = "DELETE FROM "
             + FeConstants.INTERNAL_DB_NAME + "." + StatisticConstants.PARTITION_STATISTIC_TBL_NAME
             + " WHERE `catalog_id` = '${catalogId}' AND `db_id` = '${dbId}' AND `tbl_id` = '${tblId}'"
@@ -220,33 +216,32 @@ public class StatisticsRepository {
         return stringJoiner.toString();
     }
 
-    public static void dropStatistics(
-            long ctlId, long dbId, long tblId, Set<String> colNames, Set<String> partNames) throws DdlException {
-        if (colNames == null && partNames == null) {
-            executeDropStatisticsAllColumnSql(ctlId, dbId, tblId);
-        } else {
-            dropStatisticsByColAndPartitionName(ctlId, dbId, tblId, colNames, partNames);
+    static final class DropStatisticsResult {
+        private final boolean tableStatsDeleted;
+        private final boolean partitionStatsDeleted;
+        private final DdlException failure;
+
+        DropStatisticsResult(boolean tableStatsDeleted, boolean partitionStatsDeleted, DdlException failure) {
+            this.tableStatsDeleted = tableStatsDeleted;
+            this.partitionStatsDeleted = partitionStatsDeleted;
+            this.failure = failure;
+        }
+
+        boolean tableStatsDeleted() {
+            return tableStatsDeleted;
+        }
+
+        boolean partitionStatsDeleted() {
+            return partitionStatsDeleted;
+        }
+
+        DdlException failure() {
+            return failure;
         }
     }
 
-    public static void dropPartitionsColumnStatistics(long ctlId, long dbId, long tblId,
-            String columnCondition, String partitionCondition) throws DdlException {
-        Map<String, String> params = new HashMap<>();
-        generateCtlDbIdParams(ctlId, dbId, params);
-        params.put("tblId", String.valueOf(tblId));
-        params.put("columnCondition", columnCondition);
-        params.put("partitionCondition", partitionCondition);
-        try {
-            StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
-        } catch (Exception e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-    }
-
-    private static void dropStatisticsByColAndPartitionName(long ctlId, long dbId, long tblId,
-                                                Set<String> colNames, Set<String> partNames)
-            throws DdlException {
+    static DropStatisticsResult dropStatistics(
+            long ctlId, long dbId, long tblId, Set<String> colNames, Set<String> partNames) {
         Map<String, String> params = new HashMap<>();
         String columnCondition = "";
         String partitionCondition = "";
@@ -278,38 +273,33 @@ public class StatisticsRepository {
             }
             partitionCondition = String.format("AND %s IN (%s)", "part_name", inPredicate);
         }
-        executeDropStatisticsByColumnAndPartitionSql(
-                columnCondition, partitionCondition, ctlId, dbId, tblId, params, partNames == null);
-
+        generateCtlDbIdParams(ctlId, dbId, params);
+        params.put("tblId", String.valueOf(tblId));
+        params.put("columnCondition", columnCondition);
+        params.put("partitionCondition", partitionCondition);
+        StringSubstitutor substitutor = new StringSubstitutor(params);
+        boolean tableStatsDeleted = false;
+        try {
+            if (partNames == null) {
+                StatisticsUtil.execUpdate(substitutor.replace(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE));
+                tableStatsDeleted = true;
+            }
+            StatisticsUtil.execUpdate(substitutor.replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
+            return new DropStatisticsResult(tableStatsDeleted, true, null);
+        } catch (Exception e) {
+            // The first statement can have completed even if the second one fails.
+            return new DropStatisticsResult(tableStatsDeleted, false, new DdlException(e.getMessage(), e));
+        }
     }
 
-    private static void executeDropStatisticsByColumnAndPartitionSql(String columnCondition, String partitionCondition,
-            long ctlId, long dbId, long tblId, Map<String, String> params, boolean tableLevel) throws DdlException {
+    public static void dropPartitionsColumnStatistics(long ctlId, long dbId, long tblId,
+            String columnCondition, String partitionCondition) throws DdlException {
+        Map<String, String> params = new HashMap<>();
         generateCtlDbIdParams(ctlId, dbId, params);
         params.put("tblId", String.valueOf(tblId));
         params.put("columnCondition", columnCondition);
         params.put("partitionCondition", partitionCondition);
         try {
-            if (tableLevel) {
-                StatisticsUtil.execUpdate(
-                    new StringSubstitutor(params).replace(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE));
-            }
-            StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
-        } catch (Exception e) {
-            throw new DdlException(e.getMessage(), e);
-        }
-    }
-
-    private static void executeDropStatisticsAllColumnSql(long ctlId, long dbId, long tblId) throws DdlException {
-        Map<String, String> params = new HashMap<>();
-        generateCtlDbIdParams(ctlId, dbId, params);
-        params.put("tblId", String.valueOf(tblId));
-        params.put("columnCondition", "");
-        params.put("partitionCondition", "");
-        try {
-            StatisticsUtil.execUpdate(
-                new StringSubstitutor(params).replace(DELETE_TABLE_STATISTICS_ALL_COLUMN_TEMPLATE));
             StatisticsUtil.execUpdate(
                 new StringSubstitutor(params).replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
         } catch (Exception e) {

@@ -49,6 +49,7 @@ import java.util.concurrent.locks.Lock;
 public class AnalysisJob {
 
     public static final Logger LOG = LogManager.getLogger(AnalysisJob.class);
+    final AnalysisManager.StatisticsPublication statisticsPublication;
 
     // Keep task transitions and the stop flag independent of the monitor used for batch publication.
     private final Object taskStateLock = new Object();
@@ -81,6 +82,8 @@ public class AnalysisJob {
         this.buf = new ArrayList<>();
         start = System.currentTimeMillis();
         this.jobInfo = jobInfo;
+        this.statisticsPublication = jobInfo.statisticsPublication;
+        jobInfo.statisticsPublication = null;
         this.analysisManager = Env.getCurrentEnv().getAnalysisManager();
     }
 
@@ -232,6 +235,9 @@ public class AnalysisJob {
         Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
         publishLock.lock();
         try {
+            if (statisticsPublication != null) {
+                statisticsPublication.checkCurrent();
+            }
             publishBufferedStats(publication);
         } finally {
             publishLock.unlock();

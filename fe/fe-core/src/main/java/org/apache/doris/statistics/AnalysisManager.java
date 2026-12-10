@@ -133,10 +133,40 @@ public class AnalysisManager implements Writable {
             () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
     private final SampleRepairRecovery sampleRepairRecovery = new SampleRepairRecovery();
     private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL;
-    private final ConcurrentMap<Long, Lock> statisticsPublishLocks = new MapMaker().weakValues().makeMap();
+    private final ConcurrentMap<Long, StatisticsPublishLock> statisticsPublishLocks =
+            new MapMaker().weakValues().makeMap();
+
+    private static final class StatisticsPublishLock extends ReentrantLock {
+        private volatile long dropGeneration;
+    }
+
+    static final class StatisticsPublication {
+        private final StatisticsPublishLock lock;
+        private final long dropGeneration;
+
+        private StatisticsPublication(StatisticsPublishLock lock) {
+            this.lock = lock;
+            this.dropGeneration = lock.dropGeneration;
+        }
+
+        void checkCurrent() {
+            if (dropGeneration != lock.dropGeneration) {
+                throw new IllegalStateException("Statistics were dropped during ANALYZE. Retry the analysis.");
+            }
+        }
+    }
 
     Lock getStatisticsPublishLock(long tableId) {
-        return statisticsPublishLocks.computeIfAbsent(tableId, id -> new ReentrantLock());
+        return getStatisticsPublishState(tableId);
+    }
+
+    private StatisticsPublishLock getStatisticsPublishState(long tableId) {
+        return statisticsPublishLocks.computeIfAbsent(tableId, id -> new StatisticsPublishLock());
+    }
+
+    StatisticsPublication captureStatisticsPublication(TableIf table, boolean partitionAnalyze) {
+        return partitionAnalyze && table instanceof OlapTable && table.isPartitionedTable()
+                ? new StatisticsPublication(getStatisticsPublishState(table.getId())) : null;
     }
 
     SampleRepairQueue getSampleRepairQueue() {
@@ -321,11 +351,10 @@ public class AnalysisManager implements Writable {
         boolean isSync = stmt.isSync();
         Map<Long, BaseAnalysisTask> analysisTaskInfos = new HashMap<>();
         createTaskForEachColumns(jobInfo, analysisTaskInfos, isSync);
-        constructJob(jobInfo, analysisTaskInfos.values());
+        AnalysisJob job = constructJob(jobInfo, analysisTaskInfos.values());
         if (isSync) {
             syncExecute(analysisTaskInfos.values());
-            jobInfo.state = AnalysisState.FINISHED;
-            updateTableStats(jobInfo);
+            publishSynchronousStatistics(jobInfo, job.statisticsPublication);
             return null;
         }
         recordAnalysisJob(jobInfo);
@@ -334,6 +363,22 @@ public class AnalysisManager implements Writable {
             analysisTaskInfos.values().forEach(taskExecutor::submitTask);
         }
         return jobInfo;
+    }
+
+    private void publishSynchronousStatistics(AnalysisInfo jobInfo, StatisticsPublication publication) {
+        if (publication == null) {
+            jobInfo.state = AnalysisState.FINISHED;
+            updateTableStats(jobInfo);
+            return;
+        }
+        publication.lock.lock();
+        try {
+            publication.checkCurrent();
+            jobInfo.state = AnalysisState.FINISHED;
+            updateTableStats(jobInfo);
+        } finally {
+            publication.lock.unlock();
+        }
     }
 
     private void sendJobId(List<AnalysisInfo> analysisInfos, boolean proxy) {
@@ -459,6 +504,9 @@ public class AnalysisManager implements Writable {
         long rowCount = StatisticsUtil.isEmptyTable(table, analysisMethod) ? 0 :
                 (table.getRowCount() <= 0 ? table.fetchRowCount() : table.getRowCount());
         infoBuilder.setRowCount(rowCount);
+        boolean enablePartition = StatisticsUtil.enablePartitionAnalyze();
+        StatisticsPublication publication = captureStatisticsPublication(table,
+                enablePartition && analysisMethod == AnalysisMethod.FULL);
         TableStatsMeta tableStatsStatus = findTableStatsStatus(table.getId());
         infoBuilder.setUpdateRows(tableStatsStatus == null ? 0 : tableStatsStatus.updatedRows.get());
         long version = 0;
@@ -472,8 +520,10 @@ public class AnalysisManager implements Writable {
         infoBuilder.setTableVersion(version);
         infoBuilder.setPriority(JobPriority.MANUAL);
         infoBuilder.setPartitionUpdateRows(tableStatsStatus == null ? null : tableStatsStatus.partitionUpdateRows);
-        infoBuilder.setEnablePartition(StatisticsUtil.enablePartitionAnalyze());
-        return infoBuilder.build();
+        infoBuilder.setEnablePartition(enablePartition);
+        AnalysisInfo jobInfo = infoBuilder.build();
+        jobInfo.statisticsPublication = publication;
+        return jobInfo;
     }
 
     @VisibleForTesting
@@ -755,41 +805,56 @@ public class AnalysisManager implements Writable {
             return;
         }
 
-        long tblId = dropStatsStmt.getTblId();
-        Lock publishLock = getStatisticsPublishLock(tblId);
-        Runnable followerUpdate;
+        dropStatisticsOnMaster(dropStatsStmt.getCatalogIdId(), dropStatsStmt.getDbId(), dropStatsStmt.getTblId(),
+                dropStatsStmt.getColumnNames(), dropStatsStmt.getPartitionNames(), false);
+    }
+
+    private void dropStatisticsOnMaster(long catalogId, long dbId, long tableId, Set<String> columns,
+            PartitionNames partitionNames, boolean async) throws DdlException {
+        Set<String> partitions = partitionNames == null || partitionNames.isStar()
+                || partitionNames.getPartitionNames() == null
+                ? null : new HashSet<>(partitionNames.getPartitionNames());
+        StatisticsPublishLock publishLock = getStatisticsPublishState(tableId);
+        StatisticsCache.FollowerUpdate followerUpdate = null;
+        StatisticsRepository.DropStatisticsResult result;
         publishLock.lock();
         try {
-            TableStatsMeta tableStats = findTableStatsStatus(tblId);
-            if (tableStats == null) {
-                return;
+            TableStatsMeta tableStats = findTableStatsStatus(tableId);
+            // A failed or interrupted DROP may leave stored rows even if the table metadata is absent.
+            result = StatisticsRepository.dropStatistics(catalogId, dbId, tableId, columns, partitions);
+            if (result.tableStatsDeleted() || result.partitionStatsDeleted()) {
+                try {
+                    // Clear metadata only after both deletes succeed. For partial success, invalidate the
+                    // requested scope so both new and old FEs can reload any surviving partition statistics.
+                    invalidateLocalStats(catalogId, dbId, tableId, columns, tableStats, partitionNames);
+                    if (!async && columns == null && partitions == null && result.failure() == null) {
+                        removeTableStats(tableId);
+                        tableStats = null;
+                    }
+                    if (tableStats == null) {
+                        Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
+                    } else {
+                        logCreateTableStats(tableStats);
+                    }
+                } finally {
+                    // Publish the generation after the metadata changes so new jobs read the current baseline.
+                    publishLock.dropGeneration++;
+                    followerUpdate = orderFollowerInvalidation(catalogId, dbId, tableId, columns, partitions);
+                }
             }
-            Set<String> cols = dropStatsStmt.getColumnNames();
-            PartitionNames partitionNames = dropStatsStmt.getPartitionNames();
-            long catalogId = dropStatsStmt.getCatalogIdId();
-            long dbId = dropStatsStmt.getDbId();
-            TableIf table = StatisticsUtil.findTable(catalogId, dbId, tblId);
-            // Drop stats ddl is master only operation.
-            Set<String> partitions = null;
-            if (partitionNames != null && !partitionNames.isStar() && partitionNames.getPartitionNames() != null) {
-                partitions = new HashSet<>(partitionNames.getPartitionNames());
-            }
-            StatisticsRepository.dropStatistics(catalogId, dbId, tblId, cols, partitions);
-            // Remove tableMetaStats if drop whole table stats.
-            if (cols == null && (!table.isPartitionedTable() || partitions == null)) {
-                removeTableStats(tblId);
-                Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tblId));
-            }
-            invalidateLocalStats(catalogId, dbId, tblId, cols, tableStats, partitionNames);
-            TableStatsMeta remainingStats = findTableStatsStatus(tblId);
-            if (remainingStats != null) {
-                logCreateTableStats(remainingStats);
-            }
-            followerUpdate = orderFollowerInvalidation(catalogId, dbId, tblId, cols, partitions);
         } finally {
             publishLock.unlock();
+            if (followerUpdate != null) {
+                if (async) {
+                    followerUpdate.dispatch();
+                } else {
+                    followerUpdate.run();
+                }
+            }
         }
-        followerUpdate.run();
+        if (result.failure() != null) {
+            throw result.failure();
+        }
     }
 
     public void dropStats(TableIf table, PartitionNames partitionNames) {
@@ -825,34 +890,17 @@ public class AnalysisManager implements Writable {
 
         @Override
         public void run() {
-            Lock publishLock = getStatisticsPublishLock(tableId);
             try {
-                StatisticsCache.FollowerUpdate followerUpdate = null;
-                publishLock.lock();
-                try {
-                    Set<String> partitions = null;
-                    if (isMaster) {
-                        if (partitionNames != null && !partitionNames.isStar()
-                                && partitionNames.getPartitionNames() != null) {
-                            partitions = new HashSet<>(partitionNames.getPartitionNames());
-                        }
-                        StatisticsRepository.dropStatistics(catalogId, dbId, tableId, null, partitions);
+                if (isMaster) {
+                    dropStatisticsOnMaster(catalogId, dbId, tableId, columns, partitionNames, true);
+                } else {
+                    Lock publishLock = getStatisticsPublishLock(tableId);
+                    publishLock.lock();
+                    try {
+                        invalidateLocalStats(catalogId, dbId, tableId, columns, tableStats, partitionNames);
+                    } finally {
+                        publishLock.unlock();
                     }
-                    TableStatsMeta currentStats = isMaster ? findTableStatsStatus(tableId) : tableStats;
-                    invalidateLocalStats(catalogId, dbId, tableId, columns, currentStats, partitionNames);
-                    if (isMaster) {
-                        if (currentStats == null) {
-                            Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
-                        } else {
-                            logCreateTableStats(currentStats);
-                        }
-                        followerUpdate = orderFollowerInvalidation(catalogId, dbId, tableId, null, partitions);
-                    }
-                } finally {
-                    publishLock.unlock();
-                }
-                if (followerUpdate != null) {
-                    followerUpdate.dispatch();
                 }
             } catch (Throwable t) {
                 LOG.info("Failed to async drop stats for table {}.{}.{}, reason: {}",
@@ -1592,9 +1640,10 @@ public class AnalysisManager implements Writable {
         return analysisJobInfoMap.get(id);
     }
 
-    public void constructJob(AnalysisInfo jobInfo, Collection<? extends BaseAnalysisTask> tasks) {
+    public AnalysisJob constructJob(AnalysisInfo jobInfo, Collection<? extends BaseAnalysisTask> tasks) {
         AnalysisJob job = new AnalysisJob(jobInfo, tasks);
         idToAnalysisJob.put(jobInfo.jobId, job);
+        return job;
     }
 
     public void removeJob(long id) {
