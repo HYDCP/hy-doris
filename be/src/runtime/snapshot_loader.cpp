@@ -1572,10 +1572,10 @@ Status SnapshotHttpDownloader::_check_manifest() {
 Status SnapshotHttpDownloader::_cut_to_increment() {
     // _use_manifest() is true for an incremental restore unless the request has no manifest root.
     if (!_use_manifest()) {
-        return Status::InternalError(
+        return restore_not_retryable(fmt::format(
                 "the incremental restore of tablet {} needs the manifest root of the backup in the "
                 "request",
-                _local_tablet_id);
+                _local_tablet_id));
     }
     TabletMetaPB remote_meta;
     RETURN_IF_ERROR(TabletMeta::load_from_file(_tmp_hdr_file, &remote_meta));
@@ -1898,10 +1898,10 @@ Status SnapshotLoader::download(const std::map<std::string, std::string>& src_to
             // config::restore_manifest_check says: the files of the increment are known only from
             // it, and the switch only turns the check of an ordinary restore off.
             if (manifest_root == _manifest_roots.end()) {
-                return Status::InternalError(
+                return restore_not_retryable(fmt::format(
                         "the incremental restore of tablet {} needs the manifest root of the "
                         "backup in the request",
-                        local_tablet_id);
+                        local_tablet_id));
             }
             RETURN_IF_ERROR(_download_tablet_incremental(remote_path, local_path, local_tablet_id,
                                                          remote_tablet_id, manifest_root->second,

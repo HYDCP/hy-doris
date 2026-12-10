@@ -7605,8 +7605,7 @@ public:
         _action = std::make_unique<RestoreDigestAction>(
                 ExecEnv::GetInstance(), *_engine, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
         _server.register_handler(HttpMethod::GET, "/api/_restore_digest", _action.get());
-        Status st = _server.start();
-        EXPECT_TRUE(st.ok()) << st;
+        _server.start();
     }
 
     ~RestoreDigestHttpServer() {

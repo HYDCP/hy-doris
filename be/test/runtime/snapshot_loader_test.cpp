@@ -2357,6 +2357,8 @@ TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementWithoutManifestRootFails) {
         auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
         ASSERT_FALSE(status.ok());
         EXPECT_NE(status.to_string().find("needs the manifest root"), std::string::npos) << status;
+        EXPECT_NE(status.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
+                << status;
         EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
     }
 }
@@ -2437,6 +2439,8 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementWithoutManifestRootFai
                                     &downloaded_tablet_ids);
         ASSERT_FALSE(st.ok());
         EXPECT_NE(st.to_string().find("needs the manifest root"), std::string::npos) << st;
+        EXPECT_NE(st.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
+                << st;
         EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
     }
 }
