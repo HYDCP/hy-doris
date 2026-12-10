@@ -64,6 +64,24 @@ class CurrentQueryProgressDisplayTest {
     }
 
     @Test
+    void workloadGroupIdRequiresAPositiveReportedValue() {
+        QueryStatisticsItem item = new QueryStatisticsItem.Builder().queryId("query")
+                .profile(new RuntimeProfile("query"))
+                .build();
+        int workloadGroupColumn = CurrentQueryStatementsProcNode.EXTENDED_TITLE_NAMES.indexOf("WorkloadGroupId")
+                - CurrentQueryStatementsProcNode.TITLE_NAMES.size();
+        TQueryStatistics statistics = new TQueryStatistics();
+
+        Assertions.assertEquals("N/A", statisticsColumns(item, statistics, 1).get(workloadGroupColumn));
+        for (long invalidId : new long[] {-1, 0}) {
+            statistics.setWorkloadGroupId(invalidId);
+            Assertions.assertEquals("N/A", statisticsColumns(item, statistics, 1).get(workloadGroupColumn));
+        }
+        statistics.setWorkloadGroupId(4_294_967_297L);
+        Assertions.assertEquals("4294967297", statisticsColumns(item, statistics, 1).get(workloadGroupColumn));
+    }
+
+    @Test
     void showProcUsesOneResultForColumnsAndRows() throws Exception {
         for (int firstWidth : new int[] {8, 22}) {
             BaseProcResult first = result(firstWidth);
@@ -81,11 +99,17 @@ class CurrentQueryProgressDisplayTest {
 
     private List<String> progressColumns(QueryStatisticsItem item, int reportingBackends) {
         TQueryStatistics statistics = new TQueryStatistics().setTotalTasksNum(10).setFinishedTasksNum(10);
+        List<String> row = statisticsColumns(item, statistics, reportingBackends);
+        return row.subList(row.size() - 3, row.size());
+    }
+
+    private List<String> statisticsColumns(QueryStatisticsItem item, TQueryStatistics statistics,
+            int reportingBackends) {
         QueryStatisticsSnapshot snapshot = Deencapsulation.newInstance(QueryStatisticsSnapshot.class,
                 ImmutableMap.of(item.getQueryId(), statistics), ImmutableMap.of(item.getQueryId(), reportingBackends));
         List<String> row = new ArrayList<>();
         Deencapsulation.invoke(new CurrentQueryStatementsProcNode(), "appendStatistics", row, snapshot, item);
-        return row.subList(row.size() - 3, row.size());
+        return row;
     }
 
     private BaseProcResult result(int width) {
