@@ -404,6 +404,17 @@ public class RestoreTokenReuseTest {
         return job;
     }
 
+    // An atomic restore with the reuse off, up to SNAPSHOTING: the staging table is registered under the temp name.
+    private RestoreJob atomicToSnapshotingWithTheReuseOff() {
+        Config.enable_restore_atomic_reuse = false;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertNull(job.getReuseResult());
+        return job;
+    }
+
     // An atomic restore whose partitions are all kept by their token, up to SNAPSHOTING.
     private RestoreJob atomicKeptJob() {
         RestoreJob job = atomicToSnapshoting(tokenBackupJobInfo());
@@ -2087,9 +2098,7 @@ public class RestoreTokenReuseTest {
     // taken for one table and let go before the next one.
     @Test
     public void testAtomicReplaceWithTheReuseOffLetsGoOfTheDatabaseLockAfterEachTable() throws Exception {
-        Config.enable_restore_atomic_reuse = false;
-        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
-        Assertions.assertNull(job.getReuseResult());
+        RestoreJob job = atomicToSnapshotingWithTheReuseOff();
         OlapTable stagingA = staging(job);
         OlapTable stagingB = addSecondAtomicTable(job, false);
         Assertions.assertEquals(1, replacedWhenTheDatabaseLockIsLetGo(job, false, stagingA, stagingB));
@@ -2133,8 +2142,7 @@ public class RestoreTokenReuseTest {
 
     @Test
     public void testAtomicReplayWithoutLocalDataLetsGoOfTheDatabaseLockAfterEachTable() throws Exception {
-        Config.enable_restore_atomic_reuse = false;
-        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        RestoreJob job = atomicToSnapshotingWithTheReuseOff();
         OlapTable stagingA = staging(job);
         OlapTable stagingB = addSecondAtomicTable(job, false);
         Assertions.assertEquals(1, replacedWhenTheDatabaseLockIsLetGo(job, true, stagingA, stagingB));

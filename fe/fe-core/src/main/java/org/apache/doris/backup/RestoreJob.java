@@ -5384,8 +5384,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      *
      * <p>Some partition does: the write lock of the database is held until the last table is replaced, and so are the
      * write locks of the tables being replaced (lockAndCheckAtomicOriginTables), so that no write is in between the
-     * check that the local data is still what was proved and the replace. A replay does not check, but locks the same
-     * way: the decisions are in the journal of the job, so the master and the replay of a job do the same.
+     * check that the local data is still what was proved and the replace. A replay does not check, so it holds only the
+     * write lock of the database to the last table, not the locks of the tables being replaced: the decisions are in
+     * the journal of the job, so the master and the replay of a job choose the same way.
      *
      * <p>The locks are taken in the order the FE takes them everywhere: the database first, then its tables, the
      * tables of one holder by ascending id (see MetaLockUtils). Neither way conflicts with another holder:

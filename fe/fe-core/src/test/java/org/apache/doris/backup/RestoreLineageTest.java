@@ -49,6 +49,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 
@@ -113,6 +114,16 @@ public class RestoreLineageTest {
         Mockito.when(catalogMgr.getCatalog(Mockito.anyString())).thenReturn(catalog);
         AtomicLong nextId = new AtomicLong(90000);
         Mockito.when(env.getNextId()).thenAnswer(inv -> nextId.getAndIncrement());
+        // the replicas are on backends that are alive and can make the local snapshot
+        SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+        for (long beId : new long[] {CatalogMocker.BACKEND1_ID, CatalogMocker.BACKEND2_ID,
+                CatalogMocker.BACKEND3_ID}) {
+            Backend be = new Backend(beId, "be" + beId, 9050);
+            be.setAlive(true);
+            be.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+            Mockito.when(systemInfo.getBackend(beId)).thenReturn(be);
+        }
+        mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
 
         // the backup of test_tbl2 (p1, p2), taken in the source cluster.
         jobInfo = new BackupJobInfo();
