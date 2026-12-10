@@ -545,7 +545,7 @@ public class RestoreReuseShadowStats {
         json.addProperty("download_not_supported", actual.countReasons(RestoreReuseResult.DOWNLOAD_DIGEST_ERROR));
         json.addProperty("download_sample_failed", actual.countReasons(RestoreReuseResult.DOWNLOAD_SAMPLE_FAILED));
         json.addProperty("download_other", actual.countReasons(RestoreReuseResult.DOWNLOAD_CHANGED,
-                RestoreReuseResult.DOWNLOAD_VERIFY_ERROR));
+                RestoreReuseResult.DOWNLOAD_BACKEND, RestoreReuseResult.DOWNLOAD_VERIFY_ERROR));
         if (Config.enable_restore_atomic_reuse || actual.getKeptAtomicPartitions() > 0
                 || actual.getIncrementalAtomicPartitions() > 0) {
             // the partitions of an atomic restore made from the local snapshot of the table being replaced

@@ -32,6 +32,7 @@ import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionStateToken;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
@@ -825,5 +826,312 @@ public class RestoreLineageTest {
         }
         job.computeReuseShadowStats(db);
         Assertions.assertEquals(2, job.getReuseShadowStats().getReusable());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The lineage and the state tokens are written to the objects the job restored, not to the names
+    // ---------------------------------------------------------------------------------------------
+
+    private static final String TOKEN_P1 = "token-of-p1";
+    private static final String TOKEN_P2 = "token-of-p2";
+    private static final String SWAPPED_NAME = "test_tbl2_swapped";
+
+    private void backupHasStateTokens() {
+        BackupOlapTableInfo tblInfo = jobInfo.getOlapTableInfo(CatalogMocker.TEST_TBL2_NAME);
+        tblInfo.getPartInfo(CatalogMocker.TEST_PARTITION1_NAME).stateToken = TOKEN_P1;
+        tblInfo.getPartInfo(CatalogMocker.TEST_PARTITION2_NAME).stateToken = TOKEN_P2;
+    }
+
+    // p1 and p2 of test_tbl2 are overwritten by the restore, which sets their versions where it commits
+    private void overwriteBothPartitions(RestoreJob restoreJob) {
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(restoreJob, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+        restoredVersionInfo.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+    }
+
+    // A table that is not the one the job restored: it has the partitions of the same names, at the versions of the
+    // backup, so that a partition of it adopts the state token of the backup if the job writes it.
+    private OlapTable newForeignTbl2(long tableId) {
+        OlapTable foreign = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        foreign.setId(tableId);
+        foreign.getPartition(CatalogMocker.TEST_PARTITION1_NAME).updateVersionForRestore(SRC_P1_VERSION);
+        foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME).updateVersionForRestore(SRC_P2_VERSION);
+        return foreign;
+    }
+
+    // ALTER TABLE test_tbl2 REPLACE WITH TABLE other PROPERTIES("swap" = "true"), after the job has released the
+    // tables: the table that the job restored has another name, and the other table is under the name now.
+    private void swapWithForeign(OlapTable restored, OlapTable foreign) {
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        restored.setName(SWAPPED_NAME);
+        Assertions.assertTrue(db.registerTable(restored));
+        Assertions.assertTrue(db.registerTable(foreign));
+    }
+
+    // A job that a DDL runs in where the commit has set the tables to NORMAL: it releases their locks, and the lineage
+    // is written after that.
+    private RestoreJob newJobWithDdlAfterNormal(boolean isAtomicRestore, BackupMeta backupMeta, Runnable ddl) {
+        return new RestoreJob("restore_label", "2024-01-01 00:00:00", db.getId(), db.getFullName(), jobInfo, false,
+                new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false, false, isAtomicRestore,
+                false, env, 20000, backupMeta) {
+            @Override
+            protected void setTableStateToNormalAndUpdateProperties(Database database, boolean committed,
+                    boolean isReplay) {
+                super.setTableStateToNormalAndUpdateProperties(database, committed, isReplay);
+                ddl.run();
+            }
+        };
+    }
+
+    // The finished job as a follower reads it from the edit log, with the ids that the master recorded or without
+    // them (a job that a frontend without the record committed).
+    private RestoreJob persistedFinishedJobOf(RestoreJob master, boolean withRecord) throws Exception {
+        RestoreJob finished = newJob(jobInfo, null, false);
+        Deencapsulation.setField(finished, "state", RestoreJobState.FINISHED);
+        Deencapsulation.setField(finished, "finishedTime", master.getFinishedTime());
+        Deencapsulation.setField(finished, "stampStateTokens", Deencapsulation.getField(master, "stampStateTokens"));
+        if (withRecord) {
+            Deencapsulation.setField(finished, "restoredOlapTables",
+                    Deencapsulation.getField(master, "restoredOlapTables"));
+        }
+        RestoreJob replayed = writeAndRead(finished);
+        replayed.setEnv(env);
+        return replayed;
+    }
+
+    private static void forgetStamps(OlapTable table) {
+        table.setRestoreSource(null);
+        for (Partition part : table.getPartitions()) {
+            part.setRestoreLineage(null);
+            part.setStateToken(null);
+        }
+    }
+
+    private static void assertStamped(OlapTable restored, long restoreTime) {
+        Assertions.assertTrue(restored.getRestoreSource().isSameSource(SRC_DB_ID, SRC_TBL_ID));
+        Partition part1 = restored.getPartition(CatalogMocker.TEST_PARTITION1_NAME);
+        Partition part2 = restored.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
+        Assertions.assertEquals(expectedLineage(SRC_P1_ID, SRC_P1_VERSION, restoreTime), part1.getRestoreLineage());
+        Assertions.assertEquals(expectedLineage(SRC_P2_ID, SRC_P2_VERSION, restoreTime), part2.getRestoreLineage());
+        Assertions.assertEquals(TOKEN_P1, PartitionStateToken.effective(part1));
+        Assertions.assertEquals(TOKEN_P2, PartitionStateToken.effective(part2));
+    }
+
+    private static void assertNotStamped(OlapTable other) {
+        Assertions.assertNull(other.getRestoreSource());
+        for (Partition part : other.getPartitions()) {
+            Assertions.assertNull(part.getRestoreLineage());
+            Assertions.assertNull(part.getStateToken());
+            Assertions.assertNull(PartitionStateToken.effective(part));
+        }
+    }
+
+    @Test
+    public void testRecordRestoredOlapTables() {
+        // a table of the backup that is not in the database is not recorded, nor is a partition not in the table
+        BackupOlapTableInfo absentTbl = new BackupOlapTableInfo();
+        absentTbl.id = SRC_TBL_ID + 1;
+        absentTbl.partitions.put("a1", partInfo(4001, 2));
+        jobInfo.backupOlapTableObjects.put("absent_tbl", absentTbl);
+        jobInfo.getOlapTableInfo(CatalogMocker.TEST_TBL2_NAME).partitions.put("absent_part", partInfo(3003, 2));
+        Assertions.assertNull(Deencapsulation.getField(job, "restoredOlapTables"));
+
+        job.recordRestoredOlapTables(db);
+
+        Map<String, RestoreJob.RestoredOlapTable> recorded = Deencapsulation.getField(job, "restoredOlapTables");
+        Assertions.assertEquals(1, recorded.size());
+        RestoreJob.RestoredOlapTable restored = recorded.get(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertEquals(tbl2.getId(), restored.getTableId());
+        Assertions.assertEquals(2, restored.getPartitionIds().size());
+        assertRecordedPartitions(restored, tbl2);
+    }
+
+    // the recorded partitions of p1 and p2 are the ids of the partitions of the table
+    private static void assertRecordedPartitions(RestoreJob.RestoredOlapTable restored, OlapTable table) {
+        for (String name : new String[] {CatalogMocker.TEST_PARTITION1_NAME, CatalogMocker.TEST_PARTITION2_NAME}) {
+            Assertions.assertEquals(table.getPartition(name).getId(), (long) restored.getPartitionIds().get(name));
+        }
+    }
+
+    @Test
+    public void testRecordRestoredOlapTablesOfAnAtomicRestoreFindsTheStagingTable() {
+        // the staging table is under its temp name, the table being replaced is not what the job restores
+        BackupMeta backupMeta = backupMetaWithStaleLineage();
+        OlapTable stagingTbl = (OlapTable) backupMeta.getTable(CatalogMocker.TEST_TBL2_NAME);
+        stagingTbl.setId(tbl2.getId() + 100);
+        stagingTbl.setName(RestoreJob.tableAliasWithAtomicRestore(CatalogMocker.TEST_TBL2_NAME));
+        db.registerTable(stagingTbl);
+        RestoreJob atomicJob = newJob(jobInfo, backupMeta, true);
+
+        atomicJob.recordRestoredOlapTables(db);
+
+        Map<String, RestoreJob.RestoredOlapTable> recorded = Deencapsulation.getField(atomicJob, "restoredOlapTables");
+        RestoreJob.RestoredOlapTable restored = recorded.get(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertEquals(stagingTbl.getId(), restored.getTableId());
+        assertRecordedPartitions(restored, stagingTbl);
+    }
+
+    @Test
+    public void testStampSkipsTheTableSwappedAfterTheStateIsNormal() throws Exception {
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            backupHasStateTokens();
+            OlapTable foreign = newForeignTbl2(tbl2.getId() + 100);
+            RestoreJob swappingJob = newJobWithDdlAfterNormal(false, null, () -> swapWithForeign(tbl2, foreign));
+            overwriteBothPartitions(swappingJob);
+
+            Status st = swappingJob.allTabletCommitted(false /* not replay */);
+            Assertions.assertTrue(st.ok(), st.toString());
+            long restoreTime = swappingJob.getFinishedTime();
+            // the DDL ran in the commit: the name stands for the other table now
+            Assertions.assertSame(foreign, currentTbl2());
+            Assertions.assertSame(tbl2, db.getTableNullable(SWAPPED_NAME));
+
+            // what the job restored has the lineage and the token of the backup, what is under the name has nothing
+            assertStamped(tbl2, restoreTime);
+            assertNotStamped(foreign);
+
+            // The follower replays the DDL first, then the job from the edit log: the same objects get the stamps.
+            forgetStamps(tbl2);
+            RestoreJob replayed = persistedFinishedJobOf(swappingJob, true);
+            replayed.replayRun();
+            assertStamped(tbl2, restoreTime);
+            assertNotStamped(foreign);
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testStampSkipsThePartitionReplacedAfterTheStateIsNormal() throws Exception {
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            backupHasStateTokens();
+            Partition[] replacement = new Partition[1];
+            RestoreJob replacingJob = newJobWithDdlAfterNormal(false, null, () -> {
+                // TRUNCATE TABLE test_tbl2 PARTITION p1, or an INSERT OVERWRITE: another partition of the name
+                Partition old = p1();
+                Partition fresh = new Partition(old.getId() + 1000, old.getName(), old.getBaseIndex(),
+                        old.getDistributionInfo());
+                fresh.updateVersionForRestore(SRC_P1_VERSION);
+                Map<Long, Partition> idToPartition = Deencapsulation.getField(tbl2, "idToPartition");
+                Map<String, Partition> nameToPartition = Deencapsulation.getField(tbl2, "nameToPartition");
+                idToPartition.remove(old.getId());
+                nameToPartition.remove(old.getName());
+                tbl2.addPartition(fresh);
+                replacement[0] = fresh;
+            });
+            overwriteBothPartitions(replacingJob);
+
+            Status st = replacingJob.allTabletCommitted(false /* not replay */);
+            Assertions.assertTrue(st.ok(), st.toString());
+            long restoreTime = replacingJob.getFinishedTime();
+
+            // the partition under the name of p1 is not the one the job restored
+            Assertions.assertSame(replacement[0], p1());
+            Assertions.assertNull(replacement[0].getRestoreLineage());
+            Assertions.assertNull(replacement[0].getStateToken());
+            Assertions.assertNull(PartitionStateToken.effective(replacement[0]));
+            // p2 is, and so is the table
+            Assertions.assertTrue(tbl2.getRestoreSource().isSameSource(SRC_DB_ID, SRC_TBL_ID));
+            Assertions.assertEquals(expectedLineage(SRC_P2_ID, SRC_P2_VERSION, restoreTime), p2().getRestoreLineage());
+            Assertions.assertEquals(TOKEN_P2, PartitionStateToken.effective(p2()));
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testStampOfAnAtomicRestoreSkipsTheTableSwappedAfterTheReplace() throws Exception {
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            backupHasStateTokens();
+            BackupMeta backupMeta = backupMetaWithStaleLineage();
+            OlapTable stagingTbl = (OlapTable) backupMeta.getTable(CatalogMocker.TEST_TBL2_NAME);
+            stagingTbl.setId(tbl2.getId() + 100);
+            stagingTbl.setName(RestoreJob.tableAliasWithAtomicRestore(CatalogMocker.TEST_TBL2_NAME));
+            stagingTbl.getPartition(CatalogMocker.TEST_PARTITION1_NAME).updateVersionForRestore(SRC_P1_VERSION);
+            stagingTbl.getPartition(CatalogMocker.TEST_PARTITION2_NAME).updateVersionForRestore(SRC_P2_VERSION);
+            db.registerTable(stagingTbl);
+            OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+            RestoreJob atomicJob = newJobWithDdlAfterNormal(true, backupMeta,
+                    () -> swapWithForeign(stagingTbl, foreign));
+            atomicJob.clearRestoreLineageInBackupMeta();
+
+            Status st = atomicJob.allTabletCommitted(false /* not replay */);
+            Assertions.assertTrue(st.ok(), st.toString());
+
+            // the staging table replaced the table, and then the DDL swapped it with the other table
+            Assertions.assertSame(foreign, currentTbl2());
+            Assertions.assertSame(stagingTbl, db.getTableNullable(SWAPPED_NAME));
+            assertStamped(stagingTbl, atomicJob.getFinishedTime());
+            assertNotStamped(foreign);
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testReplayOfAJobWithoutTheRecordStampsByName() throws Exception {
+        // A job that a frontend without the record committed is replayed by name, which is the same objects when no
+        // DDL ran in between: the result is the same as with the record.
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            backupHasStateTokens();
+            RestoreJob master = newJob(jobInfo, null, false);
+            overwriteBothPartitions(master);
+            Assertions.assertTrue(master.allTabletCommitted(false /* not replay */).ok());
+            long restoreTime = master.getFinishedTime();
+            assertStamped(tbl2, restoreTime);
+
+            RestoreJob withoutRecord = persistedFinishedJobOf(master, false);
+            Assertions.assertNull(Deencapsulation.getField(withoutRecord, "restoredOlapTables"));
+            forgetStamps(tbl2);
+            withoutRecord.replayRun();
+            assertStamped(tbl2, restoreTime);
+
+            RestoreJob withRecord = persistedFinishedJobOf(master, true);
+            Assertions.assertNotNull(Deencapsulation.getField(withRecord, "restoredOlapTables"));
+            forgetStamps(tbl2);
+            withRecord.replayRun();
+            assertStamped(tbl2, restoreTime);
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testRecordedObjectsArePersistedWithTheJob() throws Exception {
+        // not committed: nothing recorded, and nothing is read back
+        Assertions.assertNull(Deencapsulation.getField(writeAndRead(job), "restoredOlapTables"));
+
+        job.recordRestoredOlapTables(db);
+        Map<String, RestoreJob.RestoredOlapTable> recorded =
+                Deencapsulation.getField(writeAndRead(job), "restoredOlapTables");
+        Assertions.assertEquals(1, recorded.size());
+        RestoreJob.RestoredOlapTable restored = recorded.get(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertEquals(tbl2.getId(), restored.getTableId());
+        assertRecordedPartitions(restored, tbl2);
+
+        // a record of nothing (every table of the job was dropped) is not the absence of the record
+        jobInfo.backupOlapTableObjects.clear();
+        job.recordRestoredOlapTables(db);
+        Map<String, RestoreJob.RestoredOlapTable> empty =
+                Deencapsulation.getField(writeAndRead(job), "restoredOlapTables");
+        Assertions.assertNotNull(empty);
+        Assertions.assertTrue(empty.isEmpty());
+    }
+
+    @Test
+    public void testCancelForgetsTheRecordedObjects() {
+        job.recordRestoredOlapTables(db);
+        Assertions.assertNotNull(Deencapsulation.getField(job, "restoredOlapTables"));
+        Assertions.assertTrue(job.cancel().ok());
+        Assertions.assertNull(Deencapsulation.getField(job, "restoredOlapTables"));
     }
 }

@@ -35,8 +35,10 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.RestoreSource;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
+import org.apache.doris.thrift.TEncryptionAlgorithm;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -174,6 +176,11 @@ public final class RestoreReuseJudge {
         // replaced (the schema is changed, the staging tablets are not bound to the local ones, see
         // RestoreJob#checkAtomicBinding), null if it can.
         public String atomicReject;
+        // Atomic restore: why a replica of the local partition is on a backend that can not make the local source
+        // snapshot of it (the backend is not alive, or does not report the capability of it, see
+        // RestoreJob#findReplicaBackendReject), null if every replica is on one that can. Not set for a restore in
+        // place: a partition kept there needs nothing of the backends.
+        public String replicaBackendReject;
         public boolean allowLoad;
         public boolean cloudMode;
         // The first node which does not report the capability that a reuse proved by the digest needs
@@ -383,10 +390,12 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkMode,
             RestoreReuseJudge::checkL0,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicas);
+            RestoreReuseJudge::checkReplicas,
+            RestoreReuseJudge::checkReplicaBackends);
 
     /** Returns the reason that the partition is not a candidate, null if it is. */
     public static String firstReject(Input in) {
@@ -407,8 +416,10 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkMode,
             RestoreReuseJudge::checkToken,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicas);
+            RestoreReuseJudge::checkReplicas,
+            RestoreReuseJudge::checkReplicaBackends);
 
     /** Returns the reason that the partition can not be kept by its state token, null if it can. */
     public static String firstRejectByToken(Input in) {
@@ -470,6 +481,8 @@ public final class RestoreReuseJudge {
      * stores its own parameters, so a difference is not known to change a result: it is compared to keep the kept
      * files the same as the files a download would make, at the cost of a download after a change of them.</li>
      * </ul>
+     * The table properties that land in the meta of a tablet are not here but in checkTabletMeta, which every chain
+     * has.
      */
     static String checkSameStructure(Input in) {
         OlapTable local = in.localTable;
@@ -643,6 +656,126 @@ public final class RestoreReuseJudge {
         return null;
     }
 
+    // Atomic restore: the table properties that land in the meta of a tablet are the same as those of the table being
+    // replaced, see firstTabletMetaDifference. A non-atomic restore keeps the table that is restored into: a kept
+    // tablet has the meta of that table, which is the table after the restore, so there is nothing to compare.
+    static String checkTabletMeta(Input in) {
+        if (!in.atomicRestore) {
+            return null;
+        }
+        if (in.backupOlapTable == null) {
+            return "TABLET_META_UNKNOWN";
+        }
+        return firstTabletMetaDifference(in.localTable, in.backupOlapTable);
+    }
+
+    /**
+     * The first table property that lands in the meta of a tablet and is not the same on the table being replaced
+     * (local) and on the table of the backup (the staging table of an atomic restore), null if they all are.
+     *
+     * <p>Why: the table after an atomic restore is the table of the backup, and the staging replicas are created from
+     * it (RestoreJob#createReplicas). But the BE loads a tablet that is kept (or appended to) from the local tablet,
+     * and the meta of the loaded tablet is a copy of the meta of the local one (SnapshotManager::convert_rowset_ids
+     * copies the whole TabletMetaPB), while a tablet that is downloaded gets the meta of the snapshot that the backup
+     * made. So a kept tablet would carry the values of the original table, and a downloaded one those of the table it
+     * belongs to. Not reusable if they differ: the partition is downloaded (nothing is sent to the BE to change the
+     * meta of a kept tablet).
+     *
+     * <p>What: the values that createReplicas gives to the CreateReplicaTask of a tablet and the BE keeps in its meta:
+     * <ul>
+     * <li>the binlog config;</li>
+     * <li>the compaction: the policy, the time series parameters (goal size, file count, time threshold, empty
+     * rowsets, level), the switch of the auto compaction, the single replica compaction;</li>
+     * <li>the compression, in memory, skip write index on load, the variant flatten nested;</li>
+     * <li>the row store: the switch, the columns, the page size;</li>
+     * <li>the storage page size and the dictionary page size;</li>
+     * <li>the inverted index file storage format, the encryption algorithm, the storage policy, the sort info;</li>
+     * <li>the indexes of the table, see sameIndexes (the table signature of the atomic binding has their names,
+     * types and columns, not the ids and the properties).</li>
+     * </ul>
+     * The columns, the short keys, the bloom filter and the partitioning are compared by the table signature of the
+     * atomic binding (a table with another one is not bound), and by checkSameStructure when a state token is used.
+     * The properties that only the FE uses (the replica allocation, the colocate group, the dynamic partition, ...)
+     * are not in the meta of a tablet.
+     */
+    static String firstTabletMetaDifference(OlapTable local, OlapTable backup) {
+        if (!Objects.equals(local.getBinlogConfig(), backup.getBinlogConfig())) {
+            return "TABLET_META_BINLOG";
+        }
+        if (!sameCompaction(local, backup)) {
+            return "TABLET_META_COMPACTION";
+        }
+        if (local.getCompressionType() != backup.getCompressionType()) {
+            return "TABLET_META_COMPRESSION";
+        }
+        if (!Objects.equals(local.isInMemory(), backup.isInMemory())) {
+            return "TABLET_META_IN_MEMORY";
+        }
+        if (!Objects.equals(local.skipWriteIndexOnLoad(), backup.skipWriteIndexOnLoad())) {
+            return "TABLET_META_SKIP_WRITE_INDEX";
+        }
+        if (!Objects.equals(local.variantEnableFlattenNested(), backup.variantEnableFlattenNested())) {
+            return "TABLET_META_VARIANT_FLATTEN_NESTED";
+        }
+        if (!sameRowStore(local, backup)) {
+            return "TABLET_META_ROW_STORE";
+        }
+        if (local.storagePageSize() != backup.storagePageSize()
+                || local.storageDictPageSize() != backup.storageDictPageSize()) {
+            return "TABLET_META_PAGE_SIZE";
+        }
+        if (local.getInvertedIndexFileStorageFormat() != backup.getInvertedIndexFileStorageFormat()) {
+            return "TABLET_META_INDEX_FILE_FORMAT";
+        }
+        if (encryptionOf(local) != encryptionOf(backup)) {
+            return "TABLET_META_ENCRYPTION";
+        }
+        if (!Objects.equals(local.getStoragePolicy(), backup.getStoragePolicy())) {
+            return "TABLET_META_STORAGE_POLICY";
+        }
+        if (!Objects.equals(local.getDataSortInfo(), backup.getDataSortInfo())) {
+            return "TABLET_META_SORT_INFO";
+        }
+        if (!sameIndexes(local.getIndexes(), backup.getIndexes())) {
+            return "TABLET_META_TABLE_INDEX";
+        }
+        return null;
+    }
+
+    private static boolean sameCompaction(OlapTable local, OlapTable backup) {
+        return Objects.equals(local.getCompactionPolicy(), backup.getCompactionPolicy())
+                && Objects.equals(local.getTimeSeriesCompactionGoalSizeMbytes(),
+                        backup.getTimeSeriesCompactionGoalSizeMbytes())
+                && Objects.equals(local.getTimeSeriesCompactionFileCountThreshold(),
+                        backup.getTimeSeriesCompactionFileCountThreshold())
+                && Objects.equals(local.getTimeSeriesCompactionTimeThresholdSeconds(),
+                        backup.getTimeSeriesCompactionTimeThresholdSeconds())
+                && Objects.equals(local.getTimeSeriesCompactionEmptyRowsetsThreshold(),
+                        backup.getTimeSeriesCompactionEmptyRowsetsThreshold())
+                && Objects.equals(local.getTimeSeriesCompactionLevelThreshold(),
+                        backup.getTimeSeriesCompactionLevelThreshold())
+                && Objects.equals(local.disableAutoCompaction(), backup.disableAutoCompaction())
+                && Objects.equals(local.enableSingleReplicaCompaction(), backup.enableSingleReplicaCompaction());
+    }
+
+    private static boolean sameRowStore(OlapTable local, OlapTable backup) {
+        return Objects.equals(local.storeRowColumn(), backup.storeRowColumn())
+                && local.rowStorePageSize() == backup.rowStorePageSize()
+                && Objects.equals(rowStoreColumnsOf(local), rowStoreColumnsOf(backup));
+    }
+
+    // OlapTable#getTDEAlgorithm and the row store columns need the property object, which a table of an old version
+    // may not have: that table is as one with the defaults.
+    private static TEncryptionAlgorithm encryptionOf(OlapTable table) {
+        TableProperty property = table.getTableProperty();
+        return property == null ? TEncryptionAlgorithm.PLAINTEXT : property.getTDEAlgorithm();
+    }
+
+    private static List<String> rowStoreColumnsOf(OlapTable table) {
+        TableProperty property = table.getTableProperty();
+        return property == null ? null : property.getCopiedRowStoreColumns();
+    }
+
     // A node which only keeps partitions by their state token understands neither the digest task nor the incremental
     // download, see RestoreJob#RESTORE_REUSE_CAPABILITY_DIGEST.
     static String checkDigestCapability(Input in) {
@@ -718,6 +851,13 @@ public final class RestoreReuseJudge {
         return replicasUnhealthyAt(in.localPartition, in.backupPartition.version);
     }
 
+    // 7. atomic restore: the snapshot task of the local source is sent to the backend of every replica, so each of
+    // them must be alive and understand it. The nodes are checked once when the job starts to decide the reuse, which
+    // skips the backends that are not alive: one may have come back since, as an older version.
+    static String checkReplicaBackends(Input in) {
+        return in.replicaBackendReject;
+    }
+
     private static String replicasUnhealthyAt(Partition localPartition, long version) {
         for (MaterializedIndex index : localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
             for (Tablet tablet : index.getTablets()) {
@@ -748,12 +888,14 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkIncrementalLevel,
             RestoreReuseJudge::checkIncrementalRelation,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkIncrementalModel,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkIncrementalSources,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicasAtLocalVersion);
+            RestoreReuseJudge::checkReplicasAtLocalVersion,
+            RestoreReuseJudge::checkReplicaBackends);
 
     /** Returns the reason that the partition is not a candidate of the incremental append, null if it is. */
     public static String firstRejectIncremental(Input in) {

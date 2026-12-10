@@ -17,12 +17,14 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.common.Pair;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -68,6 +70,9 @@ public class RestoreReuseResult {
     public static final String DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT";
     // The version or a replica of the partition changed while verifying.
     public static final String DOWNLOAD_CHANGED = "DOWNLOAD_CHANGED";
+    // Atomic restore: a replica of the partition is on a backend that is not alive, or does not report the capability
+    // of the local source snapshot (it was started again as another version), when the decision is fixed.
+    public static final String DOWNLOAD_BACKEND = "DOWNLOAD_BACKEND";
     // A sampled partition failed to be verified (a failed task, a timeout), so the partitions not sampled can not
     // be proved either.
     public static final String DOWNLOAD_SAMPLE_FAILED = "DOWNLOAD_SAMPLE_FAILED";
@@ -167,8 +172,39 @@ public class RestoreReuseResult {
     @SerializedName("rc")
     private Map<String, Long> rejected = Maps.newTreeMap();
 
+    // The decisions by the table and the partition the tasks of the restore work on (restoredTableId and
+    // restoredPartitionId), each list in the order of the decisions. It answers getKept and getIncremental, which the
+    // restore asks for every tablet. Not persisted: built when it is first needed, so also for a result that was read
+    // from the journal (the replay, the image), and dropped when a decision is added. A decision is complete when it
+    // is added, the ids of it are not changed afterwards.
+    private transient volatile Map<Pair<Long, Long>, List<Decision>> decisionsByRestored;
+
     public void addDecision(Decision decision) {
-        decisions.add(decision);
+        synchronized (this) {
+            decisions.add(decision);
+            decisionsByRestored = null;
+        }
+    }
+
+    // The decisions of the partition the tasks work on (in an atomic restore the one of the staging table), in the
+    // order of the list.
+    private List<Decision> decisionsOfRestored(long tableId, long partitionId) {
+        Map<Pair<Long, Long>, List<Decision>> index = decisionsByRestored;
+        if (index == null) {
+            synchronized (this) {
+                index = decisionsByRestored;
+                if (index == null) {
+                    index = Maps.newHashMap();
+                    for (Decision decision : decisions) {
+                        index.computeIfAbsent(Pair.of(decision.restoredTableId(), decision.restoredPartitionId()),
+                                key -> Lists.newArrayListWithCapacity(1)).add(decision);
+                    }
+                    decisionsByRestored = index;
+                }
+            }
+        }
+        List<Decision> found = index.get(Pair.of(tableId, partitionId));
+        return found == null ? Collections.emptyList() : found;
     }
 
     public void addRejected(String reason) {
@@ -202,9 +238,8 @@ public class RestoreReuseResult {
      * @param tableId the table the tasks work on (the staging table in an atomic restore)
      */
     public Decision getIncremental(long tableId, long partitionId) {
-        for (Decision decision : decisions) {
-            if (decision.incremental && decision.restoredTableId() == tableId
-                    && decision.restoredPartitionId() == partitionId) {
+        for (Decision decision : decisionsOfRestored(tableId, partitionId)) {
+            if (decision.incremental) {
                 return decision;
             }
         }
@@ -213,9 +248,8 @@ public class RestoreReuseResult {
 
     /** The decision of the restored partition if it keeps its local data, otherwise null. */
     public Decision getKept(long tableId, long partitionId) {
-        for (Decision decision : decisions) {
-            if (decision.kept && decision.restoredTableId() == tableId
-                    && decision.restoredPartitionId() == partitionId) {
+        for (Decision decision : decisionsOfRestored(tableId, partitionId)) {
+            if (decision.kept) {
                 return decision;
             }
         }

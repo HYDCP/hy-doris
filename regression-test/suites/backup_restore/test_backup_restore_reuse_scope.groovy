@@ -31,7 +31,7 @@ import groovy.json.JsonSlurper
 //   3. A merge-on-read table is rejected (HIDDEN_STATE_MOR) and downloaded.
 //   4. The effective check level is full, whatever level the job asks for.
 // Single replica, auto compaction is off, all the configs it changes are restored at the end.
-suite("test_backup_restore_reuse_scope", "backup_restore") {
+suite("test_backup_restore_reuse_scope", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The body is not indented, to keep the diff small.
     setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,

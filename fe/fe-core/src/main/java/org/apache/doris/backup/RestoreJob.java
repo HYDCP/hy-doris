@@ -267,6 +267,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // clearTaintOfDownloadedPartitions. Persisted with that log: its replay clears these partitions only.
     @SerializedName("ctp")
     private Set<Long> taintClearedPartitionIds = Sets.newHashSet();
+    // The tables and partitions that this job restored, by id, fixed by the master where it commits the job (see
+    // recordRestoredOlapTables): backup table name -> the table that stands for it. The restore lineage and the state
+    // tokens are written to these objects only, and never to what the names stand for after the tables are released
+    // (a table swapped or created again under the name by a DDL meanwhile), on the master and on replay alike, see
+    // stampRestoreLineage. Persisted with the finished job, which has lost every other record of these ids (the
+    // restored tables and partitions are cleared from it). Null in a job that a frontend without this field
+    // committed: it stamps by name as that frontend did. Not null (also if empty) once this build has committed it.
+    @SerializedName("rot")
+    private Map<String, RestoredOlapTable> restoredOlapTables;
 
     // The ids of the staging partitions of an atomic restore whose data is loaded from a local source (kept or
     // incrementally appended partitions): the tablet scheduler must not repair their replicas by clone while the job
@@ -294,6 +303,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     public static final int RESTORE_REUSE_CAPABILITY_DIGEST = 3;
     // The reason of downloading all the data when a node does not have the capability.
     public static final String MIXED_VERSIONS = "MIXED_VERSIONS";
+    // The reason of downloading a partition of an atomic restore when the backend of a replica of it is not alive.
+    public static final String REPLICA_BACKEND_DOWN = "REPLICA_BACKEND_DOWN";
     // The reason of downloading all the data when the backup has more tablets than restore_reuse_max_tablets.
     public static final String TOO_MANY_TABLETS = "TOO_MANY_TABLETS";
     // The working state of partition level reuse while PENDING..VERIFYING, never persisted: the job is redone
@@ -439,6 +450,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             return false;
         }
         if (checkTaskStatus(task, task.getJobId(), request)) {
+            return false;
+        }
+        if (task.isRestoreLocalSource() && !isLocalSourceSnapshotReport(request)) {
+            handleUnexpectedLocalSourceReport(task, request);
             return false;
         }
 
@@ -782,6 +797,61 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 + ": " + errMsg);
         cancelInternal(false);
         return true;
+    }
+
+    /**
+     * Whether the report of a finished snapshot task of the local source (restore_local_source: a partition that keeps
+     * its local data, or the base of an incremental one, in an atomic restore) is what a backend that understood the
+     * task answers, which is
+     * <ul>
+     * <li>the snapshot made from the local tablet, which says so with the stats of the local source
+     * (TDownloadStats.local_source_tablets, only the local source path of the backend sets it): the kept partition
+     * which the backend did not load by itself, because it does not know restore_kept_load, is loaded by the move
+     * task of the commit;</li>
+     * <li>or the empty snapshot of a tablet that the backend loaded from the local tablet by itself
+     * (restore_kept_load, restore_incremental), which has the same stats, and nothing left to move.</li>
+     * </ul>
+     * A snapshot with files and without the stats is what a backend which does not know restore_local_source makes:
+     * the snapshot of the staging tablet, which has no data (of the tablet being replaced, if it is on the same disk
+     * as the staging tablet). A report which lists no file is taken as an empty snapshot.
+     */
+    @VisibleForTesting
+    static boolean isLocalSourceSnapshotReport(TFinishTaskRequest request) {
+        if (request.isSetDownloadStats() && request.getDownloadStats().isSetLocalSourceTablets()
+                && request.getDownloadStats().getLocalSourceTablets() > 0) {
+            return true;
+        }
+        return !request.isSetSnapshotFiles() || request.getSnapshotFiles().isEmpty();
+    }
+
+    /**
+     * The backend answered the snapshot task of the local source with an ordinary snapshot (see
+     * isLocalSourceSnapshotReport): it does not understand the task, e.g. it was started again with an old version
+     * after the job decided to reuse the local data, which the check of the nodes in the beginning of the job does not
+     * see. The task is not failed, so it is never retried by the failure limit, and the job would skip the download
+     * of the partition and restore it from the snapshot of the staging tablet, which is empty. Cancel the job at once
+     * (an atomic restore leaves the table being replaced alone), as the failure the backend says is useless to retry.
+     * A report of another state is not the one the job waits for, and is ignored.
+     */
+    private void handleUnexpectedLocalSourceReport(SnapshotTask task, TFinishTaskRequest request) {
+        int files = request.isSetSnapshotFiles() ? request.getSnapshotFiles().size() : 0;
+        String unknownFields = task.isRestoreKeptLoad() ? "restore_local_source and restore_kept_load"
+                : "restore_local_source";
+        String errMsg = "backend " + task.getBackendId() + " answered the snapshot task of the local source of tablet "
+                + task.getTabletId() + " (version " + task.getVersion() + ") with an ordinary snapshot of " + files
+                + " files: it does not know " + unknownFields + ", e.g. it was rolled back to an old version after "
+                + "the restore job decided to keep local data. Restore again after all the backends are of the same "
+                + "new version";
+        taskErrMsg.put(task.getSignature(), errMsg);
+        if (state != RestoreJobState.SNAPSHOTING) {
+            LOG.warn("ignore the unexpected report of {} task {} in state {}: {}. {}", task.getTaskType(),
+                    task.getSignature(), state, errMsg, this);
+            return;
+        }
+        LOG.warn("cancel restore job, {} task {} of tablet {} on backend {}: {}. {}", task.getTaskType(),
+                task.getSignature(), task.getTabletId(), task.getBackendId(), errMsg, this);
+        status = new Status(ErrCode.COMMON_ERROR, errMsg);
+        cancelInternal(false);
     }
 
     private boolean checkTaskStatus(AgentTask task, long jobId, TFinishTaskRequest request) {
@@ -3000,6 +3070,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             if (!keptStatus.ok()) {
                 return keptStatus;
             }
+            // The tables are still in the RESTORE state (the staging tables of an atomic restore are under their
+            // temp names): no DDL changes what the names stand for. They are not after the next steps, which
+            // release the tables before the lineage is written.
+            recordRestoredOlapTables(db);
         }
 
         // replace the origin tables in atomic.
@@ -3437,6 +3511,38 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             LOG.warn("failed to check the restore reuse capability of the nodes", e);
             return unknownIsIncapable ? "unknown nodes" : null;
         }
+    }
+
+    /**
+     * Atomic restore: why a replica of the local partition is on a backend that can not make the local source
+     * snapshot of it, null if every replica is on one that can. The staging replicas are bound to the local ones, on
+     * the same backends, and the snapshot task of the local source is sent to each of them, so each backend must be
+     * alive and report the capability of it (RESTORE_REUSE_CAPABILITY_MIN_REQUIRED, unless
+     * Config.restore_reuse_require_capability is false). findNodeWithoutReuseCapability checks the backends once when
+     * the job starts to decide the reuse, and skips those that are not alive: a backend which was down then may be
+     * back since, as an older version, and the partition must not be kept (the download of it is the same job as
+     * before). The caller holds the lock of the table.
+     *
+     * @return REPLICA_BACKEND_DOWN, MIXED_VERSIONS, or null
+     */
+    @VisibleForTesting
+    static String findReplicaBackendReject(Partition localPart) {
+        SystemInfoService systemInfo = Env.getCurrentSystemInfo();
+        for (MaterializedIndex index : localPart.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            for (Tablet tablet : index.getTablets()) {
+                for (Replica replica : tablet.getReplicas()) {
+                    Backend backend = systemInfo.getBackend(replica.getBackendIdWithoutException());
+                    if (backend == null || !backend.isAlive()) {
+                        return REPLICA_BACKEND_DOWN;
+                    }
+                    if (Config.restore_reuse_require_capability
+                            && backend.getRestoreReuseCapability() < RESTORE_REUSE_CAPABILITY_MIN_REQUIRED) {
+                        return MIXED_VERSIONS;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -4069,8 +4175,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         RestoreReuseResult result = reuseResult != null ? reuseResult : new RestoreReuseResult();
         Set<Pair<Long, Long>> kept = Sets.newHashSet();
         for (ReuseCandidate candidate : reuseCandidates) {
-            if ((candidate.kept || candidate.incremental) && !isStillAtVersion(db, candidate)) {
-                candidate.decide(false, RestoreReuseResult.DOWNLOAD_CHANGED);
+            if (candidate.kept || candidate.incremental) {
+                String changed = findChangeOfCandidate(db, candidate);
+                if (changed != null) {
+                    candidate.decide(false, changed);
+                }
             }
             result.addDecision(candidate.toDecision());
             LOG.info("restore reuse: partition {}, job: {}", candidate.toDecision(), jobId);
@@ -4138,27 +4247,45 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         setLocalSourceStagingPartitions(Collections.emptySet());
     }
 
-    private boolean isStillAtVersion(Database db, ReuseCandidate candidate) {
+    /**
+     * Why a candidate that keeps its local data, or appends the increment, can not any more, as it was judged: the
+     * partition is gone or not at the version it was verified at, or a replica is not healthy at it (DOWNLOAD_CHANGED).
+     * Atomic restore: a replica is on a backend that can not make the local source snapshot of it, which is sent to
+     * the backend next (DOWNLOAD_BACKEND, see findReplicaBackendReject: the backend may have gone down or been started
+     * again as another version since the candidates were selected).
+     *
+     * @return the reason to download the partition, null if the candidate stands
+     */
+    private String findChangeOfCandidate(Database db, ReuseCandidate candidate) {
         OlapTable tbl = (OlapTable) db.getTableNullable(candidate.tableId);
         if (tbl == null) {
-            return false;
+            return RestoreReuseResult.DOWNLOAD_CHANGED;
         }
         tbl.readLock();
         try {
             Partition part = tbl.getPartition(candidate.partitionId);
             if (part == null || part.getVisibleVersion() != candidate.digestVersion) {
-                return false;
+                return RestoreReuseResult.DOWNLOAD_CHANGED;
             }
             for (MaterializedIndex index : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
                 for (Tablet tablet : index.getTablets()) {
                     for (Replica replica : tablet.getReplicas()) {
                         if (!RestoreReuseJudge.isReplicaHealthyAt(replica, candidate.digestVersion)) {
-                            return false;
+                            return RestoreReuseResult.DOWNLOAD_CHANGED;
                         }
                     }
                 }
             }
-            return true;
+            if (candidate.atomic) {
+                String backendReject = findReplicaBackendReject(part);
+                if (backendReject != null) {
+                    LOG.warn("restore reuse: a replica of partition {}.{} is on a backend that can not take part in "
+                            + "the reuse ({}), download it. job: {}", candidate.tableName, candidate.partitionName,
+                            backendReject, jobId);
+                    return RestoreReuseResult.DOWNLOAD_BACKEND;
+                }
+            }
+            return null;
         } finally {
             tbl.readUnlock();
         }
@@ -4292,6 +4419,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         in.localClusterId = getLocalClusterId();
         in.localTable = localTbl;
         in.localPartition = localPart;
+        if (isAtomicRestore) {
+            in.replicaBackendReject = findReplicaBackendReject(localPart);
+        }
         in.localStateToken = PartitionStateToken.effective(localPart);
         in.backupStateToken = partInfo.stateToken;
         BackupStamps stamps = backupStamps.get(backupTableName);
@@ -4558,18 +4688,117 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     /**
-     * Write the restore lineage of all partitions restored by this job, both the existing partitions that
-     * are overwritten and the newly created partitions and tables. The lineage is always rebuilt from the
-     * job info of this job, and never inherited from the backup meta. Called on both master and replay.
+     * A table that this job restored, by id: the table, and its partitions by the name that the partition has in the
+     * backup. See RestoreJob#restoredOlapTables.
+     */
+    static class RestoredOlapTable {
+        @SerializedName("id")
+        private long tableId;
+        @SerializedName("p")
+        private Map<String, Long> partitionIds = Maps.newHashMap();
+
+        RestoredOlapTable() {
+        }
+
+        RestoredOlapTable(long tableId) {
+            this.tableId = tableId;
+        }
+
+        long getTableId() {
+            return tableId;
+        }
+
+        Map<String, Long> getPartitionIds() {
+            return partitionIds;
+        }
+    }
+
+    /**
+     * Fix, by id, the tables and the partitions that this job restores: for each table of the backup the table that
+     * stands for it now, and for each partition of the backup in it the partition of that name. The master calls it
+     * where it commits the job, while the tables are in the RESTORE state (no DDL changes them or what their names
+     * stand for) and, in an atomic restore, the staging tables are under their temp names. After that the tables are
+     * released (they are NORMAL, and an atomic restore replaces the origin tables), and by the time the lineage is
+     * written a DDL may have swapped a table, dropped it and created it again, or replaced a partition, so that the
+     * name stands for an object this job did not restore. The result is persisted with the finished job: the replay
+     * has no other record of the ids (the restored tables and partitions are cleared from the job).
+     *
+     * <p>A table or partition that is not there is not recorded: nothing is written for it.
      */
     @VisibleForTesting
-    void stampRestoreLineage(Database db, long restoreTime) {
+    void recordRestoredOlapTables(Database db) {
+        Map<String, RestoredOlapTable> recorded = Maps.newHashMap();
         for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
-            Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tblEntry.getKey()));
+            String name = jobInfo.getAliasByOriginNameIfSet(tblEntry.getKey());
+            if (Env.isStoredTableNamesLowerCase()) {
+                name = name.toLowerCase();
+            }
+            if (isAtomicRestore) {
+                name = tableAliasWithAtomicRestore(name);
+            }
+            Table tbl = db.getTableNullable(name);
             if (tbl == null || tbl.getType() != TableType.OLAP) {
                 continue;
             }
             OlapTable olapTbl = (OlapTable) tbl;
+            RestoredOlapTable restored = new RestoredOlapTable(olapTbl.getId());
+            olapTbl.readLock();
+            try {
+                for (String partName : tblEntry.getValue().partitions.keySet()) {
+                    Partition part = olapTbl.getPartition(partName, false);
+                    if (part != null) {
+                        restored.getPartitionIds().put(partName, part.getId());
+                    }
+                }
+            } finally {
+                olapTbl.readUnlock();
+            }
+            recorded.put(tblEntry.getKey(), restored);
+        }
+        restoredOlapTables = recorded;
+    }
+
+    // The table that this job restored for the table of the backup, null if it is not there (any more) or not an
+    // OLAP table. By the recorded id, or by name in a job committed without the record.
+    private OlapTable findRestoredOlapTable(Database db, String backupTableName) {
+        Table tbl;
+        if (restoredOlapTables == null) {
+            tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(backupTableName));
+        } else {
+            RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
+            tbl = restored == null ? null : db.getTableNullable(restored.getTableId());
+        }
+        return tbl == null || tbl.getType() != TableType.OLAP ? null : (OlapTable) tbl;
+    }
+
+    // The partition that this job restored for the partition of the backup, in the table that
+    // findRestoredOlapTable found, null if it is not there (any more). The caller holds the lock of the table.
+    private Partition findRestoredPartition(OlapTable olapTbl, String backupTableName, String backupPartitionName) {
+        if (restoredOlapTables == null) {
+            return olapTbl.getPartition(backupPartitionName, false);
+        }
+        Long partitionId = restoredOlapTables.get(backupTableName).getPartitionIds().get(backupPartitionName);
+        return partitionId == null ? null : olapTbl.getPartition(partitionId);
+    }
+
+    /**
+     * Write the restore lineage of all partitions restored by this job, both the existing partitions that
+     * are overwritten and the newly created partitions and tables. The lineage is always rebuilt from the
+     * job info of this job, and never inherited from the backup meta. Called on both master and replay.
+     *
+     * <p>It is written to the tables and partitions that this job restored, found by the ids that the master fixed
+     * where it committed the job (recordRestoredOlapTables), not by name: the tables are released by now, and a
+     * table that is not the one restored, which a DDL has put under the name meanwhile, must neither get the lineage
+     * nor adopt the state token of the backup, on the master and on a follower alike. A job committed by a frontend
+     * which did not record them is stamped by name, as that frontend did.
+     */
+    @VisibleForTesting
+    void stampRestoreLineage(Database db, long restoreTime) {
+        for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
+            OlapTable olapTbl = findRestoredOlapTable(db, tblEntry.getKey());
+            if (olapTbl == null) {
+                continue;
+            }
             if (!olapTbl.writeLockIfExist()) {
                 continue;
             }
@@ -4578,7 +4807,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 olapTbl.setRestoreSource(new RestoreSource(jobInfo.dbId, tblInfo.id,
                         jobInfo.getSrcClusterIdOrUnknown()));
                 for (Map.Entry<String, BackupPartitionInfo> partEntry : tblInfo.partitions.entrySet()) {
-                    Partition part = olapTbl.getPartition(partEntry.getKey(), false);
+                    Partition part = findRestoredPartition(olapTbl, tblEntry.getKey(), partEntry.getKey());
                     if (part == null) {
                         continue;
                     }
@@ -4892,6 +5121,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             restoredPartitions.clear();
             restoredTbls.clear();
             restoredResources.clear();
+            // fixed where the commit started, which has failed: nothing is stamped by a cancelled job
+            restoredOlapTables = null;
             clearReuseWorkingState();
 
             // backupMeta is useless
@@ -5031,12 +5262,18 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
     }
 
+    // A decision of an atomic restore to make a staging partition from the local data of the table being replaced
+    // (kept, or the base of an incremental append).
+    private static boolean isAtomicLocalDecision(RestoreReuseResult.Decision decision) {
+        return decision.atomic && (decision.kept || decision.incremental);
+    }
+
     // The decisions of the partitions of the origin table that keep its data (or its base), atomic restore.
     private List<RestoreReuseResult.Decision> getAtomicLocalDecisions(long originTableId) {
         List<RestoreReuseResult.Decision> result = Lists.newArrayList();
         if (reuseResult != null) {
             for (RestoreReuseResult.Decision decision : reuseResult.getDecisions()) {
-                if (decision.atomic && (decision.kept || decision.incremental) && decision.tableId == originTableId) {
+                if (isAtomicLocalDecision(decision) && decision.tableId == originTableId) {
                     result.add(decision);
                 }
             }
@@ -5046,6 +5283,19 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     private boolean hasAtomicLocalDecision(long originTableId) {
         return !getAtomicLocalDecisions(originTableId).isEmpty();
+    }
+
+    // Whether a partition of any table of the restore is made from local data. Without one (the reuse is off, or
+    // nothing was proved equal to the backup) the restore does what an atomic restore did before the reuse.
+    private boolean hasAnyAtomicLocalDecision() {
+        if (reuseResult != null) {
+            for (RestoreReuseResult.Decision decision : reuseResult.getDecisions()) {
+                if (isAtomicLocalDecision(decision)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -5104,7 +5354,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
         }
         if (!anyLocalDecision) {
-            // nothing to check: the tables are replaced one by one as without the reuse
+            // the decisions are of tables that are not the ones being replaced any more: nothing to check, no table
+            // is locked here
             return Status.OK;
         }
         for (OlapTable originTbl : origins.values()) {
@@ -5123,7 +5374,40 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return Status.OK;
     }
 
+    /**
+     * Atomic restore: replaces the tables (and the views) being restored over by their staging ones.
+     *
+     * <p>No partition makes its staging partition from local data (the default: the reuse is off, or nothing was proved
+     * equal to the backup): the tables are replaced one by one, each under the write lock of the database that is
+     * taken for it alone, as before the reuse. A statement that needs the lock of the database waits for one table at
+     * a time, not for all of them.
+     *
+     * <p>Some partition does: the write lock of the database is held until the last table is replaced, and so are the
+     * write locks of the tables being replaced (lockAndCheckAtomicOriginTables), so that no write is in between the
+     * check that the local data is still what was proved and the replace. A replay does not check, but locks the same
+     * way: the decisions are in the journal of the job, so the master and the replay of a job do the same.
+     *
+     * <p>The locks are taken in the order the FE takes them everywhere: the database first, then its tables, the
+     * tables of one holder by ascending id (see MetaLockUtils). Neither way conflicts with another holder:
+     * <ul>
+     * <li>no local data: the database lock, then one table lock at a time, the staging table, and after it is
+     * released the table being replaced. A holder that waits for a lock holds nothing but the database lock, so there
+     * is no cycle. The two tables are never held together: carryTaintToStagingPartitions, the only place that nests
+     * them, locks nothing for a table without a decision. These are the locks the replace took before the reuse
+     * (#161).</li>
+     * <li>local data: the database lock, then the tables being replaced by ascending id, the order of a statement that
+     * locks several of them: one that holds the lower table and waits for the higher one is served, the replace has
+     * not taken the higher one while it waits for the lower. Then, one at a time, the staging table, and the taint is
+     * carried to it inside the lock of its table being replaced. Nothing holds the lock of a staging table and waits
+     * for the lock of a table being replaced: a statement reaches the staging table only by its temp name, and the
+     * job is the only one that writes it (a database runs one backup or restore job at a time).</li>
+     * </ul>
+     */
     private Status atomicReplaceOlapTables(Database db, boolean isReplay) {
+        if (!hasAnyAtomicLocalDecision()) {
+            // the database lock is taken for each table by the replace
+            return replaceOlapTablesAndViews(db, isReplay);
+        }
         // The database lock is held until all the tables are replaced (it is reentrant), and so are the write locks
         // of the origin tables that keep local data: no write is allowed to be in between the check of their
         // versions and the replace.
@@ -5154,9 +5438,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * replay, as the tables are replaced; the caller holds the write lock of the origin table.
      */
     private void carryTaintToStagingPartitions(OlapTable originTbl, OlapTable stagingTbl) {
+        List<RestoreReuseResult.Decision> decisions = getAtomicLocalDecisions(originTbl.getId());
+        if (decisions.isEmpty()) {
+            // nothing to carry: the staging table is not locked inside the lock of the table being replaced, as
+            // before the reuse
+            return;
+        }
         stagingTbl.writeLock();
         try {
-            for (RestoreReuseResult.Decision decision : getAtomicLocalDecisions(originTbl.getId())) {
+            for (RestoreReuseResult.Decision decision : decisions) {
                 Partition originPart = originTbl.getPartition(decision.partitionId);
                 if (originPart != null && PartitionStateToken.isTainted(originPart)) {
                     PartitionStateToken.taint(stagingTbl.getPartition(decision.stagingPartitionId));

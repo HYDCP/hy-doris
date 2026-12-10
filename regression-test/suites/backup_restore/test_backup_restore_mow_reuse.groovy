@@ -29,7 +29,7 @@ import groovy.json.JsonSlurper
 //      downloaded as a whole (DOWNLOAD_ROOT_MISMATCH), and a partial update behaves the same on both sides.
 //   3. A table with a sequence column is never reused (HIDDEN_STATE_MOW_SEQUENCE), whatever the switch says.
 // Single replica, auto compaction is off, all the configs it changes are restored at the end.
-suite("test_backup_restore_mow_reuse", "backup_restore") {
+suite("test_backup_restore_mow_reuse", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The body is not indented, to keep the diff small.
     setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,

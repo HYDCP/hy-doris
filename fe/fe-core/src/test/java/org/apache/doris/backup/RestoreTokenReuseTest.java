@@ -18,6 +18,7 @@
 package org.apache.doris.backup;
 
 import org.apache.doris.analysis.BackupStmt.BackupContent;
+import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.IndexDef.IndexType;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
@@ -25,6 +26,7 @@ import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
+import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -53,6 +55,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.DataOutputBuffer;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.ha.FrontendNodeType;
@@ -69,9 +72,14 @@ import org.apache.doris.task.DirMoveTask;
 import org.apache.doris.task.DownloadTask;
 import org.apache.doris.task.ReleaseSnapshotTask;
 import org.apache.doris.task.SnapshotTask;
+import org.apache.doris.thrift.TCompressionType;
+import org.apache.doris.thrift.TDownloadStats;
+import org.apache.doris.thrift.TEncryptionAlgorithm;
 import org.apache.doris.thrift.TFinishTaskRequest;
+import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TRemoteTabletSnapshot;
 import org.apache.doris.thrift.TSnapshotRequest;
+import org.apache.doris.thrift.TSortType;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageMedium;
@@ -100,7 +108,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 /**
@@ -181,6 +191,7 @@ public class RestoreTokenReuseTest {
         Mockito.when(env.getNextId()).thenAnswer(inv -> nextId.getAndIncrement());
         Backend backend = Mockito.mock(Backend.class);
         Mockito.when(backend.isAlive()).thenReturn(true);
+        Mockito.when(backend.getRestoreReuseCapability()).thenReturn(RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(systemInfo.getBackend(Mockito.anyLong())).thenReturn(backend);
         Mockito.when(systemInfo.getAllClusterBackendsNoException()).thenReturn(ImmutableMap.of());
         Mockito.when(systemInfo.checkExceedDiskCapacityLimit(Mockito.any(), Mockito.anyBoolean()))
@@ -804,6 +815,171 @@ public class RestoreTokenReuseTest {
         Assertions.assertEquals("STRUCTURE_INDEX_TABLETS", RestoreReuseJudge.firstRejectByToken(in));
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // the table properties that land in the meta of a tablet, of an atomic restore
+    // ---------------------------------------------------------------------------------------------
+
+    // A change of a table, which may throw as the setters of the table do.
+    private interface TableChange {
+        void apply(OlapTable table) throws Exception;
+    }
+
+    // The reason that p1 of an atomic restore of the table is not kept by its token, if the table of the backup (a
+    // copy of the table being replaced) is changed by the change. Null if it is kept.
+    private String atomicTabletMeta(TableChange change) throws Exception {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreReuseJudge.Input in = tokenInput();
+        in.atomicRestore = true;
+        tbl2.setState(OlapTableState.NORMAL);
+        change.apply(in.backupOlapTable);
+        return RestoreReuseJudge.firstRejectByToken(in);
+    }
+
+    private void assertTabletMeta(String reason, TableChange change) throws Exception {
+        Assertions.assertEquals(reason, atomicTabletMeta(change));
+    }
+
+    private static BinlogConfig binlog(boolean enable, long ttlSeconds, long maxBytes, long maxHistoryNums) {
+        return new BinlogConfig(enable, ttlSeconds, maxBytes, maxHistoryNums);
+    }
+
+    // A kept tablet is loaded from the local one and has the meta of the table being replaced, while the table after
+    // the atomic restore is the table of the backup: they must have the same table properties that are in the meta of
+    // a tablet (what RestoreJob#createReplicas gives to the CreateReplicaTask), or the partition is downloaded.
+    @Test
+    public void testAtomicTokenNeedsTheSameTabletMetaProperties() throws Exception {
+        long ttl = BinlogConfig.TTL_SECONDS;
+        long max = BinlogConfig.MAX_BYTES;
+        // the same: kept
+        Assertions.assertNull(atomicTabletMeta(table -> { }));
+
+        // the binlog config, each of its fields
+        assertTabletMeta("TABLET_META_BINLOG", table -> table.setBinlogConfig(binlog(true, ttl, max, max)));
+        assertTabletMeta("TABLET_META_BINLOG", table -> table.setBinlogConfig(binlog(false, ttl + 1, max, max)));
+        assertTabletMeta("TABLET_META_BINLOG", table -> table.setBinlogConfig(binlog(false, ttl, max - 1, max)));
+        assertTabletMeta("TABLET_META_BINLOG", table -> table.setBinlogConfig(binlog(false, ttl, max, max - 1)));
+
+        // the compaction: the policy, each parameter of the time series policy, the switches
+        assertTabletMeta("TABLET_META_COMPACTION",
+                table -> table.setCompactionPolicy(PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionGoalSizeMbytes(
+                table.getTimeSeriesCompactionGoalSizeMbytes() + 1));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionFileCountThreshold(
+                table.getTimeSeriesCompactionFileCountThreshold() + 1));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionTimeThresholdSeconds(
+                table.getTimeSeriesCompactionTimeThresholdSeconds() + 1));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionEmptyRowsetsThreshold(
+                table.getTimeSeriesCompactionEmptyRowsetsThreshold() + 1));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionLevelThreshold(
+                table.getTimeSeriesCompactionLevelThreshold() + 1));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setDisableAutoCompaction(true));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setEnableSingleReplicaCompaction(true));
+
+        // the others
+        assertTabletMeta("TABLET_META_COMPRESSION", table -> table.setCompressionType(TCompressionType.ZSTD));
+        assertTabletMeta("TABLET_META_IN_MEMORY", table -> table.setIsInMemory(true));
+        assertTabletMeta("TABLET_META_SKIP_WRITE_INDEX", table -> table.setSkipWriteIndexOnLoad(true));
+        assertTabletMeta("TABLET_META_VARIANT_FLATTEN_NESTED", table -> table.setVariantEnableFlattenNested(true));
+        assertTabletMeta("TABLET_META_ROW_STORE", table -> table.setStoreRowColumn(true));
+        assertTabletMeta("TABLET_META_ROW_STORE", table -> table.setRowStorePageSize(table.rowStorePageSize() * 2));
+        assertTabletMeta("TABLET_META_ROW_STORE", table -> table.setRowStoreColumns(Lists.newArrayList("k1")));
+        assertTabletMeta("TABLET_META_PAGE_SIZE", table -> table.setStoragePageSize(table.storagePageSize() * 2));
+        assertTabletMeta("TABLET_META_PAGE_SIZE",
+                table -> table.setStorageDictPageSize(table.storageDictPageSize() * 2));
+        assertTabletMeta("TABLET_META_INDEX_FILE_FORMAT",
+                table -> table.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V1));
+        assertTabletMeta("TABLET_META_ENCRYPTION",
+                table -> table.setEncryptionAlgorithm(TEncryptionAlgorithm.AES256));
+        assertTabletMeta("TABLET_META_STORAGE_POLICY", table -> table.setStoragePolicy("test_policy"));
+        assertTabletMeta("TABLET_META_SORT_INFO",
+                table -> table.setDataSortInfo(new DataSortInfo(TSortType.ZORDER, 2)));
+    }
+
+    // The properties of the table being replaced are the ones that differ: the same comparison, the other way round.
+    @Test
+    public void testAtomicTokenTabletMetaOfTheTableBeingReplacedIsComparedToo() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreReuseJudge.Input in = tokenInput();
+        in.atomicRestore = true;
+        tbl2.setState(OlapTableState.NORMAL);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        tbl2.setDisableAutoCompaction(true);
+        Assertions.assertEquals("TABLET_META_COMPACTION", RestoreReuseJudge.firstRejectByToken(in));
+        tbl2.setDisableAutoCompaction(false);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        tbl2.setBinlogConfig(binlog(true, BinlogConfig.TTL_SECONDS, BinlogConfig.MAX_BYTES,
+                BinlogConfig.MAX_HISTORY_NUMS));
+        Assertions.assertEquals("TABLET_META_BINLOG", RestoreReuseJudge.firstRejectByToken(in));
+        // both have it: kept
+        in.backupOlapTable.setBinlogConfig(binlog(true, BinlogConfig.TTL_SECONDS, BinlogConfig.MAX_BYTES,
+                BinlogConfig.MAX_HISTORY_NUMS));
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+    }
+
+    // Values that are not the defaults are no problem if both tables have them.
+    @Test
+    public void testAtomicTokenKeepsTheTabletsOfTablesWithTheSameNonDefaultProperties() throws Exception {
+        tbl2.setBinlogConfig(binlog(true, 100L, 200L, 300L));
+        tbl2.setCompactionPolicy(PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY);
+        tbl2.setTimeSeriesCompactionGoalSizeMbytes(2048L);
+        tbl2.setTimeSeriesCompactionLevelThreshold(1L);
+        tbl2.setIsInMemory(true);
+        tbl2.setDisableAutoCompaction(true);
+        tbl2.setCompressionType(TCompressionType.ZSTD);
+        tbl2.setStoragePageSize(tbl2.storagePageSize() * 2);
+        tbl2.setRowStoreColumns(Lists.newArrayList("k1"));
+        tbl2.setDataSortInfo(new DataSortInfo(TSortType.ZORDER, 2));
+        Assertions.assertNull(atomicTabletMeta(table -> { }));
+        // one of them is not the same any more
+        assertTabletMeta("TABLET_META_BINLOG", table -> table.setBinlogConfig(binlog(true, 100L, 200L, 301L)));
+        assertTabletMeta("TABLET_META_COMPACTION", table -> table.setTimeSeriesCompactionLevelThreshold(2L));
+        assertTabletMeta("TABLET_META_COMPRESSION", table -> table.setCompressionType(TCompressionType.LZ4F));
+        assertTabletMeta("TABLET_META_ROW_STORE", table -> table.setRowStoreColumns(Lists.newArrayList("k1", "k2")));
+        assertTabletMeta("TABLET_META_SORT_INFO",
+                table -> table.setDataSortInfo(new DataSortInfo(TSortType.ZORDER, 3)));
+    }
+
+    // A non-atomic restore keeps the table that is restored into: a kept tablet has the meta of that table, which is
+    // the table after the restore, so the table of the backup is not compared.
+    @Test
+    public void testNonAtomicTokenDoesNotCompareTheTabletMetaProperties() {
+        RestoreReuseJudge.Input in = tokenInput();
+        in.backupOlapTable.setIsInMemory(true);
+        in.backupOlapTable.setCompactionPolicy(PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY);
+        in.backupOlapTable.setBinlogConfig(binlog(true, 1L, 2L, 3L));
+        Assertions.assertNull(RestoreReuseJudge.checkTabletMeta(in));
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+    }
+
+    // An atomic restore of a table whose tablets have other properties than the table of the backup downloads the
+    // partitions, whose snapshots are made as usual and not from the local tablets.
+    @Test
+    public void testAtomicPartitionsOfATableWithAnotherTabletMetaAreDownloaded() {
+        Config.enable_restore_atomic_reuse = true;
+        // the backup meta is a copy of the table as it is now, the table being replaced is changed after it
+        RestoreJob job = newAtomicJob(tokenBackupJobInfo());
+        tbl2.setIsInMemory(true);
+        prepare(job);
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        assertAtomicDownloadsAll(job);
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+    }
+
+    // the same job when the table being replaced has the properties of the backup: both partitions are kept
+    @Test
+    public void testAtomicPartitionsOfATableWithTheSameTabletMetaAreKept() {
+        tbl2.setIsInMemory(true);
+        tbl2.setCompactionPolicy(PropertyAnalyzer.TIME_SERIES_COMPACTION_POLICY);
+        RestoreJob job = atomicKeptJob();
+        Assertions.assertEquals(2, job.getReuseResult().getKeptAtomicPartitions());
+        Assertions.assertFalse(snapshotTasks(submitted).isEmpty());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertTrue(task.isRestoreLocalSource());
+        }
+    }
+
     @Test
     public void testTokenSharesTheModeSupportedSizeAndReplicaConditions() {
         // the mode: a non-atomic restore into a table forbidden to write
@@ -1018,6 +1194,165 @@ public class RestoreTokenReuseTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // the backends of the replicas of the table being replaced
+    // ---------------------------------------------------------------------------------------------
+
+    // The check of the nodes skips the backends that are not alive, and is made once at the start of the job. The
+    // snapshot task of the local source is sent to the backend of each replica of the table being replaced, so a
+    // partition with a replica on a backend that is not alive, or is not of a version that knows the task, is
+    // downloaded: when it is judged, and again when the decisions are fixed.
+
+    // the backend of the replicas on it, as the cluster knows it now
+    private void replicaBackend(long id, boolean alive, int capability) {
+        Backend be = new Backend(id, "be" + id, 9050);
+        be.setRestoreReuseCapability(capability);
+        be.setAlive(alive);
+        Mockito.when(systemInfo.getBackend(id)).thenReturn(be);
+    }
+
+    // no partition keeps its data: the usual snapshots are made, and downloaded
+    private void assertAtomicDownloadsAll(RestoreJob job) {
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(0, result.getKeptPartitions());
+        Assertions.assertEquals(0, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.getKeptDecisions().isEmpty());
+        Assertions.assertTrue(job.getLocalSourceStagingPartitions().isEmpty());
+        Assertions.assertFalse(snapshotTasks(submitted).isEmpty());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertFalse(task.isRestoreLocalSource());
+            Assertions.assertFalse(task.isRestoreKeptLoad());
+            Assertions.assertFalse(task.toThrift().isSetVersion());
+        }
+    }
+
+    @Test
+    public void testAtomicPartitionsWithAReplicaOnABackendThatIsNotAliveAreDownloaded() {
+        // the nodes are not asked about: the backend is just not alive, and the partitions are judged by it
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        RestoreJob job = atomicToSnapshoting(tokenBackupJobInfo());
+        assertAtomicDownloadsAll(job);
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+    }
+
+    @Test
+    public void testAtomicPartitionsWithAReplicaOnAnUnknownBackendAreDownloaded() {
+        Mockito.when(systemInfo.getBackend(CatalogMocker.BACKEND2_ID)).thenReturn(null);
+        assertAtomicDownloadsAll(atomicToSnapshoting(tokenBackupJobInfo()));
+    }
+
+    @Test
+    public void testAtomicPartitionsWithAReplicaOnABackendWithoutTheCapabilityAreDownloaded() {
+        replicaBackend(CatalogMocker.BACKEND3_ID, true, 0);
+        RestoreJob job = atomicToSnapshoting(tokenBackupJobInfo());
+        assertAtomicDownloadsAll(job);
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+    }
+
+    // what the local source needs is the capability 1: the digest and the increment, of 3, are not asked for
+    @Test
+    public void testAtomicKeepByTokenNeedsTheCapabilityOfTheLocalSourceOfTheBackends() {
+        for (long id : new long[] {CatalogMocker.BACKEND1_ID, CatalogMocker.BACKEND2_ID,
+                CatalogMocker.BACKEND3_ID}) {
+            replicaBackend(id, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        }
+        Assertions.assertEquals(2, atomicKeptJob().getReuseResult().getKeptAtomicPartitions());
+    }
+
+    @Test
+    public void testAtomicCapabilityOfTheBackendsIsNotCheckedIfNotRequired() {
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, 0);
+        Assertions.assertEquals(2, atomicKeptJob().getReuseResult().getKeptAtomicPartitions());
+    }
+
+    // a backend that is not alive can not make the snapshot, the capability is not what it is about
+    @Test
+    public void testAtomicBackendThatIsNotAliveIsNotAskedEvenIfTheCapabilityIsNotRequired() {
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        assertAtomicDownloadsAll(atomicToSnapshoting(tokenBackupJobInfo()));
+    }
+
+    // the non-atomic keep sends no task to the backends of the replicas: they are not looked at
+    @Test
+    public void testNonAtomicKeepDoesNotLookAtTheBackendsOfTheReplicas() {
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        Assertions.assertEquals(2, toSnapshoting(tokenBackupJobInfo()).getReuseResult().getKeptPartitions());
+    }
+
+    @Test
+    public void testAtomicKeepIsDownloadedWhenABackendIsNotAliveAnyMoreWhenTheDecisionsAreFixed() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        // both partitions were judged to keep their data, the backend goes down before the snapshots are asked for
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        assertAtomicDownloadsAll(job);
+        // the reason is shown with the other reasons of a partition downloaded after it was judged
+        Assertions.assertTrue(reuseEstimate(job).contains("\"download_other\":2"), reuseEstimate(job));
+    }
+
+    @Test
+    public void testAtomicKeepIsDownloadedWhenABackendIsOfAnOldVersionWhenTheDecisionsAreFixed() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        // the backend is started again as an old version
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, 0);
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        for (RestoreReuseResult.Decision decision : job.getReuseResult().getDecisions()) {
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        assertAtomicDownloadsAll(job);
+    }
+
+    @Test
+    public void testReplicaBackendsAreAConditionOfTheTokenChain() {
+        RestoreReuseJudge.Input in = tokenInput();
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        in.replicaBackendReject = RestoreJob.REPLICA_BACKEND_DOWN;
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreReuseJudge.firstRejectByToken(in));
+        in.replicaBackendReject = RestoreJob.MIXED_VERSIONS;
+        Assertions.assertEquals(RestoreJob.MIXED_VERSIONS, RestoreReuseJudge.firstRejectByToken(in));
+        // an earlier condition is the reason of the partition that fails more than one
+        in.backupStateToken = null;
+        Assertions.assertEquals("TOKEN_ABSENT_BACKUP", RestoreReuseJudge.firstRejectByToken(in));
+    }
+
+    @Test
+    public void testFindReplicaBackendReject() {
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p2()));
+        // not alive
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p2()));
+        // gone
+        Mockito.when(systemInfo.getBackend(CatalogMocker.BACKEND1_ID)).thenReturn(null);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+        // the capability: the first of the local source
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED - 1);
+        Assertions.assertEquals(RestoreJob.MIXED_VERSIONS, RestoreJob.findReplicaBackendReject(p1()));
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        // not required: the backend must be alive still
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, 0);
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // the recheck before the commit, the persistence
     // ---------------------------------------------------------------------------------------------
 
@@ -1142,6 +1477,28 @@ public class RestoreTokenReuseTest {
         Assertions.assertTrue(finished.allTabletCommitted(true).ok());
         Assertions.assertEquals(TK1, PartitionStateToken.effective(p1()));
         Assertions.assertEquals(TK2, PartitionStateToken.effective(p2()));
+    }
+
+    // The decisions of an atomic restore are looked up by the ids of the staging table: in the job that is read from
+    // the journal (what a follower replays) as in the job of the master.
+    @Test
+    public void testAtomicDecisionsAreFoundByTheStagingIdsAfterTheJobIsReadFromTheJournal() throws Exception {
+        RestoreJob job = atomicKeptJob();
+        OlapTable stagingTbl = staging(job);
+        RestoreJob replayed = writeAndRead(job);
+        RestoreReuseResult result = replayed.getReuseResult();
+        Assertions.assertEquals(2, result.getKeptAtomicPartitions());
+        for (Partition local : Lists.newArrayList(p1(), p2())) {
+            long stagingPartitionId = stagingTbl.getPartition(local.getName()).getId();
+            RestoreReuseResult.Decision kept = result.getKept(stagingTbl.getId(), stagingPartitionId);
+            Assertions.assertNotNull(kept);
+            Assertions.assertEquals(local.getId(), kept.partitionId);
+            Assertions.assertEquals(job.getReuseResult().getKept(stagingTbl.getId(), stagingPartitionId).toString(),
+                    kept.toString());
+            Assertions.assertNull(result.getIncremental(stagingTbl.getId(), stagingPartitionId));
+            // the ids of the table being replaced are not the ones the tasks work on
+            Assertions.assertNull(result.getKept(tbl2.getId(), local.getId()));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1683,6 +2040,106 @@ public class RestoreTokenReuseTest {
         Mockito.verify(env).onEraseOlapTable(Mockito.same(originB), Mockito.eq(false));
     }
 
+    // The scope of the database lock of the atomic replace. A thread asks for the write lock of the database while the
+    // first table is being replaced. The lock is fair, so the thread has it the moment the replace lets go of it, and
+    // the number of the tables it finds replaced tells how far the replace held the lock: 1 if it let go after the
+    // first table, 2 if it held it to the last.
+    private int replacedWhenTheDatabaseLockIsLetGo(RestoreJob job, boolean isReplay, OlapTable stagingA,
+            OlapTable stagingB) throws Exception {
+        ReentrantReadWriteLock dbLock = Deencapsulation.getField(db, "rwLock");
+        AtomicInteger replaced = new AtomicInteger(-1);
+        List<Thread> waiters = Lists.newArrayList();
+        Mockito.doAnswer(invocation -> {
+            if (waiters.isEmpty()) {
+                Thread waiter = new Thread(() -> {
+                    db.writeLock();
+                    try {
+                        int count = db.getTableNullable(CatalogMocker.TEST_TBL2_NAME) == stagingA ? 1 : 0;
+                        count += db.getTableNullable(CatalogMocker.TEST_TBL_NAME) == stagingB ? 1 : 0;
+                        replaced.set(count);
+                    } finally {
+                        db.writeUnlock();
+                    }
+                });
+                waiters.add(waiter);
+                waiter.start();
+                // wait until it is queued behind the replace, which holds the lock of the database now
+                long deadline = System.currentTimeMillis() + 30000;
+                while (!dbLock.hasQueuedThreads() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(1);
+                }
+            }
+            return null;
+        }).when(env).onEraseOlapTable(Mockito.any(OlapTable.class), Mockito.anyBoolean());
+
+        Status st = Deencapsulation.invoke(job, "atomicReplaceOlapTables", db, isReplay);
+        Assertions.assertTrue(st.ok(), st.toString());
+        waiters.get(0).join();
+        Assertions.assertSame(stagingA, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Assertions.assertSame(stagingB, db.getTableNullable(CatalogMocker.TEST_TBL_NAME));
+        Assertions.assertFalse(db.isWriteLockHeldByCurrentThread());
+        Mockito.verify(env, Mockito.times(2)).onEraseOlapTable(Mockito.any(OlapTable.class),
+                Mockito.eq(isReplay));
+        return replaced.get();
+    }
+
+    // The usual atomic restore (the reuse is off) replaces the tables as it did before the reuse: the database lock is
+    // taken for one table and let go before the next one.
+    @Test
+    public void testAtomicReplaceWithTheReuseOffLetsGoOfTheDatabaseLockAfterEachTable() throws Exception {
+        Config.enable_restore_atomic_reuse = false;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Assertions.assertNull(job.getReuseResult());
+        OlapTable stagingA = staging(job);
+        OlapTable stagingB = addSecondAtomicTable(job, false);
+        Assertions.assertEquals(1, replacedWhenTheDatabaseLockIsLetGo(job, false, stagingA, stagingB));
+    }
+
+    // The reuse is on, but no partition is kept (a replica is on a backend that can not make the local snapshot):
+    // as the usual restore.
+    @Test
+    public void testAtomicReplaceThatKeepsNothingLetsGoOfTheDatabaseLockAfterEachTable() throws Exception {
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        RestoreJob job = atomicToSnapshoting(tokenBackupJobInfo());
+        assertAtomicDownloadsAll(job);
+        Assertions.assertNotNull(job.getReuseResult());
+        OlapTable stagingA = staging(job);
+        OlapTable stagingB = addSecondAtomicTable(job, false);
+        Assertions.assertEquals(1, replacedWhenTheDatabaseLockIsLetGo(job, false, stagingA, stagingB));
+    }
+
+    // A partition that keeps local data: the database lock is held to the last table, the ones without local data
+    // included.
+    @Test
+    public void testAtomicReplaceThatKeepsLocalDataHoldsTheDatabaseLockToTheLastTable() throws Exception {
+        RestoreJob job = atomicKeptJob();
+        OlapTable stagingA = staging(job);
+        OlapTable stagingB = addSecondAtomicTable(job, false);
+        setToken(p1(), TK1);
+        setToken(p2(), TK2);
+        Assertions.assertEquals(2, replacedWhenTheDatabaseLockIsLetGo(job, false, stagingA, stagingB));
+    }
+
+    // The replay locks as the master does, the decisions are in the journal of the job. It does not check the versions
+    // of the partitions: the master did.
+    @Test
+    public void testAtomicReplayLocksTheDatabaseAsTheMasterDoes() throws Exception {
+        RestoreJob job = atomicKeptJob();
+        OlapTable stagingA = staging(job);
+        OlapTable stagingB = addSecondAtomicTable(job, false);
+        p1().updateVersionForRestore(V1 + 1);
+        Assertions.assertEquals(2, replacedWhenTheDatabaseLockIsLetGo(job, true, stagingA, stagingB));
+    }
+
+    @Test
+    public void testAtomicReplayWithoutLocalDataLetsGoOfTheDatabaseLockAfterEachTable() throws Exception {
+        Config.enable_restore_atomic_reuse = false;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        OlapTable stagingA = staging(job);
+        OlapTable stagingB = addSecondAtomicTable(job, false);
+        Assertions.assertEquals(1, replacedWhenTheDatabaseLockIsLetGo(job, true, stagingA, stagingB));
+    }
+
     @Test
     public void testAtomicCancelReleasesTheLocalSnapshotsAndKeepsTheTable() {
         BackupHandler handler = newHandler();
@@ -1748,6 +2205,135 @@ public class RestoreTokenReuseTest {
         Assertions.assertFalse(job.finishTabletSnapshotTask(task, failure(TStatusCode.INTERNAL_ERROR, "boom")));
         Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
         Assertions.assertTrue(job.getStatus().getErrMsg().contains("boom"), job.getStatus().getErrMsg());
+    }
+
+    // A backend that does not know restore_local_source and restore_kept_load (it was rolled back to an old version
+    // after the job decided to keep the local data) makes the ordinary snapshot of the tablet it is asked for, with
+    // its files and none of the stats of the local source. It is neither the snapshot of the local tablet nor the
+    // empty one of the loaded tablet, and the job would commit what is not the backup: it is cancelled.
+    private static TFinishTaskRequest ordinarySnapshotReport(SnapshotTask task) {
+        TFinishTaskRequest report = snapshotReport(task);
+        report.setSnapshotFiles(Lists.newArrayList("10001.hdr", "0-9_0_9_abcd_0.dat"));
+        return report;
+    }
+
+    @Test
+    public void testKeptLoadSnapshotAnsweredByAnOrdinarySnapshotCancelsTheJob() {
+        newHandler();
+        RestoreJob job = atomicKeptJob();
+        SnapshotTask task = snapshotTasks(submitted).get(0);
+        Assertions.assertTrue(task.isRestoreKeptLoad());
+        Assertions.assertFalse(job.finishTabletSnapshotTask(task, ordinarySnapshotReport(task)));
+        Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+        String errMsg = job.getStatus().getErrMsg();
+        Assertions.assertTrue(errMsg.contains("restore_local_source and restore_kept_load"), errMsg);
+        Assertions.assertTrue(errMsg.contains("backend " + task.getBackendId()), errMsg);
+        Assertions.assertTrue(errMsg.contains("tablet " + task.getTabletId()), errMsg);
+        Assertions.assertTrue(errMsg.contains("ordinary snapshot of 2 files"), errMsg);
+        // the table being replaced is as before, the staging table is gone, nothing is protected
+        Assertions.assertTrue(job.getLocalSourceStagingPartitions().isEmpty());
+        Assertions.assertSame(tbl2, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Assertions.assertNull(db.getTableNullable(RestoreJob.tableAliasWithAtomicRestore(
+                CatalogMocker.TEST_TBL2_NAME)));
+        Assertions.assertEquals(OlapTableState.NORMAL, tbl2.getState());
+        Assertions.assertEquals(TK1, PartitionStateToken.effective(p1()));
+        Assertions.assertEquals(TK2, PartitionStateToken.effective(p2()));
+    }
+
+    // the plain snapshot of the local tablet: the backend is asked for the files only, and is expected to know it
+    @Test
+    public void testLocalSnapshotAnsweredByAnOrdinarySnapshotCancelsTheJob() {
+        newHandler();
+        Config.restore_reuse_kept_load_at_snapshot = false;
+        RestoreJob job = atomicKeptJob();
+        SnapshotTask task = snapshotTasks(submitted).get(0);
+        Assertions.assertTrue(task.isRestoreLocalSource());
+        Assertions.assertFalse(task.isRestoreKeptLoad());
+        Assertions.assertFalse(job.finishTabletSnapshotTask(task, ordinarySnapshotReport(task)));
+        Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+        String errMsg = job.getStatus().getErrMsg();
+        Assertions.assertTrue(errMsg.contains("it does not know restore_local_source,"), errMsg);
+        Assertions.assertFalse(errMsg.contains("restore_kept_load"), errMsg);
+        Assertions.assertTrue(job.getLocalSourceStagingPartitions().isEmpty());
+        Assertions.assertSame(tbl2, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+    }
+
+    // what the backends that know the task answer is accepted: the empty snapshot of the tablet loaded at the snapshot
+    // and the files of the local snapshot, both with the stats of the local source
+    @Test
+    public void testSnapshotsOfTheLocalSourceTheBackendsKnowAreAccepted() {
+        newHandler();
+        RestoreJob job = atomicKeptJob();
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertTrue(snapshots.size() > 2);
+        // loaded: no file is left in the snapshot
+        TFinishTaskRequest loaded = snapshotReport(snapshots.get(0));
+        loaded.setSnapshotFiles(Lists.newArrayList());
+        TDownloadStats stats = new TDownloadStats();
+        stats.setLocalSourceTablets(1);
+        stats.setLocalSourceLoadedTablets(1);
+        loaded.setDownloadStats(stats);
+        Assertions.assertTrue(job.finishTabletSnapshotTask(snapshots.get(0), loaded));
+        // the files of the local snapshot, as the backend answers a task that is not kept-load
+        TFinishTaskRequest linked = ordinarySnapshotReport(snapshots.get(1));
+        TDownloadStats linkedStats = new TDownloadStats();
+        linkedStats.setLocalSourceTablets(1);
+        linked.setDownloadStats(linkedStats);
+        Assertions.assertTrue(job.finishTabletSnapshotTask(snapshots.get(1), linked));
+        // the report without the listing: the backend does not list the files of the snapshot it made
+        Assertions.assertTrue(job.finishTabletSnapshotTask(snapshots.get(2), snapshotReport(snapshots.get(2))));
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+    }
+
+    // the report of a task of the whole snapshot (not of the local source) lists the files, as it always did
+    @Test
+    public void testSnapshotOfTheWholeTabletListsItsFiles() {
+        Config.enable_restore_atomic_reuse = false;
+        newHandler();
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        SnapshotTask whole = snapshotTasks(submitted).get(0);
+        Assertions.assertFalse(whole.isRestoreLocalSource());
+        Assertions.assertTrue(job.finishTabletSnapshotTask(whole, ordinarySnapshotReport(whole)));
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+    }
+
+    // a late report of the job which is not SNAPSHOTING any more is left alone, as the late failure of a task is
+    @Test
+    public void testAnOrdinarySnapshotAfterTheJobMovedOnIsIgnored() {
+        newHandler();
+        RestoreJob job = atomicKeptJob();
+        SnapshotTask task = snapshotTasks(submitted).get(0);
+        Deencapsulation.setField(job, "state", RestoreJobState.DOWNLOADING);
+        Assertions.assertFalse(job.finishTabletSnapshotTask(task, ordinarySnapshotReport(task)));
+        Assertions.assertEquals(RestoreJobState.DOWNLOADING, job.getState());
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+    }
+
+    @Test
+    public void testIsLocalSourceSnapshotReport() {
+        TFinishTaskRequest report = ok();
+        // without the listing, or with an empty one
+        Assertions.assertTrue(RestoreJob.isLocalSourceSnapshotReport(report));
+        report.setSnapshotFiles(Lists.newArrayList());
+        Assertions.assertTrue(RestoreJob.isLocalSourceSnapshotReport(report));
+        // the files only: the ordinary snapshot
+        report.setSnapshotFiles(Lists.newArrayList("1.hdr"));
+        Assertions.assertFalse(RestoreJob.isLocalSourceSnapshotReport(report));
+        // stats that have nothing of the local source: the same
+        report.setDownloadStats(new TDownloadStats());
+        Assertions.assertFalse(RestoreJob.isLocalSourceSnapshotReport(report));
+        TDownloadStats none = new TDownloadStats();
+        none.setLocalSourceTablets(0);
+        report.setDownloadStats(none);
+        Assertions.assertFalse(RestoreJob.isLocalSourceSnapshotReport(report));
+        // the backend says it is the local source
+        TDownloadStats stats = new TDownloadStats();
+        stats.setLocalSourceTablets(1);
+        report.setDownloadStats(stats);
+        Assertions.assertTrue(RestoreJob.isLocalSourceSnapshotReport(report));
     }
 
     @Test
