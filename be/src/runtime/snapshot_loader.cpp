@@ -38,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <istream>
+#include <limits>
 #include <set>
 #include <shared_mutex>
 #include <thread>
@@ -225,7 +226,8 @@ private:
     // Get the file stat from remote be
     Status _get_http_file_stat(const std::string& remote_file_url, RemoteFileStat* file_stat);
 
-    // Whether the manifest root is given and the check is enabled.
+    // Whether the manifest root is given and the check is enabled (always, for an incremental
+    // restore: see config::restore_manifest_check).
     bool _use_manifest() const;
 
     // Fetch the manifest from the remote BE and check it against the root, then take the files to
@@ -681,24 +683,49 @@ TDownloadStats SnapshotDownloadStats::to_thrift() const {
     return result;
 }
 
+VersionRangeIndex::VersionRangeIndex(std::vector<std::pair<int64_t, int64_t>> ranges)
+        : _ranges(std::move(ranges)) {
+    std::sort(_ranges.begin(), _ranges.end());
+    _max_ends.reserve(_ranges.size());
+    int64_t max_end = std::numeric_limits<int64_t>::min();
+    for (const auto& range : _ranges) {
+        max_end = std::max(max_end, range.second);
+        _max_ends.push_back(max_end);
+    }
+}
+
+bool VersionRangeIndex::overlaps(int64_t start, int64_t end) const {
+    // the ranges which start no later than the end of the query
+    auto ranges_end = std::partition_point(_ranges.begin(), _ranges.end(), [&](const auto& range) {
+        ++_probes;
+        return range.first <= end;
+    });
+    size_t count = static_cast<size_t>(ranges_end - _ranges.begin());
+    return count > 0 && _max_ends[count - 1] >= start;
+}
+
 void count_unmatched_rowsets(const TabletMetaPB& local_meta, const TabletMetaPB& remote_meta,
                              SnapshotDownloadStats* stats) {
-    std::vector<const RowsetMetaPB*> local_rowsets;
     std::unordered_map<std::string, const RowsetMetaPB*> local_by_id;
+    // the source rowset id of the local rowsets -> the local rowsets
+    std::unordered_multimap<std::string, const RowsetMetaPB*> local_by_source;
+    // the version ranges of the local rowsets, and of those without a source rowset id
+    std::vector<std::pair<int64_t, int64_t>> local_ranges;
+    std::vector<std::pair<int64_t, int64_t>> local_ranges_without_source;
     for (const auto& meta : local_meta.rs_metas()) {
         if (meta.has_resource_id() || meta.num_segments() == 0) {
             continue;
         }
-        local_rowsets.push_back(&meta);
         local_by_id.emplace(meta.rowset_id_v2(), &meta);
-    }
-    // the source rowset id of the local rowsets -> the local rowsets
-    std::unordered_multimap<std::string, const RowsetMetaPB*> local_by_source;
-    for (const auto* meta : local_rowsets) {
-        if (meta->has_source_rowset_id()) {
-            local_by_source.emplace(meta->source_rowset_id(), meta);
+        local_ranges.emplace_back(meta.start_version(), meta.end_version());
+        if (meta.has_source_rowset_id()) {
+            local_by_source.emplace(meta.source_rowset_id(), &meta);
+        } else {
+            local_ranges_without_source.emplace_back(meta.start_version(), meta.end_version());
         }
     }
+    VersionRangeIndex local_index(std::move(local_ranges));
+    VersionRangeIndex local_index_without_source(std::move(local_ranges_without_source));
 
     auto same_version = [](const RowsetMetaPB& a, const RowsetMetaPB& b) {
         return a.start_version() == b.start_version() && a.end_version() == b.end_version();
@@ -728,17 +755,9 @@ void count_unmatched_rowsets(const TabletMetaPB& local_meta, const TabletMetaPB&
             ++stats->unmatched_version_mismatch;
             continue;
         }
-        bool overlapped = false;
-        bool overlapped_without_source = false;
-        for (const auto* local : local_rowsets) {
-            if (local->start_version() > remote.end_version() ||
-                local->end_version() < remote.start_version()) {
-                continue;
-            }
-            overlapped = true;
-            overlapped_without_source |= !local->has_source_rowset_id();
-        }
-        if (overlapped && !overlapped_without_source) {
+        // some local rowset overlaps it, and all the overlapping ones have a source rowset id
+        if (local_index.overlaps(remote.start_version(), remote.end_version()) &&
+            !local_index_without_source.overlaps(remote.start_version(), remote.end_version())) {
             ++stats->unmatched_source_not_in_snapshot;
         } else {
             ++stats->unmatched_no_source_rowset_id;
@@ -1478,7 +1497,11 @@ Status SnapshotHttpDownloader::_delete_orphan_files() {
 }
 
 bool SnapshotHttpDownloader::_use_manifest() const {
-    return config::restore_manifest_check && _remote_tablet_snapshot.__isset.manifest_root;
+    // An incremental restore always goes by the manifest, whatever config::restore_manifest_check
+    // says: the files of the increment are known only from it, and the switch only turns the check of
+    // an ordinary restore off.
+    return (config::restore_manifest_check || _incremental) &&
+           _remote_tablet_snapshot.__isset.manifest_root;
 }
 
 Status SnapshotHttpDownloader::_fetch_manifest() {
@@ -1547,9 +1570,12 @@ Status SnapshotHttpDownloader::_check_manifest() {
 }
 
 Status SnapshotHttpDownloader::_cut_to_increment() {
+    // _use_manifest() is true for an incremental restore unless the request has no manifest root.
     if (!_use_manifest()) {
-        return Status::InternalError("the incremental restore of tablet {} needs the manifest",
-                                     _local_tablet_id);
+        return Status::InternalError(
+                "the incremental restore of tablet {} needs the manifest root of the backup in the "
+                "request",
+                _local_tablet_id);
     }
     TabletMetaPB remote_meta;
     RETURN_IF_ERROR(TabletMeta::load_from_file(_tmp_hdr_file, &remote_meta));
@@ -1868,9 +1894,13 @@ Status SnapshotLoader::download(const std::map<std::string, std::string>& src_to
         auto manifest_root = _manifest_roots.find(remote_path);
         auto increment = _incremental_ranges.find(remote_path);
         if (increment != _incremental_ranges.end()) {
-            if (!config::restore_manifest_check || manifest_root == _manifest_roots.end()) {
+            // An incremental restore always goes by the manifest, whatever
+            // config::restore_manifest_check says: the files of the increment are known only from
+            // it, and the switch only turns the check of an ordinary restore off.
+            if (manifest_root == _manifest_roots.end()) {
                 return Status::InternalError(
-                        "the incremental restore of tablet {} needs the manifest of the backup",
+                        "the incremental restore of tablet {} needs the manifest root of the "
+                        "backup in the request",
                         local_tablet_id);
             }
             RETURN_IF_ERROR(_download_tablet_incremental(remote_path, local_path, local_tablet_id,

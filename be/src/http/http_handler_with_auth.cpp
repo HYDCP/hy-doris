@@ -34,13 +34,17 @@ HttpHandlerWithAuth::HttpHandlerWithAuth(ExecEnv* exec_env, TPrivilegeHier::type
                                          TPrivilegeType::type type)
         : _exec_env(exec_env), _hier(hier), _type(type) {}
 
+bool HttpHandlerWithAuth::auth_required() const {
+    return config::enable_all_http_auth;
+}
+
 int HttpHandlerWithAuth::on_header(HttpRequest* req) {
     //if u return value isn't 0,u should `send_reply`,Avoid requesting links that never return.
     TCheckAuthRequest auth_request;
     TCheckAuthResult auth_result;
     AuthInfo auth_info;
 
-    if (!config::enable_all_http_auth) {
+    if (!auth_required()) {
         return 0;
     }
 

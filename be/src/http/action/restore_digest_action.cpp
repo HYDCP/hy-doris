@@ -51,6 +51,15 @@ RestoreDigestAction::RestoreDigestAction(ExecEnv* exec_env, StorageEngine& engin
                                          TPrivilegeHier::type hier, TPrivilegeType::type type)
         : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {}
 
+bool RestoreDigestAction::auth_required() const {
+    // While the API is off the request is only answered with the 403 which tells why, as before.
+    return config::enable_restore_digest_http_api || HttpHandlerWithAuth::auth_required();
+}
+
+int RestoreDigestAction::clamp_threads(int requested) {
+    return std::clamp(requested, 1, std::max(1, config::restore_digest_threads));
+}
+
 Status RestoreDigestAction::check_prefix_file(const std::vector<std::string>& store_paths,
                                               const std::string& path, int64_t max_bytes,
                                               std::string* real_path, int64_t* size) {
@@ -204,7 +213,7 @@ void RestoreDigestAction::handle(HttpRequest* req) {
                                     "parameter threads must be an integer");
             return;
         }
-        threads = std::clamp(threads, 1, 64);
+        threads = clamp_threads(threads);
     }
     LOG(INFO) << "restore digest begin, tablet_id=" << tablet_id << ", version=" << version
               << ", threads=" << threads;
