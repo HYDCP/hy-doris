@@ -202,8 +202,9 @@ class StatisticsDropPublicationTest {
 
         fixture.beforeSyncPublication = () -> Assertions.assertThrows(DdlException.class,
                 () -> fixture.manager.dropStats(fixture.drop));
-        IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+        DdlException failure = Assertions.assertThrows(DdlException.class,
                 () -> fixture.manager.buildAndAssignJob(fixture.analyze));
+        Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class, failure.getCause());
         Assertions.assertTrue(failure.getMessage().contains("Statistics were dropped"));
         Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
 
@@ -231,7 +232,9 @@ class StatisticsDropPublicationTest {
 
             ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
                     () -> analyze.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS));
-            Assertions.assertInstanceOf(IllegalStateException.class, failure.getCause());
+            Assertions.assertInstanceOf(DdlException.class, failure.getCause());
+            Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class,
+                    failure.getCause().getCause());
             Assertions.assertTrue(failure.getCause().getMessage().contains("Statistics were dropped"));
             Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
             Assertions.assertTrue(fixture.journaledColumns.isEmpty());

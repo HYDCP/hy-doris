@@ -140,6 +140,12 @@ public class AnalysisManager implements Writable {
         private volatile long dropGeneration;
     }
 
+    static final class StatisticsPublicationConflictException extends IllegalStateException {
+        private StatisticsPublicationConflictException() {
+            super("Statistics were dropped during ANALYZE. Retry the analysis.");
+        }
+    }
+
     static final class StatisticsPublication {
         private final StatisticsPublishLock lock;
         private final long dropGeneration;
@@ -152,7 +158,7 @@ public class AnalysisManager implements Writable {
         void checkCurrent() {
             // A DROP of any column or partition invalidates the captured baseline for the whole table.
             if (dropGeneration != lock.dropGeneration) {
-                throw new IllegalStateException("Statistics were dropped during ANALYZE. Retry the analysis.");
+                throw new StatisticsPublicationConflictException();
             }
         }
     }
@@ -166,6 +172,7 @@ public class AnalysisManager implements Writable {
     }
 
     StatisticsPublication captureStatisticsPublication(TableIf table, boolean partitionAnalyze) {
+        // Asynchronous jobs only fence partition FULL analysis, which reuses the previous statistics baseline.
         return partitionAnalyze && table instanceof OlapTable && table.isPartitionedTable()
                 ? captureStatisticsPublication(table.getId()) : null;
     }
@@ -358,8 +365,13 @@ public class AnalysisManager implements Writable {
         createTaskForEachColumns(jobInfo, analysisTaskInfos, isSync);
         AnalysisJob job = constructJob(jobInfo, analysisTaskInfos.values());
         if (isSync) {
-            syncExecute(analysisTaskInfos.values());
-            publishSynchronousStatistics(jobInfo, job.statisticsPublication);
+            try {
+                syncExecute(analysisTaskInfos.values());
+                publishSynchronousStatistics(jobInfo, job.statisticsPublication);
+            } catch (StatisticsPublicationConflictException e) {
+                // A concurrent DROP fails this table; cancellation and other task failures still abort the command.
+                throw new DdlException(e.getMessage(), e);
+            }
             return null;
         }
         recordAnalysisJob(jobInfo);
@@ -510,8 +522,8 @@ public class AnalysisManager implements Writable {
                 (table.getRowCount() <= 0 ? table.fetchRowCount() : table.getRowCount());
         infoBuilder.setRowCount(rowCount);
         boolean enablePartition = StatisticsUtil.enablePartitionAnalyze();
-        // Synchronous OLAP jobs publish table metadata even without partition analysis.
-        StatisticsPublication publication = stmt.isSync() && olapTable != null
+        // All synchronous jobs, including external tables, publish table metadata after their tasks finish.
+        StatisticsPublication publication = stmt.isSync()
                 ? captureStatisticsPublication(table.getId())
                 : captureStatisticsPublication(table, enablePartition && analysisMethod == AnalysisMethod.FULL);
         TableStatsMeta tableStatsStatus = findTableStatsStatus(table.getId());
@@ -1241,7 +1253,7 @@ public class AnalysisManager implements Writable {
 
         public void execute(ThreadPoolExecutor executor) {
             List<String> colNames = Collections.synchronizedList(new ArrayList<>());
-            List<String> errorMessages = Collections.synchronizedList(new ArrayList<>());
+            List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
             CountDownLatch countDownLatch = new CountDownLatch(tasks.size());
             for (BaseAnalysisTask task : tasks) {
                 executor.submit(() -> {
@@ -1253,7 +1265,7 @@ public class AnalysisManager implements Writable {
                             task.execute();
                         } catch (Throwable t) {
                             colNames.add(task.info.colName);
-                            errorMessages.add(Util.getRootCauseMessage(t));
+                            failures.add(t);
                             LOG.warn("Failed to analyze, info: {}", task, t);
                         }
                     } finally {
@@ -1275,8 +1287,13 @@ public class AnalysisManager implements Writable {
                 throw new RuntimeException("User Cancelled or Timeout.");
             }
             if (!colNames.isEmpty()) {
+                // Do not turn unrelated failures into recoverable per-table errors when both kinds occur.
+                if (failures.stream().allMatch(t -> t instanceof StatisticsPublicationConflictException)) {
+                    throw (StatisticsPublicationConflictException) failures.get(0);
+                }
                 throw new RuntimeException("Failed to analyze following columns:[" + String.join(",", colNames)
-                        + "] Reasons: " + String.join(",", errorMessages));
+                        + "] Reasons: " + failures.stream().map(Util::getRootCauseMessage)
+                        .collect(Collectors.joining(",")));
             }
         }
     }
