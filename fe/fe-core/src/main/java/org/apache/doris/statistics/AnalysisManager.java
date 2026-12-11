@@ -166,7 +166,11 @@ public class AnalysisManager implements Writable {
 
     StatisticsPublication captureStatisticsPublication(TableIf table, boolean partitionAnalyze) {
         return partitionAnalyze && table instanceof OlapTable && table.isPartitionedTable()
-                ? new StatisticsPublication(getStatisticsPublishState(table.getId())) : null;
+                ? captureStatisticsPublication(table.getId()) : null;
+    }
+
+    private StatisticsPublication captureStatisticsPublication(long tableId) {
+        return new StatisticsPublication(getStatisticsPublishState(tableId));
     }
 
     SampleRepairQueue getSampleRepairQueue() {
@@ -505,8 +509,10 @@ public class AnalysisManager implements Writable {
                 (table.getRowCount() <= 0 ? table.fetchRowCount() : table.getRowCount());
         infoBuilder.setRowCount(rowCount);
         boolean enablePartition = StatisticsUtil.enablePartitionAnalyze();
-        StatisticsPublication publication = captureStatisticsPublication(table,
-                enablePartition && analysisMethod == AnalysisMethod.FULL);
+        // Synchronous OLAP jobs publish table metadata even without partition analysis.
+        StatisticsPublication publication = stmt.isSync() && olapTable != null
+                ? captureStatisticsPublication(table.getId())
+                : captureStatisticsPublication(table, enablePartition && analysisMethod == AnalysisMethod.FULL);
         TableStatsMeta tableStatsStatus = findTableStatsStatus(table.getId());
         infoBuilder.setUpdateRows(tableStatsStatus == null ? 0 : tableStatsStatus.updatedRows.get());
         long version = 0;
@@ -819,18 +825,18 @@ public class AnalysisManager implements Writable {
         StatisticsRepository.DropStatisticsResult result;
         publishLock.lock();
         try {
-            TableStatsMeta tableStats = findTableStatsStatus(tableId);
             // A failed or interrupted DROP may leave stored rows even if the table metadata is absent.
             result = StatisticsRepository.dropStatistics(catalogId, dbId, tableId, columns, partitions);
             if (result.tableStatsDeleted() || result.partitionStatsDeleted()) {
                 try {
                     // Clear metadata only after both deletes succeed. For partial success, invalidate the
                     // requested scope so both new and old FEs can reload any surviving partition statistics.
-                    invalidateLocalStats(catalogId, dbId, tableId, columns, tableStats, partitionNames);
+                    invalidateLocalStats(catalogId, dbId, tableId, columns, findTableStatsStatus(tableId),
+                            partitionNames);
                     if (!async && columns == null && partitions == null && result.failure() == null) {
                         removeTableStats(tableId);
-                        tableStats = null;
                     }
+                    TableStatsMeta tableStats = findTableStatsStatus(tableId);
                     if (tableStats == null) {
                         Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
                     } else {
