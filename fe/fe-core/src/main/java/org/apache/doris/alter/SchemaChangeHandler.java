@@ -3326,6 +3326,8 @@ public class SchemaChangeHandler extends AlterHandler {
 
                     indexChangeJob.setPartitionId(partitionId);
                     indexChangeJob.setPartitionName(partitionName);
+                    // the write lock of the table is held until the job is logged
+                    indexChangeJob.onCreated(olapTable);
 
                     addIndexChangeJob(indexChangeJob);
 

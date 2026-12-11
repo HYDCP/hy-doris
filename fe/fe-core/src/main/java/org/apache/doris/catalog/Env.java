@@ -6564,7 +6564,8 @@ public class Env {
      * An admin operation on a replica of the tablet outside of the versions: the replicas may not agree any more,
      * so the partition is tainted (see PartitionStateToken). Called with the write lock of the table, on the master
      * and on replay, by the operations that log themselves. The tablet of a partition in the recycle bin is still
-     * in the inverted index: such a partition is not in the table and is not tainted.
+     * in the inverted index: such a partition is not in the table and is not tainted here, RECOVER PARTITION taints
+     * it (CatalogRecycleBin#recoverPartition).
      */
     private static void taintPartitionOfTablet(Table table, TabletMeta meta) {
         Partition partition = ((OlapTable) table).getPartition(meta.getPartitionId());

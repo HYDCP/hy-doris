@@ -301,25 +301,63 @@ public class PartitionStateTokenInvalidateTest {
         replica.setBad(false);
     }
 
+    // the partition is dropped from the table into the recycle bin, its tablets stay in the inverted index
+    private void recycle(CatalogRecycleBin recycleBin) {
+        Assertions.assertSame(partition, table.dropPartitionAndReserveTablet(partition.getName()));
+        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
+                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
+                new ReplicaAllocation((short) 3), false, true));
+        Assertions.assertNull(table.getPartition(partition.getId()));
+    }
+
     @Test
-    public void testRecoverPartitionInvalidates() throws Exception {
-        // RECOVER PARTITION, as the follower replays it: while the partition was in the recycle bin its replicas
-        // could be changed and its indexes renamed with nothing to invalidate it
+    public void testRecoverPartitionTaints() throws Exception {
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        long backendId = CatalogTestUtil.testBackendId1;
+        long tabletId = CatalogTestUtil.testTabletId1;
+        // While the partition is in the recycle bin its tablets are in the inverted index and the table is there, so
+        // an admin operation on a replica of one of them is allowed, and does not find the partition in the table to
+        // taint it
+        name("aaaa");
+        recycle(recycleBin);
+        env.replaySetReplicaStatus(new SetReplicaStatusOperationLog(backendId, tabletId, ReplicaStatus.BAD, -1L));
+        Assertions.assertTrue(Env.getCurrentInvertedIndex().getReplica(tabletId, backendId).isBad());
+        Assertions.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+
+        // RECOVER PARTITION, as the follower replays it: the partition is tainted, as no name may be given to it
+        recycleBin.replayRecoverPartition(table, partition.getId(), null);
+        Assertions.assertSame(partition, table.getPartition(partition.getId()));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        // not named by a backup either
+        Config.restore_state_token_track = true;
+        env.namePartitionsWithoutStateToken(db, table);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Mockito.verify(env.getEditLog(), Mockito.never()).logSetPartitionStateToken(Mockito.any());
+    }
+
+    @Test
+    public void testRecoverPartitionOnTheMasterTaints() throws Exception {
         CatalogRecycleBin recycleBin = new CatalogRecycleBin();
         name("aaaa");
-        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
-                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
-                new ReplicaAllocation((short) 3), false, true));
-        recycleBin.replayRecoverPartition(table, partition.getId(), null);
+        recycle(recycleBin);
+        Mockito.verify(env.getEditLog(), Mockito.never()).logRecoverPartition(Mockito.any());
+        recycleBin.recoverPartition(db.getId(), table, partition.getName(), -1L, null);
+        Assertions.assertSame(partition, table.getPartition(partition.getId()));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
         Assertions.assertNull(PartitionStateToken.effective(partition));
-        Assertions.assertTrue(partition.getStateToken().isBad());
-        // a tainted one stays tainted
-        PartitionStateToken.taint(partition);
-        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
-                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
-                new ReplicaAllocation((short) 3), false, true));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logRecoverPartition(Mockito.any());
+
+        // a partition that never had a token is tainted too, and one that is tainted stays tainted
+        partition.setStateToken(null);
+        recycle(recycleBin);
+        recycleBin.recoverPartition(db.getId(), table, partition.getName(), -1L, null);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        recycle(recycleBin);
         recycleBin.replayRecoverPartition(table, partition.getId(), null);
         Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
     }
 
     @Test

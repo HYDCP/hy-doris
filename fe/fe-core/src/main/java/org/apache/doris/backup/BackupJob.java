@@ -1124,9 +1124,10 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
     /**
      * The tokens of the job info are those of the partitions copied before the snapshots were taken. A partition
      * tainted since then (a replica lost and recovered as an empty one at the same version, see
-     * Env#taintPartitionOfLostReplica) may have its snapshot taken from that replica: its token does not name the
-     * data of the backup, record none. Called when all snapshots are taken; a partition still tainted from before the
-     * copy has no token in the job info already.
+     * Env#taintPartitionOfLostReplica, or an inverted index job created for it, whose tasks change the index files of
+     * the replicas in place, see IndexChangeJob#onCreated) may have its snapshot taken from such a replica: its token
+     * does not name the data of the backup, record none. Called when all snapshots are taken; a partition still
+     * tainted from before the copy has no token in the job info already.
      */
     @VisibleForTesting
     public void omitStateTokenOfTaintedPartitions() {

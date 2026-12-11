@@ -27,7 +27,9 @@ import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
 import org.apache.doris.catalog.BinlogConfig;
+import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
@@ -1589,6 +1591,41 @@ public class RestoreTokenReuseTest {
         Assertions.assertFalse(job.checkKeptPartitions().ok());
         setToken(p1(), TK1);
         Assertions.assertTrue(job.allTabletCommitted(false).ok());
+    }
+
+    // p1 is dropped and recovered from the recycle bin. While it was there, an admin operation on a replica of its
+    // tablets (they stay in the inverted index) found no partition in the table to taint, so the recovery taints it:
+    // its token names nothing, it is downloaded, and p2 is still kept by its token.
+    @Test
+    public void testPartitionRecoveredFromTheRecycleBinIsNotKeptByItsToken() throws Exception {
+        PartitionInfo partitionInfo = tbl2.getPartitionInfo();
+        Partition p1 = p1();
+        Range<PartitionKey> range = partitionInfo.getItem(p1.getId()).getItems();
+        DataProperty dataProperty = partitionInfo.getDataProperty(p1.getId());
+        ReplicaAllocation replicaAlloc = partitionInfo.getReplicaAllocation(p1.getId());
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        Assertions.assertSame(p1, tbl2.dropPartitionAndReserveTablet(p1.getName()));
+        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), tbl2.getId(), tbl2.getName(), p1, range, null,
+                dataProperty, replicaAlloc, false, true));
+        recycleBin.replayRecoverPartition(tbl2, p1.getId(), null);
+        Assertions.assertSame(p1, p1());
+        Assertions.assertTrue(PartitionStateToken.isTainted(p1));
+        Assertions.assertNull(PartitionStateToken.effective(p1));
+        Assertions.assertEquals(TK2, PartitionStateToken.effective(p2()));
+
+        RestoreJob job = toSnapshoting(tokenBackupJobInfo());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1.getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1.getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(p1), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertEquals(p1.getId(), task.getPartitionId());
+            Assertions.assertFalse(task.isRestoreLocalSource());
+        }
     }
 
     @Test
