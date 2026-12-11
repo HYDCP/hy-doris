@@ -292,6 +292,8 @@ public class StatisticsAutoCollector extends MasterDaemon {
         boolean isSampleAnalyze = analysisMethod.equals(AnalysisMethod.SAMPLE);
         OlapTable olapTable = table instanceof OlapTable ? (OlapTable) table : null;
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
+        AnalysisManager.StatisticsPublication publication = manager.captureStatisticsPublication(
+                table, enablePartition && analysisMethod == AnalysisMethod.FULL);
         TableStatsMeta tableStatsStatus = manager.findTableStatsStatus(table.getId());
         // The sample readiness check may remove statistics from an empty table.
         if (isSampleAnalyze && (!table.autoAnalyzeEnabled()
@@ -316,6 +318,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         if (analyzeJob == null) {
             return;
         }
+        analyzeJob.statisticsPublication = publication;
         LOG.debug("Auto analyze mode {}, job: {}", mode.toPropertyValue(), analyzeJob);
         try {
             executeSystemAnalysisJob(analyzeJob);

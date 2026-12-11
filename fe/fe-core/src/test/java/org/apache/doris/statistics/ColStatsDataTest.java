@@ -57,6 +57,10 @@ public class ColStatsDataTest {
 
         values.set(10, null);
         values.set(11, "NULL");
+        Assertions.assertTrue(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        values.set(11, "null");
+        Assertions.assertTrue(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
+        values.set(11, null);
         Assertions.assertFalse(new ColStatsData(new ResultRow(values)).isInconsistentAllNullSample());
         values.set(10, "0");
         values.set(8, "1");

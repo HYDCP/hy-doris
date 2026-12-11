@@ -1,0 +1,454 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+
+package org.apache.doris.statistics;
+
+import org.apache.doris.analysis.AnalyzeTblStmt;
+import org.apache.doris.analysis.DropStatsStmt;
+import org.apache.doris.analysis.PartitionNames;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.TableStatsDeletionLog;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
+import org.apache.doris.statistics.util.StatisticsUtil;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import mockit.Mock;
+import mockit.MockUp;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+class StatisticsDropPublicationTest {
+    private static final long TABLE_ID = 27;
+    private static final long INDEX_ID = 28;
+    private static final String INDEX_NAME = "index";
+    private static final Set<String> DROP_COLUMNS = Collections.singleton("c1");
+    private static final Set<String> ANALYZE_COLUMN_NAMES = ImmutableSet.of("c1", "c2");
+    private static final Set<Pair<String, String>> ANALYZE_COLUMNS = ImmutableSet.of(
+            Pair.of(INDEX_NAME, "c1"), Pair.of(INDEX_NAME, "c2"));
+    private static final Set<Pair<String, String>> RETAINED_COLUMNS = Collections.singleton(Pair.of(INDEX_NAME, "c2"));
+    private static final int CONCURRENCY_TIMEOUT_SECONDS = 10;
+
+    @Test
+    void partialDropInvalidatesAcrossFrontendsAndRetryWorksWithoutMetadata() throws Exception {
+        Fixture fixture = new Fixture(false);
+        fixture.failOnDelete = 2;
+        DdlException failure = Assertions.assertThrows(DdlException.class,
+                () -> fixture.manager.dropStats(fixture.drop));
+        Assertions.assertSame(fixture.deleteError, failure.getCause());
+        Assertions.assertEquals(2, fixture.deletes);
+        Assertions.assertEquals(1, fixture.localInvalidations);
+        Assertions.assertEquals(1, fixture.followerInvalidations);
+        fixture.assertWholeTableDeleteSql(0);
+
+        fixture.manager.dropStats(fixture.drop);
+        Assertions.assertEquals(4, fixture.deletes);
+        Assertions.assertEquals(2, fixture.localInvalidations);
+        Assertions.assertEquals(2, fixture.followerInvalidations);
+        fixture.assertWholeTableDeleteSql(2);
+    }
+
+    @Test
+    void wholeTableDropRemovesExistingMetadata() throws Exception {
+        Fixture fixture = new Fixture(true);
+        TableStatsMeta metadata = fixture.populateStatistics();
+
+        fixture.manager.dropStats(fixture.drop);
+
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertTrue(metadata.analyzeColumns().isEmpty());
+        Assertions.assertEquals(1, fixture.localInvalidations);
+        Assertions.assertEquals(1, fixture.followerInvalidations);
+        fixture.assertWholeTableDeleteSql(0);
+        Mockito.verify(fixture.editLog).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+        Assertions.assertEquals(Collections.singletonList(ANALYZE_COLUMNS), fixture.journaledColumns);
+    }
+
+    @Test
+    void partialWholeTableDropClearsExistingColumnsAndRetryRemovesMetadata() throws Exception {
+        Fixture fixture = new Fixture(true);
+        TableStatsMeta metadata = fixture.populateStatistics();
+        fixture.failOnDelete = 2;
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
+                fixture.table, true);
+
+        DdlException failure = Assertions.assertThrows(DdlException.class,
+                () -> fixture.manager.dropStats(fixture.drop));
+
+        Assertions.assertSame(fixture.deleteError, failure.getCause());
+        Assertions.assertSame(metadata, fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertTrue(metadata.analyzeColumns().isEmpty());
+        Assertions.assertEquals(17, metadata.updatedRows.get());
+        Assertions.assertEquals(1, fixture.localInvalidations);
+        Assertions.assertEquals(1, fixture.followerInvalidations);
+        Assertions.assertThrows(IllegalStateException.class, publication::checkCurrent);
+        fixture.assertWholeTableDeleteSql(0);
+        Mockito.verify(fixture.editLog, Mockito.never()).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+
+        fixture.manager.dropStats(fixture.drop);
+
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertEquals(2, fixture.localInvalidations);
+        Assertions.assertEquals(2, fixture.followerInvalidations);
+        fixture.assertWholeTableDeleteSql(2);
+        Mockito.verify(fixture.editLog).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void backgroundCleanupKeepsUpdateCounters(boolean failPartitionDelete) throws Exception {
+        Fixture fixture = new Fixture(true);
+        TableStatsMeta metadata = fixture.populateStatistics();
+        fixture.failOnDelete = failPartitionDelete ? 2 : 0;
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
+                fixture.table, true);
+
+        fixture.manager.new DropStatsTask(0, 0, TABLE_ID, metadata, null, true).run();
+        await(fixture.followerInvalidated);
+
+        Assertions.assertSame(metadata, fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertTrue(metadata.analyzeColumns().isEmpty());
+        Assertions.assertEquals(17, metadata.updatedRows.get());
+        Assertions.assertEquals(1, fixture.localInvalidations);
+        Assertions.assertEquals(1, fixture.followerInvalidations);
+        Assertions.assertThrows(IllegalStateException.class, publication::checkCurrent);
+        fixture.assertWholeTableDeleteSql(0);
+        Mockito.verify(fixture.editLog, Mockito.never()).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+        Assertions.assertEquals(ImmutableList.of(ANALYZE_COLUMNS, Collections.emptySet()), fixture.journaledColumns);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partitionOnlyDropReportsWhetherItsDeleteSucceeded(boolean failDelete) {
+        Fixture fixture = new Fixture(true);
+        fixture.failOnDelete = failDelete ? 1 : 0;
+
+        StatisticsRepository.DropStatisticsResult result = StatisticsRepository.dropStatistics(
+                0, 0, TABLE_ID, null, Collections.singleton("p1"));
+
+        Assertions.assertEquals(!failDelete, result.anyDeleteSucceeded());
+        if (failDelete) {
+            Assertions.assertSame(fixture.deleteError, result.failure().getCause());
+        } else {
+            Assertions.assertNull(result.failure());
+        }
+        Assertions.assertEquals(Collections.singletonList(fixture.partitionDeleteSql() + " AND part_name IN ('p1')"),
+                fixture.deleteSqls);
+    }
+
+    @Test
+    void firstDeleteFailureKeepsCurrentPublicationAndCaches() {
+        Fixture fixture = new Fixture(true);
+        fixture.failOnDelete = 1;
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
+                fixture.table, true);
+        Assertions.assertThrows(DdlException.class, () -> fixture.manager.dropStats(fixture.drop));
+        Assertions.assertEquals(1, fixture.deletes);
+        Assertions.assertEquals(0, fixture.localInvalidations);
+        Assertions.assertEquals(0, fixture.followerInvalidations);
+        publication.checkCurrent();
+    }
+
+    @Test
+    void dropAfterSynchronousTasksFinishRejectsOldStatistics() throws Exception {
+        Fixture fixture = new Fixture(true);
+        fixture.failOnDelete = 2;
+
+        fixture.beforeSyncPublication = () -> Assertions.assertThrows(DdlException.class,
+                () -> fixture.manager.dropStats(fixture.drop));
+        DdlException failure = Assertions.assertThrows(DdlException.class,
+                () -> fixture.manager.buildAndAssignJob(fixture.analyze));
+        Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class, failure.getCause());
+        Assertions.assertTrue(failure.getMessage().contains("Statistics were dropped"));
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+
+        fixture.beforeSyncPublication = () -> { };
+        fixture.manager.buildAndAssignJob(fixture.analyze);
+        Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
+    }
+
+    @Test
+    void defaultSynchronousAnalyzeCannotPublishAfterConcurrentDrop() throws Exception {
+        Fixture fixture = new Fixture(false);
+        Assertions.assertFalse(StatisticsUtil.enablePartitionAnalyze());
+        CountDownLatch tasksFinished = new CountDownLatch(1);
+        CountDownLatch allowPublication = new CountDownLatch(1);
+        fixture.beforeSyncPublication = () -> {
+            tasksFinished.countDown();
+            await(allowPublication);
+        };
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<AnalysisInfo> analyze = executor.submit(() -> fixture.manager.buildAndAssignJob(fixture.analyze));
+            await(tasksFinished);
+            fixture.manager.dropStats(fixture.drop);
+            allowPublication.countDown();
+
+            ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
+                    () -> analyze.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            Assertions.assertInstanceOf(DdlException.class, failure.getCause());
+            Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class,
+                    failure.getCause().getCause());
+            Assertions.assertTrue(failure.getCause().getMessage().contains("Statistics were dropped"));
+            Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+            Assertions.assertTrue(fixture.journaledColumns.isEmpty());
+
+            fixture.manager.buildAndAssignJob(fixture.analyze);
+            Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
+        } finally {
+            allowPublication.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void columnDropClearsMetadataPublishedByConcurrentDefaultSynchronousAnalyze() throws Exception {
+        Fixture fixture = new Fixture(false);
+        Assertions.assertFalse(StatisticsUtil.enablePartitionAnalyze());
+        CountDownLatch dropStarted = new CountDownLatch(1);
+        CountDownLatch allowDrop = new CountDownLatch(1);
+        Mockito.when(fixture.drop.getColumnNames()).thenAnswer(invocation -> {
+            dropStarted.countDown();
+            await(allowDrop);
+            return DROP_COLUMNS;
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> drop = executor.submit(() -> {
+                fixture.manager.dropStats(fixture.drop);
+                return null;
+            });
+            await(dropStarted);
+            fixture.manager.buildAndAssignJob(fixture.analyze);
+            Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
+            allowDrop.countDown();
+            drop.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            fixture.assertColumnDropKeptOtherMetadata();
+        } finally {
+            allowDrop.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void columnDropInvalidatesCurrentMetadataWhenItAppearsDuringDelete() throws Exception {
+        Fixture fixture = new Fixture(false);
+        Mockito.when(fixture.drop.getColumnNames()).thenReturn(DROP_COLUMNS);
+        AnalysisInfo job = fixture.manager.buildAnalysisJobInfo(fixture.analyze);
+        TableStatsMeta metadata = new TableStatsMeta(job.rowCount, job, fixture.table);
+        fixture.duringFirstDelete = () -> fixture.manager.updateTableStatsStatus(metadata);
+
+        fixture.manager.dropStats(fixture.drop);
+
+        Assertions.assertSame(metadata, fixture.manager.findTableStatsStatus(TABLE_ID));
+        fixture.assertColumnDropKeptOtherMetadata();
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            Assertions.assertTrue(latch.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static class Fixture {
+        private final DropStatsStmt drop = Mockito.mock(DropStatsStmt.class);
+        private final AnalyzeTblStmt analyze = Mockito.mock(AnalyzeTblStmt.class);
+        private final OlapTable table = Mockito.mock(OlapTable.class);
+        private final EditLog editLog = Mockito.mock(EditLog.class);
+        private final List<Set<Pair<String, String>>> journaledColumns = new ArrayList<>();
+        private final List<String> deleteSqls = new ArrayList<>();
+        private final CountDownLatch followerInvalidated = new CountDownLatch(1);
+        private final DdlException deleteError = new DdlException("injected DELETE failure");
+        private int failOnDelete;
+        private int deletes;
+        private int localInvalidations;
+        private int followerInvalidations;
+        private Runnable beforeSyncPublication = () -> { };
+        private Runnable duringFirstDelete = () -> { };
+        private final AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public void createTaskForEachColumns(AnalysisInfo job, Map<Long, BaseAnalysisTask> tasks, boolean isSync) {
+            }
+
+            @Override
+            public void syncExecute(Collection<BaseAnalysisTask> tasks) {
+                beforeSyncPublication.run();
+            }
+
+            @Override
+            public void invalidateLocalStats(long catalogId, long dbId, long tableId, Set<String> columns,
+                    TableStatsMeta stats, PartitionNames partitions) {
+                super.invalidateLocalStats(catalogId, dbId, tableId, columns, stats, partitions);
+                localInvalidations++;
+            }
+        };
+
+        Fixture(boolean enablePartitionAnalyze) {
+            Mockito.when(drop.getTblId()).thenReturn(TABLE_ID);
+            Mockito.when(drop.getColumnNames()).thenReturn(null);
+            Mockito.when(analyze.getTable()).thenReturn(table);
+            Mockito.when(analyze.isSync()).thenReturn(true);
+            Mockito.when(analyze.getAnalysisMethod()).thenReturn(AnalysisMethod.FULL);
+            Mockito.when(analyze.getAnalysisType()).thenReturn(AnalysisType.FUNDAMENTALS);
+            Mockito.when(analyze.getPartitionNames()).thenAnswer(invocation -> new HashSet<>());
+            Mockito.when(analyze.getColumnNames()).thenReturn(ANALYZE_COLUMN_NAMES);
+
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Database database = Mockito.mock(Database.class);
+            Mockito.when(database.getCatalog()).thenReturn(catalog);
+            Mockito.when(table.getDatabase()).thenReturn(database);
+            Mockito.when(table.getId()).thenReturn(TABLE_ID);
+            Mockito.when(table.getName()).thenReturn(INDEX_NAME);
+            Mockito.when(table.isPartitionedTable()).thenReturn(enablePartitionAnalyze);
+            Mockito.when(table.getRowCount()).thenReturn(10L);
+            Mockito.when(table.getBaseIndexId()).thenReturn(INDEX_ID);
+            Mockito.when(table.getIndexNameById(INDEX_ID)).thenReturn(INDEX_NAME);
+            Mockito.when(table.getIndexIdByName(INDEX_NAME)).thenReturn(INDEX_ID);
+            Column firstColumn = new Column("c1", Type.INT);
+            Column secondColumn = new Column("c2", Type.INT);
+            MaterializedIndexMeta indexMeta = Mockito.mock(MaterializedIndexMeta.class);
+            Mockito.when(indexMeta.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+            Mockito.when(indexMeta.getColumnByName("c1")).thenReturn(firstColumn);
+            Mockito.when(indexMeta.getColumnByName("c2")).thenReturn(secondColumn);
+            Mockito.when(table.getIndexMetaByIndexId(INDEX_ID)).thenReturn(indexMeta);
+            Mockito.when(table.getColumnIndexPairs(ANALYZE_COLUMN_NAMES)).thenReturn(ANALYZE_COLUMNS);
+            Mockito.when(table.getSchemaAllIndexes(false)).thenReturn(ImmutableSet.of(firstColumn, secondColumn));
+            Mockito.when(table.getMvColumnIndexIds("c1")).thenReturn(Collections.singletonList(-1L));
+            Mockito.when(table.getMvColumnIndexIds("c2")).thenReturn(Collections.singletonList(-1L));
+            Mockito.doAnswer(invocation -> {
+                TableStatsMeta stats = invocation.getArgument(0);
+                journaledColumns.add(ImmutableSet.copyOf(stats.analyzeColumns()));
+                return null;
+            }).when(editLog).logCreateTableStats(Mockito.any(TableStatsMeta.class));
+
+            StatisticsCache cache = new StatisticsCache() {
+                @Override
+                boolean invalidateFollowerStats(InvalidateStatsTarget target) {
+                    Assertions.assertEquals(localInvalidations, followerInvalidations + 1);
+                    followerInvalidations++;
+                    followerInvalidated.countDown();
+                    return false;
+                }
+            };
+            Env env = Mockito.mock(Env.class);
+            Mockito.when(env.getEditLog()).thenReturn(editLog);
+            Mockito.when(env.getStatisticsCache()).thenReturn(cache);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            new MockUp<Env>() {
+                @Mock
+                public Env getCurrentEnv() {
+                    return env;
+                }
+            };
+            new MockUp<StatisticsUtil>() {
+                @Mock
+                public TableIf findTable(long catalogId, long dbId, long tableId) {
+                    return table;
+                }
+
+                @Mock
+                protected SessionVariable findConfigFromGlobalSessionVar(String varName) {
+                    SessionVariable variables = new SessionVariable();
+                    if (enablePartitionAnalyze) {
+                        variables.enablePartitionAnalyze = true;
+                    }
+                    return variables;
+                }
+
+                @Mock
+                public QueryState execUpdate(String sql) throws Exception {
+                    deleteSqls.add(sql.replaceAll("\\s+", " ").trim());
+                    if (++deletes == failOnDelete) {
+                        throw deleteError;
+                    }
+                    if (deletes == 1) {
+                        duringFirstDelete.run();
+                    }
+                    return new QueryState();
+                }
+            };
+        }
+
+        TableStatsMeta populateStatistics() throws DdlException {
+            manager.buildAndAssignJob(analyze);
+            TableStatsMeta metadata = manager.findTableStatsStatus(TABLE_ID);
+            Assertions.assertNotNull(metadata);
+            Assertions.assertEquals(ANALYZE_COLUMNS, metadata.analyzeColumns());
+            metadata.updatedRows.set(17);
+            return metadata;
+        }
+
+        void assertWholeTableDeleteSql(int offset) {
+            Assertions.assertEquals("DELETE FROM " + StatisticConstants.DB_NAME + ".column_statistics"
+                    + deletePredicate(), deleteSqls.get(offset));
+            Assertions.assertEquals(partitionDeleteSql(), deleteSqls.get(offset + 1));
+        }
+
+        String partitionDeleteSql() {
+            return "DELETE FROM " + StatisticConstants.DB_NAME + ".partition_statistics" + deletePredicate();
+        }
+
+        String deletePredicate() {
+            return " WHERE `catalog_id` = '0' AND `db_id` = '0' AND `tbl_id` = '" + TABLE_ID + "'";
+        }
+
+        void assertColumnDropKeptOtherMetadata() {
+            Assertions.assertEquals(RETAINED_COLUMNS, manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
+            Assertions.assertEquals(ImmutableList.of(ANALYZE_COLUMNS, RETAINED_COLUMNS), journaledColumns);
+            Assertions.assertEquals(2, deletes);
+            Assertions.assertEquals(1, localInvalidations);
+            Assertions.assertEquals(1, followerInvalidations);
+            Mockito.verify(editLog, Mockito.never()).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+        }
+    }
+}
