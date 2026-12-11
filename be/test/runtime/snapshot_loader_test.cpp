@@ -1299,6 +1299,8 @@ static RowsetMetaPB make_rowset_meta(const std::string& id, int64_t start, int64
                                      const std::string& source = "", bool remote = false,
                                      int64_t num_segments = 1) {
     RowsetMetaPB meta;
+    // rowset_id is a required field: a tablet meta saved without it can not be parsed again.
+    meta.set_rowset_id(0);
     meta.set_rowset_id_v2(id);
     meta.set_start_version(start);
     meta.set_end_version(end);
@@ -1374,6 +1376,81 @@ TEST_F(SnapshotLoaderTest, HttpDownloadStatsSkippedAndDownloaded) {
     EXPECT_EQ(1, stats.tablets_partial_reuse);
     EXPECT_EQ(0, stats.tablets_no_reuse);
     EXPECT_EQ(0, stats.unmatched_rowsets);
+}
+
+// The files of the rowsets are found by the rowset id, whatever the number of the files: so many
+// that the local files of the download are rehashed while the linked files are added to them. The
+// rowsets in the first half of the local ones were downloaded from the remote ones, the rowsets in
+// the second half of the remote ones are derived from the local ones, and each rowset has two
+// files, to link both of them.
+TEST_F(SnapshotLoaderTest, HttpDownloadLinksTheFilesOfManyRowsets) {
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7101, 7102, 7103, 7111, 7112, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    int64_t files = 0;
+    int64_t bytes = 0;
+    data_files_of(remote_snapshot.remote_snapshot_path, &files, &bytes);
+    ASSERT_GT(files, 0);
+
+    constexpr int kRowsets = 200;
+    std::vector<RowsetMetaPB> local_metas;
+    std::vector<RowsetMetaPB> remote_metas;
+    std::vector<std::string> linked_files;
+    for (int i = 0; i < kRowsets; ++i) {
+        std::string local_id = fmt::format("local_rowset_{:04}", i);
+        std::string remote_id = fmt::format("remote_rowset_{:04}", i);
+        bool local_derived = i < kRowsets / 2;
+        int64_t version = 1000 + i;
+        local_metas.push_back(
+                make_rowset_meta(local_id, version, version, local_derived ? remote_id : ""));
+        remote_metas.push_back(
+                make_rowset_meta(remote_id, version, version, local_derived ? "" : local_id));
+        for (int segment = 0; segment < 2; ++segment) {
+            std::string content = fmt::format("the segment {} of the rowset {}", segment, i);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.local_snapshot_path,
+                                        local_id, segment),
+                            content);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.remote_snapshot_path,
+                                        remote_id, segment),
+                            content);
+            linked_files.push_back(fmt::format("{}_{}.dat", remote_id, segment));
+            ++files;
+            bytes += static_cast<int64_t>(content.size());
+        }
+    }
+    ASSERT_FALSE(HasFatalFailure());
+    edit_tablet_meta(fmt::format("{}/7101.hdr", remote_snapshot.local_snapshot_path),
+                     [&local_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : local_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    edit_tablet_meta(fmt::format("{}/7111.hdr", remote_snapshot.remote_snapshot_path),
+                     [&remote_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : remote_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    ASSERT_FALSE(HasFatalFailure());
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 71L, 7101);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    ASSERT_TRUE(status.ok()) << status;
+    // every file is linked, none is downloaded
+    const auto& stats = loader.download_stats();
+    EXPECT_EQ(files, stats.linked_files);
+    EXPECT_EQ(bytes, stats.linked_bytes);
+    EXPECT_EQ(0, stats.skipped_files);
+    EXPECT_EQ(0, stats.downloaded_files);
+    EXPECT_EQ(0, loader.get_http_download_files_num());
+    EXPECT_EQ(1, stats.tablets_full_reuse);
+    for (const auto& linked_file : linked_files) {
+        std::string path = remote_snapshot.local_snapshot_path + "/" + linked_file;
+        bool exists = false;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+        EXPECT_TRUE(exists) << path;
+    }
 }
 
 // Download a "remote" snapshot made from the local tablet, after changing the tablet meta of the local or the

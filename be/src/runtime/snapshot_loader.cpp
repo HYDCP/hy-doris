@@ -1259,6 +1259,14 @@ Status SnapshotHttpDownloader::_link_same_rowset_files() {
         local_rowset_metas.insert({rowset_meta.rowset_id_v2(), rowset_meta});
     }
 
+    // The files of a rowset are the files whose name starts with its rowset id, which are next to
+    // each other in the sorted names, so they are found without walking all the files for every
+    // rowset. The linked files are added to _local_files while the rowsets are walked, so the
+    // local files are walked in a sorted copy of them: an insertion into a container may
+    // invalidate its iterators.
+    const std::map<std::string, LocalFileStat> sorted_local_files(_local_files.begin(),
+                                                                  _local_files.end());
+
     for (const auto& local_rowset_meta : local_tablet_meta.rs_metas()) {
         if (local_rowset_meta.has_resource_id() || !local_rowset_meta.has_source_rowset_id()) {
             continue;
@@ -1284,10 +1292,11 @@ Status SnapshotHttpDownloader::_link_same_rowset_files() {
 
         // Since the rowset meta are the same, we can link the local rowset files as
         // the downloaded remote rowset files.
-        for (const auto& [local_file, local_filestat] : _local_files) {
-            if (!local_file.starts_with(local_rowset_id)) {
-                continue;
-            }
+        for (auto local_file_it = sorted_local_files.lower_bound(local_rowset_id);
+             local_file_it != sorted_local_files.end() &&
+             local_file_it->first.starts_with(local_rowset_id);
+             ++local_file_it) {
+            const auto& [local_file, local_filestat] = *local_file_it;
 
             std::string remote_file = local_file;
             remote_file.replace(0, local_rowset_id.size(), remote_rowset_id);
@@ -1313,6 +1322,8 @@ Status SnapshotHttpDownloader::_link_same_rowset_files() {
         }
     }
 
+    const std::set<std::string> sorted_remote_files(_remote_file_list.begin(),
+                                                    _remote_file_list.end());
     for (const auto& remote_rowset_meta : remote_tablet_meta.rs_metas()) {
         if (remote_rowset_meta.has_resource_id() || !remote_rowset_meta.has_source_rowset_id()) {
             continue;
@@ -1337,10 +1348,11 @@ Status SnapshotHttpDownloader::_link_same_rowset_files() {
                   << local_tablet_id << " rowset " << local_rowset_id
                   << ", skip downloading these files";
 
-        for (const auto& remote_file : _remote_file_list) {
-            if (!remote_file.starts_with(remote_rowset_id)) {
-                continue;
-            }
+        for (auto remote_file_it = sorted_remote_files.lower_bound(remote_rowset_id);
+             remote_file_it != sorted_remote_files.end() &&
+             remote_file_it->starts_with(remote_rowset_id);
+             ++remote_file_it) {
+            const auto& remote_file = *remote_file_it;
 
             std::string local_file = remote_file;
             local_file.replace(0, remote_rowset_id.size(), local_rowset_id);
