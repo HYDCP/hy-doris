@@ -1094,6 +1094,11 @@ TEST_F(RestoreDigestMowTest, SequenceColumnIsNotSupported) {
     Status st = check_restore_digest_supported(*schema, UNIQUE_KEYS, true);
     EXPECT_TRUE(st.is<NOT_IMPLEMENTED_ERROR>()) << st;
     EXPECT_NE(std::string::npos, st.to_string().find("sequence")) << st;
+    // the reason of the MoW table is named as before, MoR has its own
+    EXPECT_NE(std::string::npos,
+              st.to_string().find("restore digest: unique merge on write with a sequence column "
+                                  "is not supported"))
+            << st;
     // the history of the review: upsert K seq 20, DELETE K, a late upsert K seq 15 (a loser),
     // then only a base compaction. The two tablets below have the same bitmap-visible rows, but a
     // later write of seq 12 is accepted by one and rejected by the other.
@@ -1511,16 +1516,13 @@ protected:
         }
         return out;
     }
-    // the visible rows after the versions `1..n` of `versions` were applied
-    static std::vector<MRow> visible(bool has_seq, const std::vector<std::vector<MRow>>& versions,
-                                     size_t n) {
+    // the visible rows after the versions `1..n` of `versions` were applied (the newest row of a
+    // key wins)
+    static std::vector<MRow> visible(const std::vector<std::vector<MRow>>& versions, size_t n) {
         std::map<int, MRow> state;
         for (size_t i = 0; i < n; ++i) {
             for (const MRow& r : versions[i]) {
-                auto it = state.find(r.k);
-                if (it == state.end() || !has_seq || r.seq >= it->second.seq) {
-                    state[r.k] = r;
-                }
+                state[r.k] = r;
             }
         }
         std::vector<MRow> out;
@@ -1532,8 +1534,8 @@ protected:
         return out;
     }
 
-    void run(bool has_seq) {
-        auto schema = make_schema(UNIQUE_KEYS, mor_cols(has_seq), has_seq ? 3 : -1);
+    void run() {
+        auto schema = make_schema(UNIQUE_KEYS, mor_cols(false), -1);
         auto tablet = make_meta_tablet(UNIQUE_KEYS, schema);
         std::vector<std::vector<MRow>> versions(5);
         for (int k = 1; k <= 10; ++k) {
@@ -1542,39 +1544,34 @@ protected:
         versions[1] = {{3, 31, "b3", 2, 0}, {5, 51, "b5", 2, 0}};
         versions[2] = {{3, 32, "c3", 4, 0}, {7, 0, "", 3, 1}, {11, 110, "n11", 3, 0}};
         versions[3] = {{7, 70, "d7", 5, 0}, {9, 0, "", 5, 1}};
-        // with a sequence column this row loses against seq 4, without one it is simply newer
+        // the newest row of key 3
         versions[4] = {{3, 99, "z3", 1, 0}};
 
         std::vector<RowsetSharedPtr> rowsets;
         for (size_t i = 0; i < versions.size(); ++i) {
-            rowsets.push_back(write_rowset(schema, rows_of(has_seq, versions[i]),
+            rowsets.push_back(write_rowset(schema, rows_of(false, versions[i]),
                                            static_cast<int64_t>(i) + 2, 4, i % 2 == 0));
         }
         std::vector<RestoreDigest> expected;
         for (size_t n = 1; n <= versions.size(); ++n) {
-            auto vis = visible(has_seq, versions, n);
+            auto vis = visible(versions, n);
             RestoreDigest ref = mor_digest(
-                    schema, {write_rowset(schema, rows_of(has_seq, vis), 2, 1000, false)}, tablet);
+                    schema, {write_rowset(schema, rows_of(false, vis), 2, 1000, false)}, tablet);
             ASSERT_EQ(vis.size(), ref.rows);
             expected.push_back(ref);
             std::vector<RowsetSharedPtr> prefix(rowsets.begin(), rowsets.begin() + n);
             RestoreDigest d = mor_digest(schema, prefix, tablet, static_cast<int64_t>(n) + 1);
-            EXPECT_TRUE(same_digest(ref, d)) << "has_seq=" << has_seq << " version " << n + 1;
+            EXPECT_TRUE(same_digest(ref, d)) << "version " << n + 1;
             EXPECT_EQ(vis.size(), d.rows);
             EXPECT_EQ(1U, d.threads);
         }
-        if (has_seq) {
-            // key 3 keeps the row with the highest sequence value, v5 changed nothing
-            EXPECT_TRUE(same_digest(expected[3], expected[4]));
-        } else {
-            EXPECT_FALSE(same_digest(expected[3], expected[4]));
-        }
+        EXPECT_FALSE(same_digest(expected[3], expected[4]));
 
         // other layout: every version in one rowset per key range, tiny segments
         {
             std::vector<RowsetSharedPtr> other;
             for (size_t i = 0; i < versions.size(); ++i) {
-                other.push_back(write_rowset(schema, rows_of(has_seq, versions[i]),
+                other.push_back(write_rowset(schema, rows_of(false, versions[i]),
                                              static_cast<int64_t>(i) + 2, 1, i % 2 == 1));
             }
             EXPECT_TRUE(same_digest(expected[4], mor_digest(schema, other, tablet, 6)));
@@ -1601,7 +1598,7 @@ protected:
             f(copy[version_idx][row_idx]);
             std::vector<RowsetSharedPtr> rs;
             for (size_t i = 0; i < copy.size(); ++i) {
-                rs.push_back(write_rowset(schema, rows_of(has_seq, copy[i]),
+                rs.push_back(write_rowset(schema, rows_of(false, copy[i]),
                                           static_cast<int64_t>(i) + 2, 4, false));
             }
             return mor_digest(schema, rs, tablet, 6).root;
@@ -1614,7 +1611,7 @@ protected:
             r.del = 0;
         })); // key 7 deleted -> not deleted: still replaced at v5
         roots.insert(mutate(1, 1, [](MRow& r) { r.v1 = 52; }));
-        // the last one only matters when the version / sequence order decides
+        // one of the changes is replaced by a newer version of the key and shows nothing
         EXPECT_GE(roots.size(), 5U);
     }
 };
@@ -1664,12 +1661,49 @@ TEST_F(RestoreDigestMorTest, DeleteConditionAfterColumnDropped) {
     EXPECT_EQ(visible.size(), d.rows);
 }
 
-TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithSequenceColumn) {
-    run(true);
+TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithoutSequenceColumn) {
+    run();
 }
 
-TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithoutSequenceColumn) {
-    run(false);
+// A unique MoR table with a sequence column is not supported, like the MoW one. The merge keeps the
+// row of the largest sequence value, so a row which is not in the digest (the delete sign row of a
+// key, an overwritten row) can win against a row which comes later. A base compaction drops the
+// delete sign rows with the rows below them, and the increment of an incremental restore is
+// appended to the local base, which may be compacted in another way than the base of the backup.
+// With the history below the digest of version 3 is the same (no row) with and without the base
+// compaction of version 2 and 3, and the increment (the late upsert of seq 15) is a loser against
+// the delete sign row of seq 21 in one of them and the visible row in the other.
+TEST_F(RestoreDigestMorTest, SequenceColumnIsNotSupported) {
+    auto schema = make_schema(UNIQUE_KEYS, mor_cols(true), 3);
+    auto tablet = make_meta_tablet(UNIQUE_KEYS, schema);
+    Status st = check_restore_digest_supported(*schema, UNIQUE_KEYS, false);
+    EXPECT_TRUE(st.is<NOT_IMPLEMENTED_ERROR>()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("unique merge on read with a sequence column"))
+            << st;
+    std::string schema_sig;
+    EXPECT_TRUE(compute_restore_digest_schema_sig(*schema, UNIQUE_KEYS, false, &schema_sig)
+                        .is<NOT_IMPLEMENTED_ERROR>());
+
+    // upsert key 1 with seq 20, DELETE key 1 with seq 21, a late upsert of key 1 with seq 15
+    auto rs2 = write_rowset(schema, rows_of(true, {{1, 10, "a", 20, 0}}), 2, 10, false);
+    auto rs3 = write_rowset(schema, rows_of(true, {{1, 0, "", 21, 1}}), 3, 10, false);
+    auto rs4 = write_rowset(schema, rows_of(true, {{1, 15, "b", 15, 0}}), 4, 10, false);
+    RestoreDigestInput in;
+    in.rowsets = {rs2, rs3, rs4};
+    in.schema = schema;
+    in.keys_type = UNIQUE_KEYS;
+    in.enable_mow = false;
+    in.version = 4;
+    in.tablet = tablet;
+    RestoreDigest d;
+    EXPECT_TRUE(compute_restore_digest(in, &d).is<NOT_IMPLEMENTED_ERROR>());
+    RestoreDigestDecomposed dec;
+    EXPECT_TRUE(decompose_restore_digest(in, 1, &dec).is<NOT_IMPLEMENTED_ERROR>());
+    // the version of the base, which an incremental restore compares with the backup
+    in.rowsets = {rs2, rs3};
+    in.version = 3;
+    EXPECT_TRUE(compute_restore_digest(in, &d).is<NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(decompose_restore_digest(in, 1, &dec).is<NOT_IMPLEMENTED_ERROR>());
 }
 
 // The whole digest of a unique MoR tablet is one scan on the calling thread (an agent or a MOVE
@@ -2234,15 +2268,17 @@ TEST_F(RestoreDigestTest, UnsupportedModelsAndTypes) {
     expect_unsupported(make_schema(UNIQUE_KEYS, uniq_cols, -1, {1}), UNIQUE_KEYS, true,
                        "cluster key");
     {
-        // a sequence column: not for merge on write (version 2), merge on read keeps it
+        // a sequence column: neither for merge on write (version 2) nor for merge on read
         auto seq_cols = base;
         seq_cols.push_back({SEQUENCE_COL, "INT", false, false, 4});
         seq_cols.push_back({DELETE_SIGN, "TINYINT", false, false, 1});
         expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols, 2), UNIQUE_KEYS, true,
                            "mow with a sequence column");
-        EXPECT_TRUE(check_restore_digest_supported(*make_schema(UNIQUE_KEYS, seq_cols, 2),
-                                                   UNIQUE_KEYS, false)
-                            .ok());
+        expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols, 2), UNIQUE_KEYS, false,
+                           "mor with a sequence column");
+        // the sequence column is found by its name as well as by the index of the schema
+        expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols), UNIQUE_KEYS, false,
+                           "mor with a sequence column and no index");
     }
 
     // types
@@ -4010,67 +4046,80 @@ protected:
 };
 
 TEST_F(RestoreDigestMorPrefixTest, WholeDigestsAtTheRecentBoundariesEqualDirect) {
-    for (bool has_seq : {true, false}) {
-        for (bool deletes : {false, true}) {
-            for (unsigned seed : {201U, 202U, 203U, 204U}) {
-                auto c = make_mor_chain(seed, 9, has_seq, deletes);
-                const std::string what = std::string(has_seq ? "seq " : "noseq ") +
-                                         (deletes ? "deletes " : "") + "seed " +
-                                         std::to_string(seed);
-                auto dec = decompose_mor(c);
-                expect_mor_compose(c, dec, 3, what);
-                // the worker threads do not change a byte
-                EXPECT_EQ(dec.serialize(), decompose_mor(c, 4).serialize()) << what;
-                // another number of boundaries
-                for (int32_t k : {1, 2, 20}) {
-                    const int32_t saved = config::restore_digest_mor_prefix_boundaries;
-                    config::restore_digest_mor_prefix_boundaries = k;
-                    auto other = decompose_mor(c);
-                    config::restore_digest_mor_prefix_boundaries = saved;
-                    expect_mor_compose(c, other, static_cast<size_t>(k),
-                                       what + " k " + std::to_string(k));
-                    EXPECT_EQ(dec.root, other.root);
-                }
+    for (bool deletes : {false, true}) {
+        for (unsigned seed : {201U, 202U, 203U, 204U}) {
+            auto c = make_mor_chain(seed, 9, /*has_seq=*/false, deletes);
+            const std::string what =
+                    std::string(deletes ? "deletes " : "") + "seed " + std::to_string(seed);
+            auto dec = decompose_mor(c);
+            expect_mor_compose(c, dec, 3, what);
+            // the worker threads do not change a byte
+            EXPECT_EQ(dec.serialize(), decompose_mor(c, 4).serialize()) << what;
+            // another number of boundaries
+            for (int32_t k : {1, 2, 20}) {
+                const int32_t saved = config::restore_digest_mor_prefix_boundaries;
+                config::restore_digest_mor_prefix_boundaries = k;
+                auto other = decompose_mor(c);
+                config::restore_digest_mor_prefix_boundaries = saved;
+                expect_mor_compose(c, other, static_cast<size_t>(k),
+                                   what + " k " + std::to_string(k));
+                EXPECT_EQ(dec.root, other.root);
             }
         }
     }
 }
 
 TEST_F(RestoreDigestMorPrefixTest, StaysComposableAfterCompaction) {
-    for (bool has_seq : {true, false}) {
-        for (unsigned seed : {211U, 212U, 213U}) {
-            auto c = make_mor_chain(seed, 9, has_seq, /*deletes=*/false);
-            auto before = decompose_mor(c);
-            // the digest of the last version is the same after any compaction, and the versions which
-            // are still among the last boundaries keep their digests
-            std::map<int64_t, RestoreDigest> expect;
-            for (const auto& w : before.wholes) {
-                RestoreDigest d;
-                ASSERT_TRUE(before.compose(w.version, &d).ok());
-                expect[w.version] = d;
-            }
-            auto merged = compact(c.schema, c.tablet, {c.chain[2], c.chain[3], c.chain[4]},
-                                  Version(c.chain[2]->start_version(), c.chain[4]->end_version()),
-                                  ReaderType::READER_CUMULATIVE_COMPACTION);
-            ASSERT_NE(nullptr, merged);
-            std::vector<RowsetSharedPtr> chain(c.chain.begin(), c.chain.begin() + 2);
-            chain.push_back(merged);
-            chain.insert(chain.end(), c.chain.begin() + 5, c.chain.end());
-            auto dec = decompose_mor(c, 1, &chain);
-            const std::string what =
-                    std::string(has_seq ? "seq " : "noseq ") + "seed " + std::to_string(seed);
-            expect_mor_compose(c, dec, 3, what, &chain);
-            EXPECT_EQ(before.root, dec.root) << what;
-            for (const auto& w : dec.wholes) {
-                auto it = expect.find(w.version);
-                if (it == expect.end()) {
-                    continue;
-                }
-                RestoreDigest d;
-                ASSERT_TRUE(dec.compose(w.version, &d).ok());
-                EXPECT_TRUE(same_digest(it->second, d)) << what << " version " << w.version;
-            }
+    for (unsigned seed : {211U, 212U, 213U}) {
+        auto c = make_mor_chain(seed, 9, /*has_seq=*/false, /*deletes=*/false);
+        auto before = decompose_mor(c);
+        // the digest of the last version is the same after any compaction, and the versions which
+        // are still among the last boundaries keep their digests
+        std::map<int64_t, RestoreDigest> expect;
+        for (const auto& w : before.wholes) {
+            RestoreDigest d;
+            ASSERT_TRUE(before.compose(w.version, &d).ok());
+            expect[w.version] = d;
         }
+        auto merged = compact(c.schema, c.tablet, {c.chain[2], c.chain[3], c.chain[4]},
+                              Version(c.chain[2]->start_version(), c.chain[4]->end_version()),
+                              ReaderType::READER_CUMULATIVE_COMPACTION);
+        ASSERT_NE(nullptr, merged);
+        std::vector<RowsetSharedPtr> chain(c.chain.begin(), c.chain.begin() + 2);
+        chain.push_back(merged);
+        chain.insert(chain.end(), c.chain.begin() + 5, c.chain.end());
+        auto dec = decompose_mor(c, 1, &chain);
+        const std::string what = "seed " + std::to_string(seed);
+        expect_mor_compose(c, dec, 3, what, &chain);
+        EXPECT_EQ(before.root, dec.root) << what;
+        for (const auto& w : dec.wholes) {
+            auto it = expect.find(w.version);
+            if (it == expect.end()) {
+                continue;
+            }
+            RestoreDigest d;
+            ASSERT_TRUE(dec.compose(w.version, &d).ok());
+            EXPECT_TRUE(same_digest(it->second, d)) << what << " version " << w.version;
+        }
+    }
+}
+
+// The decomposed digest of a unique MoR table with a sequence column is not supported either, see
+// RestoreDigestMorTest.SequenceColumnIsNotSupported for the reason.
+TEST_F(RestoreDigestMorPrefixTest, SequenceColumnIsNotSupported) {
+    for (unsigned seed : {211U, 212U}) {
+        auto c = make_mor_chain(seed, 9, /*has_seq=*/true, /*deletes=*/false);
+        RestoreDigestInput in;
+        in.rowsets = c.chain;
+        in.schema = c.schema;
+        in.keys_type = UNIQUE_KEYS;
+        in.enable_mow = false;
+        in.version = in.rowsets.back()->end_version();
+        in.tablet = c.tablet;
+        RestoreDigestDecomposed dec;
+        Status st = decompose_restore_digest(in, kPrefixTabletId, &dec);
+        EXPECT_TRUE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find("sequence")) << st;
     }
 }
 
@@ -4103,7 +4152,7 @@ TEST_F(RestoreDigestMorPrefixTest, OldFilesStillParse) {
     EXPECT_TRUE(RestoreDigestDecomposed::parse(bad, sha(bad), kPrefixTabletId, &out)
                         .is<ErrorCode::RESTORE_MANIFEST_MISMATCH>());
     // a MoR file damaged in the whole digest section
-    auto c = make_mor_chain(252, 5, true, false);
+    auto c = make_mor_chain(211, 9, false, false);
     auto dec = decompose_mor(c);
     content = dec.serialize();
     EXPECT_TRUE(

@@ -75,8 +75,14 @@ class StorageEngine;
 //     column. Two digests are comparable only if algo_version and schema_sig are equal.
 //
 // Hidden columns: the delete sign is only used to filter rows (MoR, and every model at algo_version
-// 1), the sequence column takes part in the digest, version / commit TSO / skip bitmap / row store
-// columns are excluded.
+// 1), version / commit TSO / skip bitmap / row store columns are excluded.
+//
+// A unique table with a sequence column is not supported, MoW and MoR alike: the version of a row
+// does not decide the merge there, so a row which is not in the digest can still win against a row
+// which is written later. MoW: the rows the delete bitmap marks decide the result of a later write.
+// MoR: the delete sign rows and the overwritten rows decide the result of an appended increment,
+// and a base compaction drops the delete sign rows, so the local base and the base of the backup
+// can differ in them.
 //
 // algo_version = 2 (Unique MoW without a sequence column only, see algo_version_for()): the digest
 // is the set of the physical rows the delete bitmap snapshot at V leaves, delete sign rows included,
@@ -97,9 +103,8 @@ class StorageEngine;
 //     delete-sign rows, minus delete predicates. No merge is needed.
 //   * Unique MoW (algo_version 2): the rows the delete bitmap snapshot at V leaves, delete-sign rows
 //     included. No merge is needed.
-//   * Unique MoR: rows are merged across rowsets by key (highest version wins, sequence column
-//     first when the table has one) by the same BlockReader the checksum task uses, then
-//     delete-sign rows are dropped.
+//   * Unique MoR: rows are merged across rowsets by key (highest version wins) by the same
+//     BlockReader the checksum task uses, then delete-sign rows are dropped.
 struct RestoreDigest {
     // Duplicate and unique MoR (and the default of the structs below).
     static constexpr uint32_t kAlgoVersion = 1;

@@ -238,7 +238,7 @@ Status build_plan(const TabletSchema& schema, KeysType keys_type, bool enable_mo
     if (keys_type == DUP_KEYS) {
         // supported
     } else if (keys_type == UNIQUE_KEYS) {
-        // MoW and MoR are both supported
+        // MoW and MoR are both supported, but not with a sequence column (see below)
     } else {
         return Status::NotSupported("restore digest: keys type {} is not supported",
                                     static_cast<int>(keys_type));
@@ -248,13 +248,22 @@ Status build_plan(const TabletSchema& schema, KeysType keys_type, bool enable_mo
     }
 
     plan->algo_version = RestoreDigest::algo_version_for(keys_type, enable_mow);
-    if (plan->algo_version >= RestoreDigest::kAlgoVersionMow &&
+    if (keys_type == UNIQUE_KEYS &&
         (schema.has_sequence_col() || schema.field_index(SEQUENCE_COL) >= 0)) {
-        // A row the delete bitmap marks still decides the result of a later write when it has a
-        // larger sequence value than the new row (the segment lookup returns KEY_ALREADY_EXISTS
-        // before the bitmap is looked at), and that row is not in the digest.
+        // With a sequence column the version of a row does not decide the merge any more: a row
+        // which is not in the digest can win against a row which is written later. Without one
+        // the newer version wins.
+        //   MoW: a row the delete bitmap marks still decides the result of a later write when it
+        //        has a larger sequence value than the new row (the segment lookup returns
+        //        KEY_ALREADY_EXISTS before the bitmap is looked at).
+        //   MoR: the merge keeps the row of the largest sequence value. A base compaction drops
+        //        the delete sign rows with the rows below them, and the increment of an
+        //        incremental restore is appended to the local base, which may be compacted in
+        //        another way than the base of the backup. A row of the increment with a smaller
+        //        sequence value then wins where it loses in the backup: a deleted key comes back.
         return Status::NotSupported(
-                "restore digest: unique merge on write with a sequence column is not supported");
+                "restore digest: unique merge on {} with a sequence column is not supported",
+                enable_mow ? "write" : "read");
     }
 
     SHA256Digest sig;
@@ -682,8 +691,9 @@ Status run_direct_task(const RestoreDigestInput& input, const ColumnPlan& plan,
 }
 
 // Unique MoR: the rows of all rowsets are merged by key with the reader the checksum task uses
-// (highest version wins, sequence column first, delete sign rows dropped after the merge, delete
-// conditions applied), then hashed. Single threaded: the merge needs all rowsets at once.
+// (highest version wins, delete sign rows dropped after the merge, delete conditions applied),
+// then hashed. Single threaded: the merge needs all rowsets at once. A table with a sequence
+// column does not get here, build_plan() does not support it.
 Status run_mor(const RestoreDigestInput& input, const ColumnPlan& plan, RestoreDigest* acc) {
     if (input.tablet == nullptr) {
         return Status::InvalidArgument("restore digest: unique MoR needs the tablet");
