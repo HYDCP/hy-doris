@@ -156,6 +156,10 @@ public class ExternalMetaCacheMgr {
         return scheduleExecutor;
     }
 
+    public HiveMetaStoreCache getMetaStoreCacheIfPresent(long catalogId) {
+        return cacheMap.get(catalogId);
+    }
+
     public HiveMetaStoreCache getMetaStoreCache(HMSExternalCatalog catalog) {
         HiveMetaStoreCache cache = cacheMap.get(catalog.getId());
         if (cache == null) {

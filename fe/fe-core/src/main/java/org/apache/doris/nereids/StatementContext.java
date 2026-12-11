@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
@@ -140,9 +141,9 @@ public class StatementContext implements Closeable {
     private boolean hasUnknownColStats = false;
 
     private final IdGenerator<ExprId> exprIdGenerator;
-    private final IdGenerator<ObjectId> objectIdGenerator = ObjectId.createGenerator();
-    private final IdGenerator<RelationId> relationIdGenerator = RelationId.createGenerator();
-    private final IdGenerator<CTEId> cteIdGenerator = CTEId.createGenerator();
+    private final IdGenerator<ObjectId> objectIdGenerator;
+    private final IdGenerator<RelationId> relationIdGenerator;
+    private final IdGenerator<CTEId> cteIdGenerator;
     private final IdGenerator<TableId> talbeIdGenerator = TableId.createGenerator();
 
     private final Map<CTEId, Set<LogicalCTEConsumer>> cteIdToConsumers = new HashMap<>();
@@ -153,7 +154,7 @@ public class StatementContext implements Closeable {
     private final Map<CTEId, LogicalPlan> rewrittenCteProducer = new HashMap<>();
     private final Map<CTEId, LogicalPlan> rewrittenCteConsumer = new HashMap<>();
     private final Set<String> viewDdlSqlSet = Sets.newHashSet();
-    private final SqlCacheContext sqlCacheContext;
+    private SqlCacheContext sqlCacheContext;
 
     // generate for next id for prepared statement's placeholders, which is connection level
     private final IdGenerator<PlaceholderId> placeHolderIdGenerator = PlaceholderId.createGenerator();
@@ -260,19 +261,131 @@ public class StatementContext implements Closeable {
      * StatementContext
      */
     public StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId) {
+        this(connectContext, originStatement, initialId, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            StatementContext original) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
-        exprIdGenerator = ExprId.createGenerator(initialId);
-        if (connectContext != null && connectContext.getSessionVariable() != null
-                && CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
-            // cannot set the queryId here because the queryId for the current query is set in the subsequent steps.
-            this.sqlCacheContext = new SqlCacheContext(
-                    connectContext.getCurrentUserIdentity());
-            if (originStatement != null) {
-                this.sqlCacheContext.setOriginSql(originStatement.originStmt);
+        exprIdGenerator = original == null ? ExprId.createGenerator(initialId) : original.exprIdGenerator;
+        objectIdGenerator = original == null ? ObjectId.createGenerator() : original.objectIdGenerator;
+        relationIdGenerator = original == null ? RelationId.createGenerator() : original.relationIdGenerator;
+        cteIdGenerator = original == null ? CTEId.createGenerator() : original.cteIdGenerator;
+        sqlCacheContext = createSqlCacheContext();
+    }
+
+    private SqlCacheContext createSqlCacheContext() {
+        if (connectContext == null || connectContext.getSessionVariable() == null
+                || !CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
+            return null;
+        }
+        SqlCacheContext cacheContext = new SqlCacheContext(connectContext.getCurrentUserIdentity());
+        if (originStatement != null) {
+            cacheContext.setOriginSql(originStatement.originStmt);
+        }
+        return cacheContext;
+    }
+
+    StatementContext newExternalSplitPreview() {
+        StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
+        preview.snapshots.putAll(snapshots);
+        preview.parsedStatement = parsedStatement;
+        return preview;
+    }
+
+    <T> T collectExternalSplitRequests(Supplier<T> collect) {
+        try {
+            return collect.get();
+        } finally {
+            releasePlannerResources();
+        }
+    }
+
+    void clearCollectedTables() {
+        tables.clear();
+        insertTargetTables.clear();
+        mtmvRelatedTables.clear();
+        candidateMTMVs.clear();
+        viewInfos.clear();
+        externalTablePreloadInfos.clear();
+        insertTargetSchema.clear();
+    }
+
+    /**
+     * Reset the discarded planning attempt on the statement context shared by the planner and executor.
+     * Keep the parsed inputs, ID generators, timeout and pinned snapshots for unchanged bindings.
+     */
+    synchronized void resetForPlanRetry() {
+        clearCollectedTables();
+        externalMetadataPreloadResult = null;
+        cteIdToConsumers.clear();
+        cteIdToOutputIds.clear();
+        consumerIdToFilters.clear();
+        cteIdToConsumerGroup.clear();
+        rewrittenCteProducer.clear();
+        rewrittenCteConsumer.clear();
+        joinCount = 0;
+        maxNAryInnerJoin = 0;
+        isDpHyp = false;
+        hasNondeterministic = false;
+        hasUnknownColStats = false;
+        disableJoinReorderReason = null;
+        joinFilters.clear();
+        hints.clear();
+        hintForcePreAggOn = false;
+        keySlots.clear();
+        tableIdMapping.clear();
+        relationIdToStatisticsMap.clear();
+        tableUsedPartitionNameMap.clear();
+        mvCanRewritePartitionsMap.clear();
+        viewDdlSqlSet.clear();
+        isShortCircuitQuery = false;
+        shortCircuitQueryContext = null;
+        privChecked = false;
+        contextCacheMap.clear();
+        disableRules = null;
+        materializedViewStopwatch.reset();
+        materializedViewRewriteDuration = 0L;
+        SqlCacheContext newCacheContext = createSqlCacheContext();
+        if (newCacheContext != null && sqlCacheContext != null) {
+            // Cache lookup before planning may already have selected a variable-aware cache key.
+            newCacheContext.setCacheKeyType(sqlCacheContext.getCacheKeyType());
+        }
+        sqlCacheContext = newCacheContext;
+    }
+
+    void discardSnapshotsForReplacedTables(Map<List<String>, TableIf> previousBindings) {
+        // Snapshot keys are name-based; retain the statement's snapshot only for the same table object.
+        previousBindings.forEach((name, table) -> {
+            if (table instanceof MvccTable && table != tables.get(name)) {
+                snapshots.remove(new MvccTableInfo(table));
             }
-        } else {
-            this.sqlCacheContext = null;
+        });
+    }
+
+    void verifyCollectedOlapBindings() {
+        verifyOlapBindings(tables);
+        verifyOlapBindings(insertTargetTables);
+        verifyOlapBindings(mtmvRelatedTables);
+    }
+
+    private void verifyOlapBindings(Map<List<String>, TableIf> bindings) {
+        for (Map.Entry<List<String>, TableIf> binding : bindings.entrySet()) {
+            if (binding.getValue() instanceof OlapTable) {
+                List<String> name = binding.getKey();
+                TableIf current;
+                try {
+                    current = RelationUtil.getTable(name, connectContext.getEnv());
+                } catch (AnalysisException e) {
+                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                            "OLAP table disappeared during split planning: " + String.join(".", name));
+                }
+                if (current != binding.getValue()) {
+                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                            "OLAP table changed during split planning: " + String.join(".", name));
+                }
+            }
         }
     }
 

@@ -337,7 +337,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             splitAssignment = new SplitAssignment(
                     ConnectContext.get().queryId(),
                     backendPolicy, this, this::splitToScanRange, locationProperties, pathPartitionKeys);
-            splitAssignment.init();
+            initializeSplitAssignment(splitAssignment);
             if (executor != null) {
                 executor.getSummaryProfile().setGetSplitsFinishTime();
             }
@@ -593,12 +593,19 @@ public abstract class FileQueryScanNode extends FileScanNode {
     @Override
     public void stop() {
         if (splitAssignment != null) {
-            splitAssignment.stop();
-            SplitSourceManager manager = Env.getCurrentEnv().getSplitSourceManager();
-            for (Long sourceId : splitAssignment.getSources()) {
-                manager.removeSplitSource(sourceId);
+            try {
+                splitAssignment.stop();
+            } finally {
+                SplitSourceManager manager = Env.getCurrentEnv().getSplitSourceManager();
+                for (Long sourceId : splitAssignment.getSources()) {
+                    manager.removeSplitSource(sourceId);
+                }
             }
         }
+    }
+
+    protected void initializeSplitAssignment(SplitAssignment assignment) throws UserException {
+        assignment.init();
     }
 
     public void setQueryTableSnapshot(TableSnapshot tableSnapshot) {

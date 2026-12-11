@@ -352,6 +352,24 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_NEREIDS_PLANNER = "enable_nereids_planner";
     public static final String ENABLE_PRELOAD_EXTERNAL_METADATA = "enable_preload_external_metadata";
+    public static final String EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE = "external_scan_split_outside_lock_mode";
+
+    public enum ExternalScanSplitOutsideLockMode {
+        OFF, PAIMON, HIVE, ALL;
+
+        public boolean includesPaimon() {
+            return this == PAIMON || this == ALL;
+        }
+
+        public boolean includesHive() {
+            return this == HIVE || this == ALL;
+        }
+
+        static ExternalScanSplitOutsideLockMode parse(String value) {
+            return valueOf(value.trim().toUpperCase(Locale.ROOT));
+        }
+    }
+
     public static final String ENABLE_NEREIDS_DISTRIBUTE_PLANNER = "enable_nereids_distribute_planner";
     public static final String DISABLE_NEREIDS_RULES = "disable_nereids_rules";
     public static final String ENABLE_NEREIDS_RULES = "enable_nereids_rules";
@@ -1543,6 +1561,13 @@ public class SessionVariable implements Serializable, Writable {
                         + "plan-time read locks are acquired"
             })
     private boolean enablePreloadExternalMetadata = false;
+
+    @VariableMgr.VarAttr(name = EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL,
+            checker = "checkExternalScanSplitOutsideLockMode", options = {"OFF", "PAIMON", "HIVE", "ALL"},
+            description = {"混合查询的锁外外表分片模式，需要启用外表元数据预加载",
+                    "External scan split planning outside OLAP read locks; requires external metadata preload"})
+    private String externalScanSplitOutsideLockMode = "OFF";
 
     @VariableMgr.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)
     private String disableNereidsRules = "";
@@ -3997,6 +4022,18 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setEnableNereidsDistributePlanner(boolean enableNereidsDistributePlanner) {
         this.enableNereidsDistributePlanner = enableNereidsDistributePlanner;
+    }
+
+    public ExternalScanSplitOutsideLockMode getExternalScanSplitOutsideLockMode() {
+        return ExternalScanSplitOutsideLockMode.parse(externalScanSplitOutsideLockMode);
+    }
+
+    public void checkExternalScanSplitOutsideLockMode(String value) {
+        try {
+            ExternalScanSplitOutsideLockMode.parse(value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Expected OFF, PAIMON, HIVE, or ALL", e);
+        }
     }
 
     public boolean isEnablePreloadExternalMetadata() {

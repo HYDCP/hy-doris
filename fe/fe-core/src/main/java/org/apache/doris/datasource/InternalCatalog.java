@@ -987,11 +987,34 @@ public class InternalCatalog implements CatalogIf<Database> {
             return;
         }
         try {
+            dropTableWithoutCheckUnderDbLock(db, table, isView, forceDrop);
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
+    private void dropTableWithoutCheckUnderDbLock(Database db, Table table, boolean isView, boolean forceDrop)
+            throws DdlException {
+        try {
             LOG.info("drop table {} without check, force: {}", table.getQualifiedName(), forceDrop);
             dropTableInternal(db, table, isView, forceDrop, null, null);
         } catch (Exception e) {
             LOG.warn("drop table without check", e);
             throw e;
+        }
+    }
+
+    /** Drop the table created by this CTAS, even if its original name now names another table. */
+    public void rollbackCreatedOlapTable(long dbId, long tableId) throws DdlException {
+        Database db = getDbNullable(dbId);
+        if (db == null || !db.writeLockIfExist()) {
+            return;
+        }
+        try {
+            Table table = db.getTableNullable(tableId);
+            if (table != null) {
+                dropTableWithoutCheckUnderDbLock(db, table, false, true);
+            }
         } finally {
             db.writeUnlock();
         }
@@ -3389,6 +3412,9 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         }
 
+        if (!tableHasExist) {
+            stmt.setCreatedOlapTable(db.getId(), olapTable.getId());
+        }
         return tableHasExist;
     }
 

@@ -176,20 +176,27 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
         try {
             if (!FeConstants.runningUnitTest) {
-                new InsertIntoTableCommand(query, Optional.empty(), Optional.empty(),
-                        Optional.empty(), true, Optional.empty()).run(ctx, executor);
+                InsertIntoTableCommand insert = new InsertIntoTableCommand(query, Optional.empty(),
+                        Optional.empty(), Optional.empty(), true, Optional.empty());
+                insert.setCtasTargetTableId(createTableStmt.getCreatedOlapTableId());
+                insert.run(ctx, executor);
             }
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx);
+                handleFallbackFailedCtas(ctx, createTableStmt);
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx);
+            handleFallbackFailedCtas(ctx, createTableStmt);
             throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
         }
     }
 
-    void handleFallbackFailedCtas(ConnectContext ctx) {
+    void handleFallbackFailedCtas(ConnectContext ctx, CreateTableStmt createTableStmt) {
         try {
+            if (createTableStmt.getCreatedOlapTableId() != 0) {
+                Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(
+                        createTableStmt.getCreatedOlapTableDbId(), createTableStmt.getCreatedOlapTableId());
+                return;
+            }
             Env.getCurrentEnv().dropTable(new DropTableStmt(false, false,
                     new TableName(createTableInfo.getCtlName(),
                             createTableInfo.getDbName(), createTableInfo.getTableName()), true));

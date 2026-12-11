@@ -103,6 +103,18 @@ public class SplitAssignment {
         }
     }
 
+    /** The first split (or end-of-stream) is already known; no planning-thread wait is needed. */
+    public void initPrepared(Split sample) throws UserException {
+        if (sample == null) {
+            finishSchedule();
+            return;
+        }
+        synchronized (assignLock) {
+            sampleSplit = sample;
+        }
+        splitGenerator.startSplit(backendPolicy.numBackends());
+    }
+
     public boolean needMoreSplit() {
         return !scheduleFinished.get() && !isStopped.get() && exception == null;
     }

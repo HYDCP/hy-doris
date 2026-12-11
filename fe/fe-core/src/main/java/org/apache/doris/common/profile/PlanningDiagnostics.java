@@ -64,7 +64,7 @@ public final class PlanningDiagnostics {
     public enum Phase {
         PREPROCESS, COLLECT_TABLES, PRELOAD_METADATA, WAIT_CHANGE_VISIBLE, LOCK_TABLES,
         ANALYZE, REWRITE, PRE_REWRITE_MV, OPTIMIZE, CHOOSE_PLAN, POST_PROCESS,
-        TRANSLATE, DISTRIBUTE, RELEASE_RESOURCES;
+        EXTERNAL_SPLIT_PREVIEW, PREPARE_EXTERNAL_SPLITS, TRANSLATE, DISTRIBUTE, RELEASE_RESOURCES;
 
         private final String key = name().toLowerCase(Locale.ROOT);
 
@@ -167,7 +167,7 @@ public final class PlanningDiagnostics {
 
     public static <T> T phase(ConnectContext context, Phase phase, Supplier<T> action) {
         PlanningDiagnostics diagnostics = current(context);
-        return diagnostics == null ? action.get() : diagnostics.measure(phase, "", "", -1, action);
+        return diagnostics == null ? action.get() : diagnostics.measure(phase, "", "", -1, null, action::get);
     }
 
     /** A negative operation budget means that timeout handling belongs to the connector. */
@@ -185,7 +185,7 @@ public final class PlanningDiagnostics {
         }
         Step step = diagnostics.current;
         return diagnostics.measure(step == null ? Phase.PREPROCESS : step.phase,
-                operation, target.get(), budgetMs, action);
+                operation, target.get(), budgetMs, null, action::get);
     }
 
     /** Cache an immutable target name within this pass, without changing the observed operation. */
@@ -198,7 +198,63 @@ public final class PlanningDiagnostics {
         String name = diagnostics.targets.computeIfAbsent(targetKey, key -> target.get());
         Step step = diagnostics.current;
         return diagnostics.measure(step == null ? Phase.PREPROCESS : step.phase,
-                operation, name, budgetMs, action);
+                operation, name, budgetMs, null, action::get);
+    }
+
+    @FunctionalInterface
+    public interface ScanAction<T, E extends Exception> {
+        T run() throws E;
+    }
+
+    public static <T, E extends Exception> T scanOperation(ConnectContext context, String operation,
+            Supplier<String> target, String path, ScanAction<T, E> action) throws E {
+        PlanningDiagnostics diagnostics = current(context);
+        if (diagnostics == null) {
+            return action.run();
+        }
+        Step step = diagnostics.current;
+        boolean hasReadLocks = diagnostics.heldLocks.count > 0;
+        for (PlanningDiagnostics outer = diagnostics.parent; !hasReadLocks && outer != null; outer = outer.parent) {
+            hasReadLocks = outer.heldLocks.count > 0;
+        }
+        String actualPath = "in_lock".equals(path) && !hasReadLocks ? "inline" : path;
+        return diagnostics.measure(step == null ? Phase.PREPROCESS : step.phase,
+                operation, target.get(), -1, actualPath, action);
+    }
+
+    /** Capture only immutable attribution and the thread-safe profile for split workers. */
+    public static ScanWorkerProfile captureScanWorkerProfile(ConnectContext context, String target) {
+        PlanningDiagnostics diagnostics = current(context);
+        return new ScanWorkerProfile(diagnostics == null ? null : diagnostics.summary,
+                diagnostics == null ? 0 : diagnostics.passId, bounded(target));
+    }
+
+    public static final class ScanWorkerProfile {
+        private final SummaryProfile summary;
+        private final long passId;
+        private final String target;
+
+        private ScanWorkerProfile(SummaryProfile summary, long passId, String target) {
+            this.summary = summary;
+            this.passId = passId;
+            this.target = target;
+        }
+
+        public <T, E extends Exception> T measure(String operation, String path, ScanAction<T, E> action) throws E {
+            if (summary == null) {
+                return action.run();
+            }
+            long start = System.nanoTime();
+            boolean success = false;
+            try {
+                T result = action.run();
+                success = true;
+                return result;
+            } finally {
+                summary.recordScanOperation(passId, operation, target, path,
+                        millis(System.nanoTime() - start), success);
+            }
+        }
     }
 
     public static PlanningDiagnostics current(ConnectContext context) {
@@ -217,17 +273,18 @@ public final class PlanningDiagnostics {
         }
     }
 
-    private <T> T measure(Phase phase, String operation, String target, long budgetMs, Supplier<T> action) {
+    private <T, E extends Exception> T measure(Phase phase, String operation, String target,
+            long budgetMs, String scanPath, ScanAction<T, E> action) throws E {
         Step previous = current;
         Step step = new Step(phase, operation, target, budgetMs, clock.getAsLong(),
-                operation.isEmpty() || previous == null ? -1 : previous.phaseStarted);
+                operation.isEmpty() || previous == null ? -1 : previous.phaseStarted, scanPath);
         current = step;
         boolean success = false;
         try {
-            T result = action.get();
+            T result = action.run();
             success = true;
             return result;
-        } catch (RuntimeException | Error failure) {
+        } catch (Exception | Error failure) {
             // Preserve the innermost failing step of this exception, not an earlier recovered MV failure.
             if (stepFailure != failure) {
                 stepFailure = failure;
@@ -243,6 +300,9 @@ public final class PlanningDiagnostics {
                 timing.failures += success ? 0 : 1;
             } else {
                 recordOperation(step, elapsed, success);
+                if (scanPath != null && summary != null) {
+                    summary.recordScanOperation(passId, operation, bounded(target), scanPath, millis(elapsed), success);
+                }
             }
             current = previous;
         }
@@ -277,7 +337,7 @@ public final class PlanningDiagnostics {
         public void close() {
             HeldLocks previous = heldLocks;
             heldLocks = new HeldLocks(previous.count - 1, previous.started, previous.oldestTable);
-            recordOperation(new Step(Phase.RELEASE_RESOURCES, "read_lock_hold", table, -1, acquired, -1),
+            recordOperation(new Step(Phase.RELEASE_RESOURCES, "read_lock_hold", table, -1, acquired, -1, null),
                     clock.getAsLong() - acquired, true);
         }
     }
@@ -528,14 +588,17 @@ public final class PlanningDiagnostics {
         private final long budgetMs;
         private final long started;
         private final long phaseStarted;
+        private final String scanPath;
 
-        private Step(Phase phase, String operation, String target, long budgetMs, long started, long phaseStarted) {
+        private Step(Phase phase, String operation, String target, long budgetMs, long started, long phaseStarted,
+                String scanPath) {
             this.phase = phase;
             this.operation = operation;
             this.target = target;
             this.budgetMs = budgetMs;
             this.started = started;
             this.phaseStarted = phaseStarted == -1 ? started : phaseStarted;
+            this.scanPath = scanPath;
         }
 
         private JsonObject toJson() {
@@ -544,6 +607,9 @@ public final class PlanningDiagnostics {
             json.addProperty("operation", operation);
             json.addProperty("target", bounded(target));
             json.addProperty("operation_timeout_ms", budgetMs);
+            if (scanPath != null) {
+                json.addProperty("path", scanPath);
+            }
             return json;
         }
     }

@@ -28,11 +28,14 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.common.profile.PlanningDiagnostics.ScanWorkerProfile;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.datasource.FileSplit;
 import org.apache.doris.datasource.FileSplitter;
+import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.datasource.TableFormatType;
 import org.apache.doris.datasource.hive.AcidInfo;
 import org.apache.doris.datasource.hive.AcidInfo.DeleteDeltaInfo;
@@ -78,6 +81,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -101,6 +105,86 @@ public class HiveScanNode extends FileQueryScanNode {
     private List<HivePartition> prunedPartitions;
     private final Semaphore splittersOnFlight = new Semaphore(NUM_SPLITTERS_ON_FLIGHT);
     private final AtomicInteger numSplitsPerPartition = new AtomicInteger(NUM_SPLITS_PER_PARTITION);
+
+    public static final class SplitRequest {
+        private final HMSExternalTable table;
+        private final HiveMetaStoreCache cache;
+        private final long generation;
+        private final List<String> partitionNames;
+        private final long totalPartitions;
+        private final String sample;
+        private final boolean countPushdown;
+        private final int backendCount;
+        private final int parallelism;
+        private final int batchThreshold;
+        private final long fileSplitSize;
+
+        private SplitRequest(HMSExternalTable table, HiveMetaStoreCache cache, long generation,
+                List<String> partitionNames, long totalPartitions, String sample, boolean countPushdown,
+                int backendCount, int parallelism, int batchThreshold, long fileSplitSize) {
+            this.table = table;
+            this.cache = cache;
+            this.generation = generation;
+            this.partitionNames = partitionNames;
+            this.totalPartitions = totalPartitions;
+            this.sample = sample;
+            this.countPushdown = countPushdown;
+            this.backendCount = backendCount;
+            this.parallelism = parallelism;
+            this.batchThreshold = batchThreshold;
+            this.fileSplitSize = fileSplitSize;
+        }
+
+        public boolean isCurrent() {
+            return generation >= 0 && cache.getScanGeneration() == generation
+                    && Env.getCurrentEnv().getExtMetaCacheMgr()
+                            .getMetaStoreCacheIfPresent(table.getCatalog().getId()) == cache;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof SplitRequest)) {
+                return false;
+            }
+            SplitRequest request = (SplitRequest) other;
+            return table == request.table && cache == request.cache && generation == request.generation
+                    && partitionNames.equals(request.partitionNames) && totalPartitions == request.totalPartitions
+                    && sample.equals(request.sample) && countPushdown == request.countPushdown
+                    && backendCount == request.backendCount && parallelism == request.parallelism
+                    && batchThreshold == request.batchThreshold && fileSplitSize == request.fileSplitSize;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(System.identityHashCode(table), System.identityHashCode(cache), generation,
+                    partitionNames, totalPartitions, sample, countPushdown, backendCount, parallelism,
+                    batchThreshold, fileSplitSize);
+        }
+    }
+
+    public static final class PreparedSplits implements AutoCloseable {
+        private final List<HivePartition> partitions;
+        private final long totalPartitions;
+        private final List<Split> splits;
+        private final HiveSplitBatch batch;
+
+        private PreparedSplits(List<HivePartition> partitions, long totalPartitions, List<Split> splits,
+                HiveSplitBatch batch) {
+            this.partitions = partitions;
+            this.totalPartitions = totalPartitions;
+            this.splits = splits;
+            this.batch = batch;
+        }
+
+        @Override
+        public void close() {
+            if (batch != null) {
+                batch.close();
+            }
+        }
+    }
+
+    private PreparedSplits preparedSplits;
 
     private boolean skipCheckingAcidVersionFile = false;
 
@@ -133,7 +217,124 @@ public class HiveScanNode extends FileQueryScanNode {
         }
     }
 
+    public SplitRequest splitRequest(HiveMetaStoreCache cache, long generation) {
+        // Partition names carry Hive's escaped partition values and are independent of planner IDs.
+        List<String> partitionNames = selectedPartitions == null ? Collections.emptyList()
+                : selectedPartitions.selectedPartitions.keySet().stream().sorted().collect(Collectors.toList());
+        long totalPartitions = selectedPartitions == null ? 0 : selectedPartitions.totalPartitionNum;
+        String sample = tableSample == null ? ""
+                : tableSample.getSampleValue() + "/" + tableSample.isPercent() + "/" + tableSample.getSeek();
+        return new SplitRequest(hmsTable, cache, generation, partitionNames, totalPartitions, sample,
+                getPushDownAggNoGroupingOp() == TPushAggOp.COUNT,
+                backendPolicy.numBackends(), sessionVariable.getParallelExecInstanceNum(),
+                sessionVariable.getNumPartitionsInBatchMode(), sessionVariable.getFileSplitSize());
+    }
+
+    public PreparedSplits prepareSplits(SplitRequest request, long firstSplitTimeoutMs) throws UserException {
+        List<HivePartition> partitions = measureSplit("hive_get_partition_details", "outside_lock",
+                this::loadPartitions);
+        String bindBrokerName = hmsTable.getCatalog().bindBrokerName();
+        if (isBatchScan(partitions, request.batchThreshold)) {
+            Executor executor = Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor();
+            ConnectContext context = ConnectContext.get();
+            ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(context, splitTarget());
+            HiveSplitBatch batch = new HiveSplitBatch(partitions, executor, NUM_SPLITTERS_ON_FLIGHT,
+                    partition -> splitFiles(request.cache, Collections.singletonList(partition),
+                            bindBrokerName, request.backendCount, "async", profile));
+            boolean prepared = false;
+            try {
+                measureSplit("hive_wait_first_split", "outside_lock", () -> {
+                    batch.prepare(firstSplitTimeoutMs, context::isKilled);
+                    return null;
+                });
+                prepared = true;
+                return new PreparedSplits(partitions, totalPartitionNum, null, batch);
+            } finally {
+                if (!prepared) {
+                    batch.close();
+                }
+            }
+        }
+        try {
+            List<Split> splits = splitFiles(request.cache, partitions, bindBrokerName,
+                    request.backendCount, "outside_lock", null);
+            return new PreparedSplits(partitions, totalPartitionNum, splits, null);
+        } catch (IOException e) {
+            throw new UserException("Failed to generate Hive splits", e);
+        }
+    }
+
+    public void usePreparedSplits(PreparedSplits prepared) {
+        preparedSplits = prepared;
+        partitionInit = true;
+        prunedPartitions = prepared.partitions;
+        totalPartitionNum = prepared.totalPartitions;
+        selectedPartitionNum = prunedPartitions.size();
+    }
+
+    @Override
+    public void finalizeForNereids() throws UserException {
+        try {
+            super.finalizeForNereids();
+        } finally {
+            // The scan ranges own the converted splits, and the assignment owns a running batch.
+            preparedSplits = null;
+        }
+    }
+
+    @Override
+    protected void initializeSplitAssignment(SplitAssignment assignment) throws UserException {
+        if (preparedSplits == null) {
+            measureSplit("hive_wait_first_split", "in_lock", () -> {
+                super.initializeSplitAssignment(assignment);
+                return null;
+            });
+            return;
+        }
+        HiveSplitBatch batch = preparedSplits.batch;
+        assignment.addCloseable(batch);
+        List<Split> first = batch.firstBatch();
+        if (first != null) {
+            numSplitsPerPartition.accumulateAndGet(first.size(), Math::max);
+        }
+        assignment.initPrepared(first == null ? null : first.get(0));
+    }
+
+    private void streamPreparedSplits(SplitAssignment assignment, HiveSplitBatch batch) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                List<Split> splits = batch.firstBatch();
+                while (splits != null && assignment.needMoreSplit()) {
+                    numSplitsPerPartition.accumulateAndGet(splits.size(), Math::max);
+                    assignment.addToQueue(splits);
+                    splits = assignment.needMoreSplit() ? batch.nextBatch() : null;
+                }
+            } catch (Exception e) {
+                if (assignment.needMoreSplit()) {
+                    assignment.setException(new UserException("Failed to stream prepared Hive splits", e));
+                }
+            } finally {
+                batch.close();
+                assignment.finishSchedule();
+            }
+        });
+    }
+
+    private <T, E extends Exception> T measureSplit(String operation, String path,
+            PlanningDiagnostics.ScanAction<T, E> action) throws E {
+        return PlanningDiagnostics.scanOperation(ConnectContext.get(), operation,
+                this::splitTarget, path, action);
+    }
+
+    private String splitTarget() {
+        return hmsTable.getNameWithFullQualifiers() + " [scan " + getId().asInt() + "]";
+    }
+
     protected List<HivePartition> getPartitions() throws AnalysisException {
+        return measureSplit("hive_get_partition_details", "in_lock", this::loadPartitions);
+    }
+
+    private List<HivePartition> loadPartitions() throws AnalysisException {
         List<HivePartition> resPartitions = Lists.newArrayList();
         HiveMetaStoreCache cache = Env.getCurrentEnv().getExtMetaCacheMgr()
                 .getMetaStoreCache((HMSExternalCatalog) hmsTable.getCatalog());
@@ -177,6 +378,9 @@ public class HiveScanNode extends FileQueryScanNode {
 
     @Override
     public List<Split> getSplits(int numBackends) throws UserException {
+        if (preparedSplits != null) {
+            return preparedSplits.splits;
+        }
         long start = System.currentTimeMillis();
         try {
             if (!partitionInit) {
@@ -186,8 +390,7 @@ public class HiveScanNode extends FileQueryScanNode {
             HiveMetaStoreCache cache = Env.getCurrentEnv().getExtMetaCacheMgr()
                     .getMetaStoreCache((HMSExternalCatalog) hmsTable.getCatalog());
             String bindBrokerName = hmsTable.getCatalog().bindBrokerName();
-            List<Split> allFiles = Lists.newArrayList();
-            getFileSplitByPartitions(cache, prunedPartitions, allFiles, bindBrokerName, numBackends);
+            List<Split> allFiles = splitFiles(cache, prunedPartitions, bindBrokerName, numBackends, "in_lock", null);
             if (ConnectContext.get().getExecutor() != null) {
                 ConnectContext.get().getExecutor().getSummaryProfile().setGetPartitionFilesFinishTime();
             }
@@ -207,6 +410,10 @@ public class HiveScanNode extends FileQueryScanNode {
 
     @Override
     public void startSplit(int numBackends) {
+        if (preparedSplits != null) {
+            streamPreparedSplits(splitAssignment, preparedSplits.batch);
+            return;
+        }
         if (prunedPartitions.isEmpty()) {
             splitAssignment.finishSchedule();
             return;
@@ -214,6 +421,7 @@ public class HiveScanNode extends FileQueryScanNode {
         HiveMetaStoreCache cache = Env.getCurrentEnv().getExtMetaCacheMgr()
                 .getMetaStoreCache((HMSExternalCatalog) hmsTable.getCatalog());
         Executor scheduleExecutor = Env.getCurrentEnv().getExtMetaCacheMgr().getScheduleExecutor();
+        ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(ConnectContext.get(), splitTarget());
         String bindBrokerName = hmsTable.getCatalog().bindBrokerName();
         AtomicInteger numFinishedPartitions = new AtomicInteger(0);
         CompletableFuture.runAsync(() -> {
@@ -225,9 +433,8 @@ public class HiveScanNode extends FileQueryScanNode {
                     splittersOnFlight.acquire();
                     CompletableFuture.runAsync(() -> {
                         try {
-                            List<Split> allFiles = Lists.newArrayList();
-                            getFileSplitByPartitions(
-                                    cache, Collections.singletonList(partition), allFiles, bindBrokerName, numBackends);
+                            List<Split> allFiles = splitFiles(cache, Collections.singletonList(partition),
+                                    bindBrokerName, numBackends, "async", profile);
                             if (allFiles.size() > numSplitsPerPartition.get()) {
                                 numSplitsPerPartition.set(allFiles.size());
                             }
@@ -260,6 +467,9 @@ public class HiveScanNode extends FileQueryScanNode {
 
     @Override
     public boolean isBatchMode() {
+        if (preparedSplits != null) {
+            return preparedSplits.batch != null;
+        }
         if (!partitionInit) {
             try {
                 prunedPartitions = getPartitions();
@@ -268,8 +478,11 @@ public class HiveScanNode extends FileQueryScanNode {
             }
             partitionInit = true;
         }
-        int numPartitions = sessionVariable.getNumPartitionsInBatchMode();
-        return numPartitions >= 0 && prunedPartitions.size() >= numPartitions;
+        return isBatchScan(prunedPartitions, sessionVariable.getNumPartitionsInBatchMode());
+    }
+
+    private static boolean isBatchScan(List<HivePartition> partitions, int threshold) {
+        return threshold >= 0 && partitions.size() >= threshold;
     }
 
     @Override
@@ -277,8 +490,26 @@ public class HiveScanNode extends FileQueryScanNode {
         return numSplitsPerPartition.get() * prunedPartitions.size();
     }
 
+    private List<Split> splitFiles(HiveMetaStoreCache cache, List<HivePartition> partitions, String bindBrokerName,
+            int numBackends, String path, ScanWorkerProfile profile) throws IOException, UserException {
+        PlanningDiagnostics.ScanAction<List<Split>, Exception> action = () -> {
+            List<Split> splits = new ArrayList<>();
+            getFileSplitByPartitions(cache, partitions, splits, bindBrokerName, numBackends, path, profile);
+            return splits;
+        };
+        try {
+            return profile == null ? measureSplit("hive_generate_splits", path, action)
+                    : profile.measure("hive_generate_splits", path, action);
+        } catch (IOException | UserException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new UserException("Failed to generate Hive splits", e);
+        }
+    }
+
     private void getFileSplitByPartitions(HiveMetaStoreCache cache, List<HivePartition> partitions,
-            List<Split> allFiles, String bindBrokerName, int numBackends) throws IOException, UserException {
+            List<Split> allFiles, String bindBrokerName, int numBackends, String path, ScanWorkerProfile profile)
+            throws IOException, UserException {
         List<FileCacheValue> fileCaches;
         if (hiveTransaction != null) {
             try {
@@ -293,7 +524,10 @@ public class HiveScanNode extends FileQueryScanNode {
             }
         } else {
             boolean withCache = Config.max_external_file_cache_num > 0;
-            fileCaches = cache.getFilesByPartitions(partitions, withCache, partitions.size() > 1);
+            PlanningDiagnostics.ScanAction<List<FileCacheValue>, RuntimeException> listFiles =
+                    () -> cache.getFilesByPartitions(partitions, withCache, partitions.size() > 1);
+            fileCaches = profile == null ? measureSplit("hive_list_files", path, listFiles)
+                    : profile.measure("hive_list_files", path, listFiles);
         }
         if (tableSample != null) {
             List<HiveMetaStoreCache.HiveFileStatus> hiveFileStatuses = selectFiles(fileCaches);

@@ -120,6 +120,31 @@ public class HiveMetaStoreCache {
     private volatile AtomicReference<LoadingCache<FileCacheKey, FileCacheValue>> fileCacheRef
             = new AtomicReference<>();
 
+    // Catalog-scoped fence for results prepared between two planning passes.
+    // Concurrent refreshes may overlap, so an odd/even counter alone is insufficient.
+    private final Object scanGenerationLock = new Object();
+    private long scanGeneration;
+    private int scanCacheUpdates;
+
+    public long getScanGeneration() {
+        synchronized (scanGenerationLock) {
+            return scanCacheUpdates == 0 ? scanGeneration : -1;
+        }
+    }
+
+    private void beginScanCacheUpdate() {
+        synchronized (scanGenerationLock) {
+            scanCacheUpdates++;
+        }
+    }
+
+    private void finishScanCacheUpdate() {
+        synchronized (scanGenerationLock) {
+            scanGeneration++;
+            scanCacheUpdates--;
+        }
+    }
+
     public HiveMetaStoreCache(HMSExternalCatalog catalog,
             ExecutorService refreshExecutor, ExecutorService fileListingExecutor) {
         this.catalog = catalog;
@@ -174,38 +199,43 @@ public class HiveMetaStoreCache {
      * generate a filecache and set to fileCacheRef
      */
     private void setNewFileCache() {
-        // init or refresh job conf
-        setJobConf();
-        // if the file.meta.cache.ttl-second is equal or greater than 0, the cache expired will be set to that value
-        int fileMetaCacheTtlSecond = NumberUtils.toInt(
-                (catalog.getProperties().get(HMSExternalCatalog.FILE_META_CACHE_TTL_SECOND)),
-                ExternalCatalog.CACHE_NO_TTL);
+        beginScanCacheUpdate();
+        try {
+            // init or refresh job conf
+            setJobConf();
+            // if the file.meta.cache.ttl-second is equal or greater than 0, the cache expired will be set to that value
+            int fileMetaCacheTtlSecond = NumberUtils.toInt(
+                    (catalog.getProperties().get(HMSExternalCatalog.FILE_META_CACHE_TTL_SECOND)),
+                    ExternalCatalog.CACHE_NO_TTL);
 
-        CacheFactory fileCacheFactory = new CacheFactory(
-                OptionalLong.of(fileMetaCacheTtlSecond >= ExternalCatalog.CACHE_TTL_DISABLE_CACHE
-                        ? fileMetaCacheTtlSecond : Config.external_cache_expire_time_seconds_after_access),
-                OptionalLong.of(Config.external_cache_refresh_time_minutes * 60L),
-                Config.max_external_file_cache_num,
-                true,
-                null);
+            CacheFactory fileCacheFactory = new CacheFactory(
+                    OptionalLong.of(fileMetaCacheTtlSecond >= ExternalCatalog.CACHE_TTL_DISABLE_CACHE
+                            ? fileMetaCacheTtlSecond : Config.external_cache_expire_time_seconds_after_access),
+                    OptionalLong.of(Config.external_cache_refresh_time_minutes * 60L),
+                    Config.max_external_file_cache_num,
+                    true,
+                    null);
 
-        CacheLoader<FileCacheKey, FileCacheValue> loader = new CacheBulkLoader<FileCacheKey, FileCacheValue>() {
-            @Override
-            protected ExecutorService getExecutor() {
-                return HiveMetaStoreCache.this.fileListingExecutor;
+            CacheLoader<FileCacheKey, FileCacheValue> loader = new CacheBulkLoader<FileCacheKey, FileCacheValue>() {
+                @Override
+                protected ExecutorService getExecutor() {
+                    return HiveMetaStoreCache.this.fileListingExecutor;
+                }
+
+                @Override
+                public FileCacheValue load(FileCacheKey key) {
+                    return loadFiles(key);
+                }
+            };
+
+            LoadingCache<FileCacheKey, FileCacheValue> oldFileCache = fileCacheRef.get();
+
+            fileCacheRef.set(fileCacheFactory.buildCache(loader, this.refreshExecutor));
+            if (Objects.nonNull(oldFileCache)) {
+                oldFileCache.invalidateAll();
             }
-
-            @Override
-            public FileCacheValue load(FileCacheKey key) {
-                return loadFiles(key);
-            }
-        };
-
-        LoadingCache<FileCacheKey, FileCacheValue> oldFileCache = fileCacheRef.get();
-
-        fileCacheRef.set(fileCacheFactory.buildCache(loader, this.refreshExecutor));
-        if (Objects.nonNull(oldFileCache)) {
-            oldFileCache.invalidateAll();
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
@@ -528,129 +558,160 @@ public class HiveMetaStoreCache {
     }
 
     public void invalidateTableCache(NameMapping nameMapping) {
-        partitionValuesCache.invalidate(new PartitionValueCacheKey(nameMapping, null));
-        partitionCache.asMap().keySet().forEach(k -> {
-            if (k.isSameTable(nameMapping.getLocalDbName(), nameMapping.getLocalTblName())) {
-                partitionCache.invalidate(k);
-            }
-        });
-        long id = Util.genIdByName(nameMapping.getLocalDbName(), nameMapping.getLocalTblName());
-        LoadingCache<FileCacheKey, FileCacheValue> fileCache = fileCacheRef.get();
-        fileCache.asMap().keySet().forEach(k -> {
-            if (k.isSameTable(id)) {
-                fileCache.invalidate(k);
-            }
-        });
+        beginScanCacheUpdate();
+        try {
+            partitionValuesCache.invalidate(new PartitionValueCacheKey(nameMapping, null));
+            partitionCache.asMap().keySet().forEach(k -> {
+                if (k.isSameTable(nameMapping.getLocalDbName(), nameMapping.getLocalTblName())) {
+                    partitionCache.invalidate(k);
+                }
+            });
+            long id = Util.genIdByName(nameMapping.getLocalDbName(), nameMapping.getLocalTblName());
+            LoadingCache<FileCacheKey, FileCacheValue> fileCache = fileCacheRef.get();
+            fileCache.asMap().keySet().forEach(k -> {
+                if (k.isSameTable(id)) {
+                    fileCache.invalidate(k);
+                }
+            });
+        } finally {
+            finishScanCacheUpdate();
+        }
     }
 
     public void invalidatePartitionCache(ExternalTable dorisTable, String partitionName) {
-        NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
-        long id = Util.genIdByName(nameMapping.getLocalDbName(), nameMapping.getLocalTblName());
-        PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, null);
-        HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
-        if (partitionValues != null) {
-            Long partitionId = partitionValues.partitionNameToIdMap.get(partitionName);
-            List<String> values = partitionValues.partitionValuesMap.get(partitionId);
-            PartitionCacheKey partKey = new PartitionCacheKey(nameMapping, values);
-            HivePartition partition = partitionCache.getIfPresent(partKey);
-            if (partition != null) {
-                fileCacheRef.get().invalidate(new FileCacheKey(id, partition.getPath(),
-                        null, partition.getPartitionValues()));
-                partitionCache.invalidate(partKey);
+        beginScanCacheUpdate();
+        try {
+            NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
+            long id = Util.genIdByName(nameMapping.getLocalDbName(), nameMapping.getLocalTblName());
+            PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, null);
+            HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
+            if (partitionValues != null) {
+                Long partitionId = partitionValues.partitionNameToIdMap.get(partitionName);
+                List<String> values = partitionValues.partitionValuesMap.get(partitionId);
+                PartitionCacheKey partKey = new PartitionCacheKey(nameMapping, values);
+                HivePartition partition = partitionCache.getIfPresent(partKey);
+                if (partition != null) {
+                    fileCacheRef.get().invalidate(new FileCacheKey(id, partition.getPath(),
+                            null, partition.getPartitionValues()));
+                    partitionCache.invalidate(partKey);
+                }
             }
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
     public void invalidateDbCache(String dbName) {
-        long start = System.currentTimeMillis();
-        Set<PartitionValueCacheKey> keys = partitionValuesCache.asMap().keySet();
-        for (PartitionValueCacheKey key : keys) {
-            if (key.nameMapping.getLocalDbName().equals(dbName)) {
-                invalidateTableCache(key.nameMapping);
+        beginScanCacheUpdate();
+        try {
+            long start = System.currentTimeMillis();
+            Set<PartitionValueCacheKey> keys = partitionValuesCache.asMap().keySet();
+            for (PartitionValueCacheKey key : keys) {
+                if (key.nameMapping.getLocalDbName().equals(dbName)) {
+                    invalidateTableCache(key.nameMapping);
+                }
             }
-        }
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("invalid db cache for {} in catalog {}, cache num: {}, cost: {} ms", dbName, catalog.getName(),
-                    keys.size(), (System.currentTimeMillis() - start));
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("invalid db cache for {} in catalog {}, cache num: {}, cost: {} ms",
+                        dbName, catalog.getName(), keys.size(), (System.currentTimeMillis() - start));
+            }
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
     public void invalidateAll() {
-        partitionValuesCache.invalidateAll();
-        partitionCache.invalidateAll();
-        fileCacheRef.get().invalidateAll();
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("invalid all meta cache in catalog {}", catalog.getName());
+        beginScanCacheUpdate();
+        try {
+            partitionValuesCache.invalidateAll();
+            partitionCache.invalidateAll();
+            fileCacheRef.get().invalidateAll();
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("invalid all meta cache in catalog {}", catalog.getName());
+            }
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
     // partition name format: nation=cn/city=beijing
     public void addPartitionsCache(NameMapping nameMapping, List<String> partitionNames,
             List<Type> partitionColumnTypes) {
-        PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, partitionColumnTypes);
-        HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
-        if (partitionValues == null) {
-            return;
-        }
-        HivePartitionValues copy = partitionValues.copy();
-        Map<Long, PartitionItem> idToPartitionItemBefore = copy.getIdToPartitionItem();
-        Map<String, Long> partitionNameToIdMapBefore = copy.getPartitionNameToIdMap();
-        Map<Long, PartitionItem> idToPartitionItem = new HashMap<>();
-        String localDbName = nameMapping.getLocalDbName();
-        String localTblName = nameMapping.getLocalTblName();
-        for (String partitionName : partitionNames) {
-            if (partitionNameToIdMapBefore.containsKey(partitionName)) {
-                LOG.info("addPartitionsCache partitionName:[{}] has exist in table:[{}]", partitionName, localTblName);
-                continue;
+        beginScanCacheUpdate();
+        try {
+            PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, partitionColumnTypes);
+            HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
+            if (partitionValues == null) {
+                return;
             }
-            long partitionId = Util.genIdByName(catalog.getName(), localDbName, localTblName, partitionName);
-            ListPartitionItem listPartitionItem = toListPartitionItem(partitionName, key.types);
-            idToPartitionItemBefore.put(partitionId, listPartitionItem);
-            idToPartitionItem.put(partitionId, listPartitionItem);
-            partitionNameToIdMapBefore.put(partitionName, partitionId);
-        }
-        Map<Long, List<String>> partitionValuesMapBefore = copy.getPartitionValuesMap();
-        Map<Long, List<String>> partitionValuesMap = ListPartitionPrunerV2.getPartitionValuesMap(idToPartitionItem);
-        partitionValuesMapBefore.putAll(partitionValuesMap);
-        // Rebuild sorted partition ranges after adding partitions
-        copy.rebuildSortedPartitionRanges();
-        HivePartitionValues partitionValuesCur = partitionValuesCache.getIfPresent(key);
-        if (partitionValuesCur == partitionValues) {
-            partitionValuesCache.put(key, copy);
+            HivePartitionValues copy = partitionValues.copy();
+            Map<Long, PartitionItem> idToPartitionItemBefore = copy.getIdToPartitionItem();
+            Map<String, Long> partitionNameToIdMapBefore = copy.getPartitionNameToIdMap();
+            Map<Long, PartitionItem> idToPartitionItem = new HashMap<>();
+            String localDbName = nameMapping.getLocalDbName();
+            String localTblName = nameMapping.getLocalTblName();
+            for (String partitionName : partitionNames) {
+                if (partitionNameToIdMapBefore.containsKey(partitionName)) {
+                    LOG.info("addPartitionsCache partitionName:[{}] has exist in table:[{}]",
+                            partitionName, localTblName);
+                    continue;
+                }
+                long partitionId = Util.genIdByName(catalog.getName(), localDbName, localTblName, partitionName);
+                ListPartitionItem listPartitionItem = toListPartitionItem(partitionName, key.types);
+                idToPartitionItemBefore.put(partitionId, listPartitionItem);
+                idToPartitionItem.put(partitionId, listPartitionItem);
+                partitionNameToIdMapBefore.put(partitionName, partitionId);
+            }
+            Map<Long, List<String>> partitionValuesMapBefore = copy.getPartitionValuesMap();
+            Map<Long, List<String>> partitionValuesMap = ListPartitionPrunerV2.getPartitionValuesMap(idToPartitionItem);
+            partitionValuesMapBefore.putAll(partitionValuesMap);
+            // Rebuild sorted partition ranges after adding partitions
+            copy.rebuildSortedPartitionRanges();
+            HivePartitionValues partitionValuesCur = partitionValuesCache.getIfPresent(key);
+            if (partitionValuesCur == partitionValues) {
+                partitionValuesCache.put(key, copy);
+            }
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
     public void dropPartitionsCache(ExternalTable dorisTable, List<String> partitionNames,
             boolean invalidPartitionCache) {
-        NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
-        PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, null);
-        HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
-        if (partitionValues == null) {
-            return;
-        }
-        HivePartitionValues copy = partitionValues.copy();
-        Map<String, Long> partitionNameToIdMapBefore = copy.getPartitionNameToIdMap();
-        Map<Long, PartitionItem> idToPartitionItemBefore = copy.getIdToPartitionItem();
-        Map<Long, List<String>> partitionValuesMap = copy.getPartitionValuesMap();
-        for (String partitionName : partitionNames) {
-            if (!partitionNameToIdMapBefore.containsKey(partitionName)) {
-                LOG.info("dropPartitionsCache partitionName:[{}] not exist in table:[{}]",
-                        partitionName, nameMapping.getFullLocalName());
-                continue;
+        beginScanCacheUpdate();
+        try {
+            NameMapping nameMapping = dorisTable.getOrBuildNameMapping();
+            PartitionValueCacheKey key = new PartitionValueCacheKey(nameMapping, null);
+            HivePartitionValues partitionValues = partitionValuesCache.getIfPresent(key);
+            if (partitionValues == null) {
+                return;
             }
-            Long partitionId = partitionNameToIdMapBefore.remove(partitionName);
-            idToPartitionItemBefore.remove(partitionId);
-            partitionValuesMap.remove(partitionId);
+            HivePartitionValues copy = partitionValues.copy();
+            Map<String, Long> partitionNameToIdMapBefore = copy.getPartitionNameToIdMap();
+            Map<Long, PartitionItem> idToPartitionItemBefore = copy.getIdToPartitionItem();
+            Map<Long, List<String>> partitionValuesMap = copy.getPartitionValuesMap();
+            for (String partitionName : partitionNames) {
+                if (!partitionNameToIdMapBefore.containsKey(partitionName)) {
+                    LOG.info("dropPartitionsCache partitionName:[{}] not exist in table:[{}]",
+                            partitionName, nameMapping.getFullLocalName());
+                    continue;
+                }
+                Long partitionId = partitionNameToIdMapBefore.remove(partitionName);
+                idToPartitionItemBefore.remove(partitionId);
+                partitionValuesMap.remove(partitionId);
 
-            if (invalidPartitionCache) {
-                invalidatePartitionCache(dorisTable, partitionName);
+                if (invalidPartitionCache) {
+                    invalidatePartitionCache(dorisTable, partitionName);
+                }
             }
-        }
-        // Rebuild sorted partition ranges after dropping partitions
-        copy.rebuildSortedPartitionRanges();
-        HivePartitionValues partitionValuesCur = partitionValuesCache.getIfPresent(key);
-        if (partitionValuesCur == partitionValues) {
-            partitionValuesCache.put(key, copy);
+            // Rebuild sorted partition ranges after dropping partitions
+            copy.rebuildSortedPartitionRanges();
+            HivePartitionValues partitionValuesCur = partitionValuesCache.getIfPresent(key);
+            if (partitionValuesCur == partitionValues) {
+                partitionValuesCache.put(key, copy);
+            }
+        } finally {
+            finishScanCacheUpdate();
         }
     }
 
