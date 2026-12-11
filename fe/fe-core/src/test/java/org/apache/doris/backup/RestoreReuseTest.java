@@ -24,13 +24,16 @@ import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
 import org.apache.doris.backup.RestoreReuseJudge.CheckLevel;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
@@ -44,9 +47,12 @@ import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.RestoreSource;
+import org.apache.doris.catalog.StructField;
+import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -3413,6 +3419,198 @@ public class RestoreReuseTest {
         backup.setIndexes(Lists.newArrayList(new Index(70001L, "idx_k1", Lists.newArrayList("k1"),
                 IndexType.INVERTED, parser, null)));
         Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+    }
+
+    private MaterializedIndexMeta baseMeta(OlapTable table) {
+        return table.getIndexMetaByIndexId(table.getBaseIndexId());
+    }
+
+    private static void setSchemaIds(MaterializedIndexMeta meta, int schemaVersion, int maxColUniqueId) {
+        meta.setSchemaVersion(schemaVersion);
+        meta.setMaxColUniqueId(maxColUniqueId);
+    }
+
+    private RestoreReuseJudge.Input chainInput(boolean incremental) {
+        return incremental ? incrementalInput(CheckLevel.FULL) : input(CheckLevel.FULL);
+    }
+
+    // the first reason of the digest chain, or of the incremental one
+    private static String firstRejectOfChain(RestoreReuseJudge.Input in, boolean incremental) {
+        return incremental ? RestoreReuseJudge.firstRejectIncremental(in) : RestoreReuseJudge.firstReject(in);
+    }
+
+    // The reason that an atomic restore rejects p1, by the digest chain or the incremental one, if the schema version
+    // and the max column unique id of the base index are the first two ids on the table being replaced, and the
+    // other two on the table of the backup. Null if p1 is a candidate.
+    private String rejectBySchemaIds(boolean incremental, int localVersion, int localMaxUniqueId, int backupVersion,
+            int backupMaxUniqueId) {
+        RestoreReuseJudge.Input in = chainInput(incremental);
+        OlapTable backup = atomicBackupOf(in);
+        setSchemaIds(baseMeta(tbl2), localVersion, localMaxUniqueId);
+        setSchemaIds(baseMeta(backup), backupVersion, backupMaxUniqueId);
+        return firstRejectOfChain(in, incremental);
+    }
+
+    // The rowsets of a kept tablet are the local ones, with the schema they were written with, and the table after the
+    // restore is the table of the backup, whose index meta the next schema change goes on from. So the schema version
+    // and the max column unique id of the local index must not be above those of the backup, see
+    // RestoreReuseJudge#firstSchemaDifference. Below and equal are kept: the equal ones are a table restored from its
+    // own backup, or the one that had the same columns added and dropped on both sides, in the same order (CCR).
+    @Test
+    public void testAtomicSchemaIdsOfTheLocalDataMustNotBeAheadOfTheBackup() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            // as the mocked tables have them
+            Assertions.assertNull(rejectBySchemaIds(incremental, 0, -1, 0, -1));
+            // the same after the same add and drop of a column on both sides
+            Assertions.assertNull(rejectBySchemaIds(incremental, 2, 8, 2, 8));
+            // the local one is behind (the backup went through more schema changes): kept
+            Assertions.assertNull(rejectBySchemaIds(incremental, 1, 8, 3, 8));
+            Assertions.assertNull(rejectBySchemaIds(incremental, 2, 7, 2, 9));
+            Assertions.assertNull(rejectBySchemaIds(incremental, 1, 7, 3, 9));
+            // the local schema version is ahead, which the compaction of a rowset of it with the later ones would
+            // take the schema of
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 2, 8, 0, 8));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 3, 7, 2, 9));
+            // the local max column unique id is ahead: a new column of the table of the backup may get the id of a
+            // column that the local files still have
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    rejectBySchemaIds(incremental, 2, 9, 2, 8));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    rejectBySchemaIds(incremental, 1, 8, 3, 7));
+            // both: the first of them is the reason
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 4, 9, 2, 8));
+        }
+    }
+
+    // Each index has its own schema version and max column unique id.
+    @Test
+    public void testAtomicSchemaIdsAreComparedForEveryIndex() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            MaterializedIndexMeta localRollup = tbl2.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID);
+            MaterializedIndexMeta backupRollup = backup.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID);
+            // the base index is ahead of the backup, the rollup index is not
+            setSchemaIds(baseMeta(tbl2), 2, 2);
+            setSchemaIds(baseMeta(backup), 1, 1);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, firstRejectOfChain(in, incremental));
+            // the base index is the same, the rollup index is ahead
+            setSchemaIds(baseMeta(backup), 2, 2);
+            setSchemaIds(localRollup, 5, 3);
+            setSchemaIds(backupRollup, 4, 3);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, firstRejectOfChain(in, incremental));
+            setSchemaIds(backupRollup, 5, 2);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+            // the rollup index is the same or behind
+            setSchemaIds(backupRollup, 5, 3);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            setSchemaIds(backupRollup, 6, 4);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+        }
+    }
+
+    // The files name a column by its unique id: a column with another one on the table of the backup is read as the
+    // default value, though the digest of the local data is that of the backup. The digest chain has no comparison of
+    // the columns (the token chain has one, see testTokenNeedsTheSameStructure).
+    @Test
+    public void testAtomicColumnUniqueIdsMustBeTheSame() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            // a column of the base index
+            backup.getBaseSchema().get(2).setUniqueId(12345);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+            backup.getBaseSchema().get(2).setUniqueId(tbl2.getBaseSchema().get(2).getUniqueId());
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            // a column of the rollup index
+            backup.getSchemaByIndexId(CatalogMocker.TEST_ROLLUP_ID, true).get(1).setUniqueId(777);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+        }
+    }
+
+    // The job: the table being replaced is ahead of the backup in the schema ids after the table of the backup was
+    // copied, so no partition is a candidate, the reason is counted, and the snapshots are the usual ones.
+    @Test
+    public void testAtomicPartitionsAheadOfTheBackupInSchemaIdsAreNotCandidates() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = newAtomicJob(selfBackupJobInfo(), "full");
+        // a column is added and dropped on the table being replaced
+        setSchemaIds(baseMeta(tbl2), 2, 8);
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertNotNull(result);
+        Assertions.assertEquals(2L, (long) result.getRejected().get(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        Assertions.assertTrue(result.getDecisions().isEmpty());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(digestTasks(submitted).isEmpty());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertFalse(snapshots.isEmpty());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertFalse(task.isRestoreLocalSource());
+            Assertions.assertFalse(task.isRestoreIncremental());
+        }
+    }
+
+    // A non-atomic restore keeps the index meta of the local table, which the local rowsets were written under, and
+    // does not compare the schema ids: they can not be ahead of it.
+    @Test
+    public void testNonAtomicRestoreDoesNotCompareTheSchemaIds() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        in.backupOlapTable = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        setSchemaIds(baseMeta(tbl2), 5, 9);
+        setSchemaIds(baseMeta(in.backupOlapTable), 0, 0);
+        in.backupOlapTable.getBaseSchema().get(0).setUniqueId(12345);
+        // they would be a reason, if they were compared
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                RestoreReuseJudge.firstSchemaDifference(in));
+        Assertions.assertNull(RestoreReuseJudge.checkTabletMeta(in));
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+    }
+
+    // The unique id of a sub column is part of the schema of the files. The FE gives none to them (they are all -1),
+    // so it never differs today, but sameColumn compares them, for the elements of an array, the key and the value of a
+    // map, the fields of a struct, at any depth.
+    @Test
+    public void testSameColumnComparesTheUniqueIdsOfTheSubColumns() {
+        Type nested = new ArrayType(Type.INT, true);
+        Type[] types = new Type[] {
+                new ArrayType(Type.INT, true),
+                new MapType(Type.INT, nested, true, true),
+                new StructType(new StructField("f1", Type.INT, null, true), new StructField("f2", nested, null, true))
+        };
+        for (Type type : types) {
+            Column local = new Column("c", type, true);
+            Column backup = new Column("c", type, true);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            // the column itself
+            backup.setUniqueId(3);
+            Assertions.assertFalse(RestoreReuseJudge.sameColumn(local, backup));
+            local.setUniqueId(3);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            // each sub column, and the sub columns of them
+            assertSubColumnUniqueIds(local, backup, local.getChildren(), backup.getChildren());
+        }
+    }
+
+    private static void assertSubColumnUniqueIds(Column local, Column backup, List<Column> localSubs,
+            List<Column> backupSubs) {
+        for (int i = 0; i < localSubs.size(); i++) {
+            backupSubs.get(i).setUniqueId(7);
+            Assertions.assertFalse(RestoreReuseJudge.sameColumn(local, backup));
+            localSubs.get(i).setUniqueId(7);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            assertSubColumnUniqueIds(local, backup, localSubs.get(i).getChildren(), backupSubs.get(i).getChildren());
+        }
     }
 
     @Test

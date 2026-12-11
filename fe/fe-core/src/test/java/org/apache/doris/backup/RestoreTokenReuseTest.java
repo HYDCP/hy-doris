@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
@@ -948,6 +949,94 @@ public class RestoreTokenReuseTest {
         assertTabletMeta("TABLET_META_ROW_STORE", table -> table.setRowStoreColumns(Lists.newArrayList("k1", "k2")));
         assertTabletMeta("TABLET_META_SORT_INFO",
                 table -> table.setDataSortInfo(new DataSortInfo(TSortType.ZORDER, 3)));
+    }
+
+    private static MaterializedIndexMeta baseMeta(OlapTable table) {
+        return table.getIndexMetaByIndexId(table.getBaseIndexId());
+    }
+
+    // The reason that p1 of an atomic restore is not kept by its token, if the schema version and the max column
+    // unique id of the base index are the first two ids on the table being replaced, and the other two on the table of
+    // the backup (a copy of it). Null if it is kept.
+    private String atomicSchemaIds(int localVersion, int localMaxUniqueId, int backupVersion, int backupMaxUniqueId)
+            throws Exception {
+        baseMeta(tbl2).setSchemaVersion(localVersion);
+        baseMeta(tbl2).setMaxColUniqueId(localMaxUniqueId);
+        return atomicTabletMeta(table -> {
+            baseMeta(table).setSchemaVersion(backupVersion);
+            baseMeta(table).setMaxColUniqueId(backupMaxUniqueId);
+        });
+    }
+
+    // A kept tablet has the rowsets of the table being replaced, with the schema version and the column unique ids they
+    // were written with, and the table after the atomic restore is the table of the backup, whose index meta the next
+    // schema change goes on from. The local ones must not be ahead (RestoreReuseJudge#firstSchemaDifference): the
+    // compaction of a kept rowset with the ones written after a light schema change would take the schema of the kept
+    // one, which has not the column of the change, and the new column would get the unique id of a dropped one.
+    @Test
+    public void testAtomicTokenNeedsTheLocalSchemaIdsNotAheadOfTheBackup() throws Exception {
+        // a column is added and dropped on the table being replaced after the backup: the columns are the same, the
+        // schema version and the max column unique id are not. The partition is downloaded.
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, atomicSchemaIds(2, 4, 0, 3));
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, atomicSchemaIds(1, 3, 0, 3));
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID, atomicSchemaIds(2, 4, 2, 3));
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID, atomicSchemaIds(1, 5, 3, 4));
+        // the same: kept. The same columns added and dropped in the same order on both sides (CCR) leave the same ids
+        Assertions.assertNull(atomicSchemaIds(0, -1, 0, -1));
+        Assertions.assertNull(atomicSchemaIds(2, 4, 2, 4));
+        // the local ones are behind: every id that the table of the backup gives later is above the local ones: kept
+        Assertions.assertNull(atomicSchemaIds(0, 3, 2, 4));
+        Assertions.assertNull(atomicSchemaIds(1, 4, 1, 6));
+        Assertions.assertNull(atomicSchemaIds(1, 3, 5, 3));
+    }
+
+    // The columns of the backup with the same name and another unique id are not the columns of the files: the token
+    // chain finds it in the structure, before the table meta, which the other chains (they have no structure) have.
+    @Test
+    public void testAtomicTokenColumnUniqueIdsMustBeTheSame() throws Exception {
+        assertTabletMeta("STRUCTURE_COLUMN", table -> table.getBaseSchema().get(3).setUniqueId(9));
+        // the comparison of the table meta alone
+        RestoreReuseJudge.Input in = tokenInput();
+        in.atomicRestore = true;
+        Config.enable_restore_atomic_reuse = true;
+        tbl2.setState(OlapTableState.NORMAL);
+        Assertions.assertNull(RestoreReuseJudge.firstSchemaDifference(in));
+        in.backupOlapTable.getBaseSchema().get(3).setUniqueId(9);
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                RestoreReuseJudge.firstSchemaDifference(in));
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                RestoreReuseJudge.checkTabletMeta(in));
+    }
+
+    // The whole job: the table being replaced is ahead of the backup in the schema ids, so the partitions are
+    // downloaded, whose snapshots are made as usual and not from the local tablets.
+    @Test
+    public void testAtomicPartitionsOfATableAheadOfTheBackupInSchemaIdsAreDownloaded() {
+        Config.enable_restore_atomic_reuse = true;
+        // the backup meta is a copy of the table as it is now, a column is added and dropped on the table being
+        // replaced after it
+        RestoreJob job = newAtomicJob(tokenBackupJobInfo());
+        baseMeta(tbl2).setSchemaVersion(2);
+        baseMeta(tbl2).setMaxColUniqueId(1);
+        prepare(job);
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        assertAtomicDownloadsAll(job);
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+    }
+
+    // the same job when the ids are the same: both partitions are kept (the index ids of the staging table are not
+    // those of the table being replaced, the indexes are matched by name)
+    @Test
+    public void testAtomicPartitionsOfATableWithTheSameSchemaIdsAreKept() {
+        // the backup meta is a copy of the table as it is made, with the ids the table has then
+        baseMeta(tbl2).setSchemaVersion(2);
+        baseMeta(tbl2).setMaxColUniqueId(1);
+        tbl2.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID).setSchemaVersion(3);
+        RestoreJob job = atomicKeptJob();
+        Assertions.assertEquals(2, job.getReuseResult().getKeptAtomicPartitions());
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
     }
 
     // A non-atomic restore keeps the table that is restored into: a kept tablet has the meta of that table, which is

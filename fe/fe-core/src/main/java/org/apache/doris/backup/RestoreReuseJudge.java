@@ -40,6 +40,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.thrift.TEncryptionAlgorithm;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -481,8 +482,10 @@ public final class RestoreReuseJudge {
      * stores its own parameters, so a difference is not known to change a result: it is compared to keep the kept
      * files the same as the files a download would make, at the cost of a download after a change of them.</li>
      * </ul>
-     * The table properties that land in the meta of a tablet are not here but in checkTabletMeta, which every chain
-     * has.
+     * The table properties that land in the meta of a tablet, and what an atomic restore needs of the schema ids of the
+     * local data (the schema version and the max column unique id of each index), are not here but in
+     * checkTabletMeta, which every chain has: a non-atomic restore keeps the meta of the local table, whose ids the
+     * local data can not be ahead of.
      */
     static String checkSameStructure(Input in) {
         OlapTable local = in.localTable;
@@ -516,9 +519,7 @@ public final class RestoreReuseJudge {
         }
         for (MaterializedIndex localIdx : localIndexes) {
             String name = local.getIndexNameById(localIdx.getId());
-            // the base index is named by the table, which an atomic restore renames to the temp name
-            Long backupIdxId = localIdx.getId() == local.getBaseIndexId() ? Long.valueOf(backup.getBaseIndexId())
-                    : backup.getIndexIdByName(name);
+            Long backupIdxId = backupIndexId(local, backup, localIdx.getId(), name);
             BackupIndexInfo backupIdx = in.backupPartition.getIdx(name);
             if (backupIdxId == null || backupIdx == null) {
                 return "STRUCTURE_INDEX_NAME";
@@ -551,15 +552,51 @@ public final class RestoreReuseJudge {
      * of the files is read as: the type, key, nullable, aggregation, the default value and the real default value
      * (a file written before the column was added by a light schema change is read with it), auto increment, the
      * visibility (a hidden column), the sub columns of a complex type and the cluster key id (the sort order of a
-     * merge-on-write table). The comment is metadata only, a change of it must not break the reuse. The unique id is
-     * how the files name the column. Not compared, as they only matter to the rows written later, which the restore
-     * does not keep: the expression of a generated column and the ON UPDATE default.
+     * merge-on-write table). The comment is metadata only, a change of it must not break the reuse. The unique id,
+     * also of the sub columns, is how the files name the column, see sameUniqueIds. Not compared, as they only matter
+     * to the rows written later, which the restore does not keep: the expression of a generated column and the ON
+     * UPDATE default.
      */
     static boolean sameColumn(Column local, Column backup) {
         Column backupWithLocalComment = new Column(backup);
         backupWithLocalComment.setComment(local.getComment());
-        return local.getName().equals(backup.getName()) && local.getUniqueId() == backup.getUniqueId()
-                && local.equals(backupWithLocalComment);
+        return local.getName().equals(backup.getName()) && local.equals(backupWithLocalComment)
+                && sameUniqueIds(local, backup);
+    }
+
+    /**
+     * The unique id of the column and, recursively, of its sub columns (the element of an array, the key and the value
+     * of a map, the fields of a struct, the typed paths of a variant), which must be as many on both sides. The FE
+     * gives a unique id to the columns of an index only (MaterializedIndexMeta#initSchemaColumnUniqueId and the new
+     * columns of a schema change), and the sub columns are created with -1 (Column#createChildrenColumn) and sent to
+     * the BE with the default of the thrift field, -1 (TabletMeta::init_column_from_tcolumn), so they are the same
+     * today. They are compared all the same: the unique id of a sub column is part of the schema that the files were
+     * written with.
+     */
+    static boolean sameUniqueIds(Column local, Column backup) {
+        if (local.getUniqueId() != backup.getUniqueId()) {
+            return false;
+        }
+        List<Column> localChildren = local.getChildren();
+        List<Column> backupChildren = backup.getChildren();
+        if (localChildren.size() != backupChildren.size()) {
+            // the typed paths of a variant are not in the table signature of the atomic binding
+            return false;
+        }
+        for (int i = 0; i < localChildren.size(); i++) {
+            if (!sameUniqueIds(localChildren.get(i), backupChildren.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The index of the backup table that a local index stands for: the base index of the backup for the base index,
+    // which is named by the table (an atomic restore renames the table of the backup to the temp name), the index of
+    // the same name for the others. Null if there is none.
+    private static Long backupIndexId(OlapTable local, OlapTable backup, long localIndexId, String indexName) {
+        return localIndexId == local.getBaseIndexId() ? Long.valueOf(backup.getBaseIndexId())
+                : backup.getIndexIdByName(indexName);
     }
 
     /**
@@ -657,8 +694,9 @@ public final class RestoreReuseJudge {
     }
 
     // Atomic restore: the table properties that land in the meta of a tablet are the same as those of the table being
-    // replaced, see firstTabletMetaDifference. A non-atomic restore keeps the table that is restored into: a kept
-    // tablet has the meta of that table, which is the table after the restore, so there is nothing to compare.
+    // replaced, see firstTabletMetaDifference, and the schema of the local data is not ahead of the schema of the
+    // table after the restore, see firstSchemaDifference. A non-atomic restore keeps the table that is restored into:
+    // a kept tablet has the meta of that table, which is the table after the restore, so there is nothing to compare.
     static String checkTabletMeta(Input in) {
         if (!in.atomicRestore) {
             return null;
@@ -666,7 +704,8 @@ public final class RestoreReuseJudge {
         if (in.backupOlapTable == null) {
             return "TABLET_META_UNKNOWN";
         }
-        return firstTabletMetaDifference(in.localTable, in.backupOlapTable);
+        String reason = firstTabletMetaDifference(in.localTable, in.backupOlapTable);
+        return reason != null ? reason : firstSchemaDifference(in);
     }
 
     /**
@@ -738,6 +777,72 @@ public final class RestoreReuseJudge {
         }
         if (!sameIndexes(local.getIndexes(), backup.getIndexes())) {
             return "TABLET_META_TABLE_INDEX";
+        }
+        return null;
+    }
+
+    // The reasons of firstSchemaDifference
+    public static final String TABLET_META_SCHEMA_VERSION = "TABLET_META_SCHEMA_VERSION";
+    public static final String TABLET_META_MAX_COL_UNIQUE_ID = "TABLET_META_MAX_COL_UNIQUE_ID";
+    public static final String TABLET_META_COLUMN_UNIQUE_ID = "TABLET_META_COLUMN_UNIQUE_ID";
+
+    /**
+     * The first visible index of the local partition whose schema ids are such that the local data can not be kept
+     * under the table of the backup, null if there is none: the schema version of the index meta or its max column
+     * unique id is above that of the backup, or a column (or a sub column of it) has another unique id.
+     *
+     * <p>Why: the rowsets of a kept tablet are the local ones, and each of them keeps the schema it was written with
+     * (the schema version, and the unique ids by which the files name the columns), while the table after an atomic
+     * restore is the table of the backup, and the next schema change and the loads go on from the index meta of the
+     * backup: the new schema version is the one of the meta + 1 (SchemaChangeHandler#updateBaseIndexSchema), the unique
+     * id of a new column is the max column unique id of the meta + 1 (the colUniqueIdSupplier of
+     * SchemaChangeHandler#process). The BE compacts rowsets with the schema of the one that has the max schema version
+     * (BaseTablet::tablet_schema_with_merged_max_schema_version, in CompactionMixin::build_basic_info), so:
+     * <ul>
+     * <li>local schema version above: a light schema change after the restore gets a version that a kept rowset has
+     * or exceeds, a compaction of the kept rowset with the rowsets of the load after the change takes the schema of
+     * the kept one (the first of the equal versions), which does not have the new column, and the data of the column
+     * is dropped from the output;</li>
+     * <li>local max column unique id above: a column added after the restore gets the unique id of a column that
+     * was dropped from the local table, whose data the kept files still have, and it reads that data;</li>
+     * <li>another unique id of a column: the kept files have the column under the unique id of the local table, the
+     * table of the backup reads it under another one that the files do not have, so it reads the default value.</li>
+     * </ul>
+     * Below is no problem: a version or a unique id that the table of the backup gives later is above all of those
+     * that the local rowsets have, and they stay readable by their own schema. So a local table that is behind the
+     * backup is kept, and one that went through the same adds and drops of columns (the same schema version and max
+     * column unique id) is too, as a restore of a table from its own backup. The id of a sub column is compared too
+     * (see sameUniqueIds), but the FE gives none to them, they are all -1, so that never differs today.
+     *
+     * <p>Only an atomic restore compares them. A non-atomic restore keeps the index meta of the local table, which
+     * every local rowset was written under: they can not be ahead of it. The plain download of an atomic restore
+     * brings the rowsets of the backup, which are not ahead of the meta of the backup either.
+     */
+    static String firstSchemaDifference(Input in) {
+        OlapTable local = in.localTable;
+        OlapTable backup = in.backupOlapTable;
+        for (MaterializedIndex localIdx : in.localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            String name = local.getIndexNameById(localIdx.getId());
+            Long backupIdxId = backupIndexId(local, backup, localIdx.getId(), name);
+            // the atomic binding has checked the table signature, which has the names and the columns of the indexes
+            Preconditions.checkNotNull(backupIdxId, "index %s of the table being replaced is not in the backup", name);
+            MaterializedIndexMeta localMeta = local.getIndexMetaByIndexId(localIdx.getId());
+            MaterializedIndexMeta backupMeta = backup.getIndexMetaByIndexId(backupIdxId);
+            if (localMeta.getSchemaVersion() > backupMeta.getSchemaVersion()) {
+                return TABLET_META_SCHEMA_VERSION;
+            }
+            if (localMeta.getMaxColUniqueId() > backupMeta.getMaxColUniqueId()) {
+                return TABLET_META_MAX_COL_UNIQUE_ID;
+            }
+            List<Column> localCols = localMeta.getSchema();
+            List<Column> backupCols = backupMeta.getSchema();
+            Preconditions.checkState(localCols.size() == backupCols.size(),
+                    "index %s has %s columns, and %s in the backup", name, localCols.size(), backupCols.size());
+            for (int i = 0; i < localCols.size(); i++) {
+                if (!sameUniqueIds(localCols.get(i), backupCols.get(i))) {
+                    return TABLET_META_COLUMN_UNIQUE_ID;
+                }
+            }
         }
         return null;
     }
