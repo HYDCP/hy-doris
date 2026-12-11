@@ -1531,6 +1531,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         // written before any tablet data is moved, and the lineage is written again in allTabletCommitted.
         // The candidates of partition level reuse keep their lineage until they are decided in VERIFYING, nothing
         // local is changed before that.
+        //
+        // Until the DOWNLOAD log is written, only this master has the invalidation. That never reuses wrong data: no
+        // local data is changed before the log, and the master is never less strict than the followers. A master that
+        // loses its role exits (Env#startStateListener) and the master that takes over runs the PENDING job again,
+        // so the two differ only after a cancel before the log: this master has no lineage and no state token for
+        // the partitions, the followers have those of the data that is still there. That costs this master the reuse
+        // of the partitions, until they get a token (the next write or backup) and a lineage (the next restore) or
+        // the master restarts. It is neither undone by the cancel nor logged: a new journal operation would break
+        // the followers of an older version.
         Set<Pair<Long, Long>> candidateKeys = selectReuseCandidates(db, atomicStaging, tabletBases);
         invalidateRestoreLineageOfOverwrittenPartitions(db, candidateKeys);
 
