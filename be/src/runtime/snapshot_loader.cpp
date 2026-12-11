@@ -597,6 +597,25 @@ static Status read_meta_file(const std::string& path, const std::string& name,
     return Status::OK();
 }
 
+// Get a manifest or decomposed digest file of a repository into memory through the temporary local
+// file `local_file`, which is deleted whether it worked or not (a failed download may leave a part
+// of the file). A file larger than config::restore_meta_file_max_bytes is not downloaded: S3 reads
+// the whole object into memory to download it.
+static Status download_meta_file(io::RemoteFileSystem& fs, const std::string& remote_file,
+                                 const std::string& local_file, std::string* content) {
+    int64_t size = 0;
+    RETURN_IF_ERROR(fs.file_size(remote_file, &size));
+    if (size > config::restore_meta_file_max_bytes) {
+        return meta_file_too_large(fmt::format("the file {} ({} bytes)", remote_file, size));
+    }
+    Status st = fs.download(remote_file, local_file);
+    if (st.ok()) {
+        st = read_meta_file(local_file, remote_file, content);
+    }
+    static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
+    return st;
+}
+
 // Get a manifest or decomposed digest file of a remote BE into memory. `url` is the http download
 // of the file, it has the token so it is not told in the error, `what` is. The body is not read
 // past config::restore_meta_file_max_bytes, a larger file is an error.
@@ -2342,11 +2361,8 @@ Status SnapshotLoader::fetch_prefix_digest_to_dir(const std::string& remote_path
             remote_parent + "/" + prefix_digest_remote_file_name(remote_tablet_id, root);
     // download to a tmp file next to the local snapshot dir, never into it.
     std::string local_file = fmt::format("{}/rdigest.{}.download", local_parent, _task_id);
-    RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_meta_file(local_file, remote_file, &content);
-    static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
-    RETURN_IF_ERROR(st);
+    RETURN_IF_ERROR(download_meta_file(*_remote_fs, remote_file, local_file, &content));
     return RestoreDigestDecomposed::parse(content, root, remote_tablet_id, digest);
 }
 
@@ -2364,11 +2380,8 @@ Status SnapshotLoader::fetch_prefix_digest_by_manifest_to_dir(const std::string&
                               SnapshotManifest::remote_file_name(remote_tablet_id, manifest_root);
     // download to a tmp file next to the local snapshot dir, never into it.
     std::string local_file = fmt::format("{}/manifest.{}.download", tmp_dir, _task_id);
-    RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_meta_file(local_file, remote_file, &content);
-    static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
-    RETURN_IF_ERROR(st);
+    RETURN_IF_ERROR(download_meta_file(*_remote_fs, remote_file, local_file, &content));
     SnapshotManifest manifest;
     RETURN_IF_ERROR(SnapshotManifest::parse(content, manifest_root, remote_tablet_id, &manifest));
     if (!manifest.has_prefix_digest()) {
@@ -2391,11 +2404,8 @@ Status SnapshotLoader::_fetch_remote_manifest(const std::string& remote_path,
             remote_parent + "/" + SnapshotManifest::remote_file_name(remote_tablet_id, root);
     // download to a tmp file next to the local snapshot dir, never into it.
     std::string local_file = fmt::format("{}/manifest.{}.download", local_parent, _task_id);
-    RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_meta_file(local_file, remote_file, &content);
-    static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
-    RETURN_IF_ERROR(st);
+    RETURN_IF_ERROR(download_meta_file(*_remote_fs, remote_file, local_file, &content));
     return SnapshotManifest::parse(content, root, remote_tablet_id, manifest);
 }
 

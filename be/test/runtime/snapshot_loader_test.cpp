@@ -2905,17 +2905,45 @@ static void make_repository_prefix_digest(int64_t tablet_id, RepositoryPrefixDig
             io::global_local_filesystem()->file_size(manifest_path, &repo->manifest_bytes).ok());
 }
 
+// A file system over the local disk which counts the downloads, and can fail them after a part of
+// the file is written, as a full disk does.
+class CountingDownloadFileSystem : public LocalDirRemoteFileSystem {
+public:
+    int downloads = 0;
+    bool fail_after_a_part = false;
+
+protected:
+    Status download_impl(const io::Path& remote_file, const io::Path& local_file) override {
+        ++downloads;
+        if (fail_after_a_part) {
+            write_test_file(local_file.native(), "a part of the file");
+            return Status::IOError("failed to write {}: no space left on device",
+                                   local_file.native());
+        }
+        return LocalDirRemoteFileSystem::download_impl(remote_file, local_file);
+    }
+};
+
+static size_t count_files(const std::string& dir) {
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    EXPECT_TRUE(io::global_local_filesystem()->list(dir, true, &files, &exists).ok()) << dir;
+    return files.size();
+}
+
 // The decomposed digest file, and the manifest which has it, are read up to the limit: the
-// largest file that the limit lets through is read, and a larger one is an error. The file of
-// the download is deleted either way.
+// largest file that the limit lets through is read, and a larger one is an error. A file which is
+// too large is not downloaded at all (S3 reads the whole object into memory to download it), and
+// the file of a download is deleted either way.
 TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryRejectsATooLargeFile) {
     const int64_t tablet_id = 7301;
     RepositoryPrefixDigest repo;
     make_repository_prefix_digest(tablet_id, &repo);
     ASSERT_FALSE(HasFatalFailure());
+    auto fs = std::make_shared<CountingDownloadFileSystem>();
     auto fetch = [&](bool by_manifest) {
         RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 74L, tablet_id);
-        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.use_remote_fs(fs);
         RestoreDigestDecomposed fetched;
         if (by_manifest) {
             return loader.fetch_prefix_digest_by_manifest_to_dir(
@@ -2924,33 +2952,62 @@ TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryRejectsATooLargeFile) 
         return loader.fetch_prefix_digest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
                                                  repo.rdigest_root, &fetched);
     };
-    auto downloaded_files = [&]() {
-        std::vector<io::FileInfo> files;
-        bool exists = false;
-        EXPECT_TRUE(io::global_local_filesystem()->list(repo.tmp_dir, true, &files, &exists).ok());
-        return files.size();
-    };
     const int64_t larger = std::max(repo.manifest_bytes, repo.rdigest_bytes);
     const int64_t smaller = std::min(repo.manifest_bytes, repo.rdigest_bytes);
 
     {
         MetaFileLimitGuard guard(larger);
         for (bool by_manifest : {false, true}) {
+            fs->downloads = 0;
             Status st = fetch(by_manifest);
             ASSERT_TRUE(st.ok()) << by_manifest << ": " << st;
-            EXPECT_EQ(0, downloaded_files());
+            EXPECT_EQ(by_manifest ? 2 : 1, fs->downloads);
+            EXPECT_EQ(0, count_files(repo.tmp_dir));
         }
     }
     {
         MetaFileLimitGuard guard(repo.rdigest_bytes - 1);
+        fs->downloads = 0;
         expect_meta_file_too_large(fetch(false));
-        EXPECT_EQ(0, downloaded_files());
+        EXPECT_EQ(0, fs->downloads);
+        EXPECT_EQ(0, count_files(repo.tmp_dir));
     }
     for (int64_t limit : {larger - 1, smaller - 1}) {
         MetaFileLimitGuard guard(limit);
+        fs->downloads = 0;
         expect_meta_file_too_large(fetch(true));
-        EXPECT_EQ(0, downloaded_files());
+        // the manifest is downloaded if it fits, and then the decomposed digest does not
+        const bool manifest_fits = repo.manifest_bytes <= limit;
+        EXPECT_EQ(manifest_fits ? 1 : 0, fs->downloads);
+        EXPECT_EQ(0, count_files(repo.tmp_dir));
     }
+}
+
+// What a download which failed has written (the disk is full) is not left in the directory.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryLeavesNothingOfAFailedDownload) {
+    const int64_t tablet_id = 7311;
+    RepositoryPrefixDigest repo;
+    make_repository_prefix_digest(tablet_id, &repo);
+    ASSERT_FALSE(HasFatalFailure());
+    auto fs = std::make_shared<CountingDownloadFileSystem>();
+    fs->fail_after_a_part = true;
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 76L, tablet_id);
+    loader.use_remote_fs(fs);
+
+    RestoreDigestDecomposed fetched;
+    Status st = loader.fetch_prefix_digest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                  repo.rdigest_root, &fetched);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("no space left"), std::string::npos) << st;
+    EXPECT_EQ(1, fs->downloads);
+    EXPECT_EQ(0, count_files(repo.tmp_dir));
+
+    st = loader.fetch_prefix_digest_by_manifest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                       repo.manifest_root, &fetched);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("no space left"), std::string::npos) << st;
+    EXPECT_EQ(2, fs->downloads);
+    EXPECT_EQ(0, count_files(repo.tmp_dir));
 }
 
 // The manifest which a repository download goes by is read up to the limit too: an error which

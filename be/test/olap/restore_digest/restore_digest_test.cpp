@@ -7963,7 +7963,8 @@ TEST(RestoreDigestActionTest, ThreadsAreCappedByTheConfig) {
 
 // The prefix_file request reads the file into memory whole: the limit is more than the file of a tablet with the most
 // versions and marks the defaults allow (a dense part is the worst case: all the 256 buckets are not empty), and
-// not more than the memory of a few such tablets.
+// not more than the memory of a few such tablets. A restore reads the file the same way, from a
+// repository or from another BE, with the limit of config::restore_meta_file_max_bytes.
 TEST(RestoreDigestActionTest, PrefixFileLimitFitsTheLargestFileOfTheDefaults) {
     RestoreDigestDecomposed one_part;
     one_part.tablet_id = 1;
@@ -7986,6 +7987,8 @@ TEST(RestoreDigestActionTest, PrefixFileLimitFitsTheLargestFileOfTheDefaults) {
     const int64_t largest = (2000 + 4096) * part_size;
     EXPECT_LT(largest * 2, RestoreDigestAction::kMaxPrefixFileBytes);
     EXPECT_LE(RestoreDigestAction::kMaxPrefixFileBytes, 64LL << 20);
+    EXPECT_LT(largest * 2, config::restore_meta_file_max_bytes);
+    EXPECT_LE(config::restore_meta_file_max_bytes, 64LL << 20);
 }
 
 TEST(RestoreDigestActionTest, ErrorJsonEscapesTheMessage) {
