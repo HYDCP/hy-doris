@@ -316,6 +316,10 @@ DECLARE_mBool(restore_manifest_check);
 // whether to also check the SHA-256 of each file against the manifest, if the manifest has it.
 // It reads all the files once, including the files reused locally instead of downloading.
 DECLARE_mBool(restore_manifest_digest_check);
+// The largest manifest, or decomposed digest (rdigest), file of a tablet snapshot which a restore
+// reads into memory whole, from a repository or from another BE, see config.cpp. A larger file is
+// an error.
+DECLARE_mInt64(restore_meta_file_max_bytes);
 // number of RESTORE_DIGEST tasks (logical digest of a tablet, see olap/restore_digest) run at the
 // same time on this BE
 DECLARE_Int32(restore_digest_task_concurrency);

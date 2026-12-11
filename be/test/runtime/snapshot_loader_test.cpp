@@ -914,6 +914,19 @@ private:
     bool _digest_check;
 };
 
+// Sets config::restore_meta_file_max_bytes, the largest manifest or decomposed digest file which
+// is read into memory.
+class MetaFileLimitGuard {
+public:
+    explicit MetaFileLimitGuard(int64_t limit) : _limit(config::restore_meta_file_max_bytes) {
+        config::restore_meta_file_max_bytes = limit;
+    }
+    ~MetaFileLimitGuard() { config::restore_meta_file_max_bytes = _limit; }
+
+private:
+    int64_t _limit;
+};
+
 TEST_F(SnapshotLoaderTest, HttpDownloadCheckManifest) {
     ManifestConfigGuard guard(true, true);
     TRemoteTabletSnapshot remote_snapshot;
@@ -1099,6 +1112,152 @@ TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeByManifest) {
     st = fetch_prefix_digest_from_remote_be_by_manifest(remote_snapshot, none_root, &fetched);
     EXPECT_FALSE(st.ok());
     EXPECT_FALSE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+}
+
+// A decomposed digest of a tablet with a rowset.
+static RestoreDigestDecomposed make_decomposed_digest(int64_t tablet_id) {
+    RestoreDigestDecomposed digest;
+    digest.schema_sig = std::string(64, 'a');
+    digest.tablet_id = tablet_id;
+    digest.base_version = 1;
+    digest.root = std::string(64, 'b');
+    digest.rows = 1;
+    RestoreDigestRowsetPart part;
+    part.rowset_id = "rowset1";
+    part.start_version = part.end_version = 1;
+    part.buckets[1].count = 1;
+    part.buckets[1].sum = static_cast<unsigned __int128>(1) << 100;
+    digest.rowsets.push_back(std::move(part));
+    return digest;
+}
+
+// The files of a snapshot kept on a remote BE, which the mock download of the test serves: the
+// decomposed digest and the manifest which has it as an entry, next to the snapshot dir.
+struct RemotePrefixDigest {
+    TRemoteTabletSnapshot snapshot;
+    std::string rdigest_root;
+    std::string manifest_root;
+    int64_t rdigest_bytes = 0;
+    int64_t manifest_bytes = 0;
+};
+
+static void make_remote_prefix_digest(int64_t tablet_id, RemotePrefixDigest* remote) {
+    std::string remote_dir = fmt::format("{}/remote_prefix_limit_{}", storage_root_path, tablet_id);
+    std::string remote_tablet_path = fmt::format("{}/{}/{}", remote_dir, tablet_id, 777);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(remote_tablet_path).ok());
+    std::string content = make_decomposed_digest(tablet_id).serialize();
+    ASSERT_TRUE(write_prefix_digest_file(content,
+                                         fmt::format("{}/{}/{}", remote_dir, tablet_id,
+                                                     RestoreDigestDecomposed::kLocalFileName),
+                                         &remote->rdigest_root)
+                        .ok());
+    remote->rdigest_bytes = static_cast<int64_t>(content.size());
+    SnapshotManifest manifest;
+    manifest.tablet_id = tablet_id;
+    manifest.files = {
+            SnapshotManifestFile {.name = "rs1_0.dat", .size = 7, .md5 = "", .sha256 = ""}};
+    manifest.prefix_digest_sha256 = remote->rdigest_root;
+    manifest.prefix_digest_size = remote->rdigest_bytes;
+    std::string manifest_path =
+            fmt::format("{}/{}/{}", remote_dir, tablet_id, SnapshotManifest::kLocalFileName);
+    ASSERT_TRUE(write_snapshot_manifest(manifest, manifest_path, &remote->manifest_root).ok());
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(manifest_path, &remote->manifest_bytes).ok());
+
+    remote->snapshot.__set_remote_tablet_id(tablet_id);
+    remote->snapshot.__set_remote_snapshot_path(remote_tablet_path);
+    TNetworkAddress addr;
+    addr.hostname = "127.0.0.1";
+    addr.port = 1234;
+    remote->snapshot.__set_remote_be_addr(addr);
+    remote->snapshot.__set_remote_token("fake_token");
+}
+
+// The error of a manifest or decomposed digest file larger than
+// config::restore_meta_file_max_bytes: told with the file and the config, not with the token of
+// the download, and it is the error which cancels the restore job, as the file is as large the
+// next time.
+static void expect_meta_file_too_large(const Status& st) {
+    ASSERT_TRUE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+    EXPECT_NE(st.to_string().find("is larger than the limit"), std::string::npos) << st;
+    EXPECT_NE(st.to_string().find("restore_meta_file_max_bytes"), std::string::npos) << st;
+    EXPECT_EQ(st.to_string().find("fake_token"), std::string::npos) << st;
+    EXPECT_NE(st.to_thrift().error_msgs[0].find("[RESTORE_MANIFEST_MISMATCH]"), std::string::npos);
+}
+
+// The decomposed digest file of a remote BE is read into memory up to
+// config::restore_meta_file_max_bytes, a larger file is an error.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeRejectsATooLargeFile) {
+    RemotePrefixDigest remote;
+    make_remote_prefix_digest(2311, &remote);
+    ASSERT_FALSE(HasFatalFailure());
+
+    RestoreDigestDecomposed fetched;
+    {
+        // the largest file that the limit lets through
+        MetaFileLimitGuard guard(remote.rdigest_bytes);
+        auto st =
+                fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    MetaFileLimitGuard guard(remote.rdigest_bytes - 1);
+    auto st = fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
+    expect_meta_file_too_large(st);
+}
+
+// The same for the manifest of a remote BE and the decomposed digest file it has: whichever is
+// larger does not fit under the limit of the smaller one.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeByManifestRejectsATooLargeFile) {
+    RemotePrefixDigest remote;
+    make_remote_prefix_digest(2321, &remote);
+    ASSERT_FALSE(HasFatalFailure());
+    int64_t larger = std::max(remote.manifest_bytes, remote.rdigest_bytes);
+    int64_t smaller = std::min(remote.manifest_bytes, remote.rdigest_bytes);
+
+    RestoreDigestDecomposed fetched;
+    {
+        MetaFileLimitGuard guard(larger);
+        auto st = fetch_prefix_digest_from_remote_be_by_manifest(remote.snapshot,
+                                                                 remote.manifest_root, &fetched);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    for (int64_t limit : {larger - 1, smaller - 1}) {
+        MetaFileLimitGuard guard(limit);
+        auto st = fetch_prefix_digest_from_remote_be_by_manifest(remote.snapshot,
+                                                                 remote.manifest_root, &fetched);
+        expect_meta_file_too_large(st);
+    }
+}
+
+// The manifest of a remote BE which the download goes by is read up to the limit too. The error is
+// returned as it is, the download is not done again without reusing the local files: they do not
+// have anything to do with it.
+TEST_F(SnapshotLoaderTest, HttpDownloadRejectsATooLargeManifest) {
+    ManifestConfigGuard config_guard(true, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7201, 7202, 7203, 7211, 7212, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    remote_snapshot.__set_manifest_root(
+            write_remote_manifest(remote_snapshot.remote_snapshot_path, 7211, false));
+    std::string parent;
+    ASSERT_TRUE(parent_path_of(remote_snapshot.remote_snapshot_path, &parent).ok());
+    int64_t manifest_bytes = 0;
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(parent + "/manifest", &manifest_bytes).ok());
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    {
+        MetaFileLimitGuard guard(manifest_bytes);
+        SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 72L, 7201);
+        auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(std::vector<int64_t> {7201}, loader.manifest_verified_tablets());
+    }
+    MetaFileLimitGuard guard(manifest_bytes - 1);
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 73L, 7201);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    expect_meta_file_too_large(status);
+    EXPECT_TRUE(loader.manifest_verified_tablets().empty());
 }
 
 TEST_F(SnapshotLoaderTest, HttpDownloadWithoutManifestOrCheckDisabled) {
@@ -2420,6 +2579,41 @@ TEST_F(SnapshotLoaderTest, UploadFailsWhenTheFileOfTheNameHasAnotherSize) {
     EXPECT_FALSE(has_uploaded_manifest(idx_dir));
 }
 
+// The upload does not read the decomposed digest into memory: its root and size are taken from the
+// file in chunks. The limit of config::restore_meta_file_max_bytes is about what a restore reads,
+// it does not make a backup fail for the size of its own digest.
+TEST_F(SnapshotLoaderTest, UploadOfAPrefixDigestLargerThanTheReadLimit) {
+    const int64_t tablet_id = 7401;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    const std::string rdigest_content(1024, 'd');
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+    std::string idx_dir = fmt::format("{}/repo_up_rd_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+
+    MetaFileLimitGuard guard(static_cast<int64_t>(rdigest_content.size()) - 1);
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 79L, tablet_id);
+    loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
+    loader.set_write_manifest(true);
+    std::map<int64_t, std::vector<std::string>> tablet_files;
+    Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+    ASSERT_TRUE(st.ok()) << st;
+    std::string rdigest_root = sha256_hex(rdigest_content);
+    ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
+    EXPECT_EQ(rdigest_root, loader.uploaded_prefix_digest_roots().at(tablet_id));
+    std::string rdigest_object =
+            idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, rdigest_root);
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()->exists(rdigest_object, &exists).ok());
+    EXPECT_TRUE(exists);
+}
+
 // Make a repository of the "remote" snapshot, as the upload does:
 // .../__idx_1/__<remote tablet id>/<file>.<md5> and .../__idx_1/__manifest__<remote tablet id>.<root>.
 // `size_delta` is added to the size of the first segment file in the manifest, to make a manifest
@@ -2663,6 +2857,138 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementWithoutManifestRootFai
         EXPECT_NE(st.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
                 << st;
         EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The manifest and the decomposed digest file downloaded from a repository are read into memory up
+// to config::restore_meta_file_max_bytes too, as the ones of a remote BE are.
+
+// The decomposed digest of a "remote" tablet and the manifest which has it as an entry, in a
+// repository: .../__idx_1/__<tablet id>/ and the files of the two next to it.
+struct RepositoryPrefixDigest {
+    std::string remote_path;
+    std::string tmp_dir;
+    std::string rdigest_root;
+    std::string manifest_root;
+    int64_t rdigest_bytes = 0;
+    int64_t manifest_bytes = 0;
+};
+
+static void make_repository_prefix_digest(int64_t tablet_id, RepositoryPrefixDigest* repo) {
+    std::string dir = fmt::format("{}/repo_prefix_limit_{}", storage_root_path, tablet_id);
+    std::string idx_dir = dir + "/__idx_1";
+    repo->remote_path = fmt::format("{}/__{}", idx_dir, tablet_id);
+    repo->tmp_dir = dir + "/tmp";
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(dir).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo->remote_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo->tmp_dir).ok());
+
+    std::string content = make_decomposed_digest(tablet_id).serialize();
+    repo->rdigest_root = sha256_hex(content);
+    repo->rdigest_bytes = static_cast<int64_t>(content.size());
+    write_test_file(idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, repo->rdigest_root),
+                    content);
+
+    SnapshotManifest manifest;
+    manifest.tablet_id = tablet_id;
+    manifest.files = {
+            SnapshotManifestFile {.name = "rs1_0.dat", .size = 7, .md5 = "", .sha256 = ""}};
+    manifest.prefix_digest_sha256 = repo->rdigest_root;
+    manifest.prefix_digest_size = repo->rdigest_bytes;
+    std::string manifest_tmp = idx_dir + "/manifest.tmp";
+    ASSERT_TRUE(write_snapshot_manifest(manifest, manifest_tmp, &repo->manifest_root).ok());
+    std::string manifest_path =
+            idx_dir + "/" + SnapshotManifest::remote_file_name(tablet_id, repo->manifest_root);
+    ASSERT_TRUE(io::global_local_filesystem()->rename(manifest_tmp, manifest_path).ok());
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(manifest_path, &repo->manifest_bytes).ok());
+}
+
+// The decomposed digest file, and the manifest which has it, are read up to the limit: the
+// largest file that the limit lets through is read, and a larger one is an error. The file of
+// the download is deleted either way.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryRejectsATooLargeFile) {
+    const int64_t tablet_id = 7301;
+    RepositoryPrefixDigest repo;
+    make_repository_prefix_digest(tablet_id, &repo);
+    ASSERT_FALSE(HasFatalFailure());
+    auto fetch = [&](bool by_manifest) {
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 74L, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        RestoreDigestDecomposed fetched;
+        if (by_manifest) {
+            return loader.fetch_prefix_digest_by_manifest_to_dir(
+                    repo.remote_path, repo.tmp_dir, tablet_id, repo.manifest_root, &fetched);
+        }
+        return loader.fetch_prefix_digest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                 repo.rdigest_root, &fetched);
+    };
+    auto downloaded_files = [&]() {
+        std::vector<io::FileInfo> files;
+        bool exists = false;
+        EXPECT_TRUE(io::global_local_filesystem()->list(repo.tmp_dir, true, &files, &exists).ok());
+        return files.size();
+    };
+    const int64_t larger = std::max(repo.manifest_bytes, repo.rdigest_bytes);
+    const int64_t smaller = std::min(repo.manifest_bytes, repo.rdigest_bytes);
+
+    {
+        MetaFileLimitGuard guard(larger);
+        for (bool by_manifest : {false, true}) {
+            Status st = fetch(by_manifest);
+            ASSERT_TRUE(st.ok()) << by_manifest << ": " << st;
+            EXPECT_EQ(0, downloaded_files());
+        }
+    }
+    {
+        MetaFileLimitGuard guard(repo.rdigest_bytes - 1);
+        expect_meta_file_too_large(fetch(false));
+        EXPECT_EQ(0, downloaded_files());
+    }
+    for (int64_t limit : {larger - 1, smaller - 1}) {
+        MetaFileLimitGuard guard(limit);
+        expect_meta_file_too_large(fetch(true));
+        EXPECT_EQ(0, downloaded_files());
+    }
+}
+
+// The manifest which a repository download goes by is read up to the limit too: an error which
+// cancels the restore job, after the second try which any mismatch with the manifest gets (the
+// local files are cleared first). An increment is downloaded, as the other tests of the
+// repository do, and the ordinary restore reads the manifest the same way.
+TEST_F(SnapshotLoaderTest, RepositoryDownloadRejectsATooLargeManifest) {
+    ManifestConfigGuard guard(true, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7501, 7502, 7503, 7511, 7512, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    std::string repo_path;
+    std::string root;
+    make_repository(remote_snapshot, 7511, 0, &repo_path, &root);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string manifest_path = fmt::format("{}/repo_7511/__idx_1/{}", storage_root_path,
+                                            SnapshotManifest::remote_file_name(7511, root));
+    int64_t manifest_bytes = 0;
+    ASSERT_TRUE(io::global_local_filesystem()->file_size(manifest_path, &manifest_bytes).ok());
+
+    for (bool too_large : {false, true}) {
+        MetaFileLimitGuard limit_guard(too_large ? manifest_bytes - 1 : manifest_bytes);
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 75L, 7501);
+        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.set_manifest_roots({{repo_path, root}});
+        loader.set_incremental_ranges({{repo_path, range}});
+        std::vector<int64_t> downloaded_tablet_ids;
+        Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                    &downloaded_tablet_ids);
+        if (too_large) {
+            expect_meta_file_too_large(st);
+            EXPECT_TRUE(loader.manifest_verified_tablets().empty());
+        } else {
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_EQ(std::vector<int64_t> {7501}, loader.manifest_verified_tablets());
+        }
     }
 }
 

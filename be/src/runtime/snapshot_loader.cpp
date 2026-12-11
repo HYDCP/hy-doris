@@ -563,10 +563,29 @@ Status write_snapshot_manifest(SnapshotManifest& manifest, const std::string& pa
     return Status::OK();
 }
 
-static Status read_local_file(const std::string& path, std::string* content) {
+// The error of a manifest or decomposed digest file larger than
+// config::restore_meta_file_max_bytes. It is an error of the file, as the other errors of the
+// manifest: the same file is as large the next time, so the restore job is cancelled at once
+// instead of the task being resent.
+static Status meta_file_too_large(const std::string& what) {
+    return Status::Error<ErrorCode::RESTORE_MANIFEST_MISMATCH, false>(
+            "{} is larger than the limit {} bytes (config restore_meta_file_max_bytes)", what,
+            config::restore_meta_file_max_bytes);
+}
+
+// Read a manifest or decomposed digest file downloaded from a repository into memory. `name` is
+// the file in the repository, for the error. A file larger than
+// config::restore_meta_file_max_bytes is not read.
+static Status read_meta_file(const std::string& path, const std::string& name,
+                             std::string* content) {
     io::FileReaderSPtr reader;
     RETURN_IF_ERROR(io::global_local_filesystem()->open_file(path, &reader));
-    content->resize(reader->size());
+    const int64_t size = static_cast<int64_t>(reader->size());
+    if (size > config::restore_meta_file_max_bytes) {
+        static_cast<void>(reader->close());
+        return meta_file_too_large(fmt::format("the file {} ({} bytes)", name, size));
+    }
+    content->resize(size);
     size_t bytes_read = 0;
     Status st = reader->read_at(0, Slice(content->data(), content->size()), &bytes_read);
     static_cast<void>(reader->close());
@@ -578,43 +597,63 @@ static Status read_local_file(const std::string& path, std::string* content) {
     return Status::OK();
 }
 
-Status fetch_prefix_digest_from_remote_be(const TRemoteTabletSnapshot& remote_tablet_snapshot,
-                                          const std::string& root,
-                                          RestoreDigestDecomposed* digest) {
-    // <storage_root>/snapshot/<time>.<seq>.<timeout>/<tablet_id>/rdigest, next to the manifest
-    std::string remote_parent;
-    RETURN_IF_ERROR(parent_path_of(remote_tablet_snapshot.remote_snapshot_path, &remote_parent));
-    const auto& addr = remote_tablet_snapshot.remote_be_addr;
-    std::string url = fmt::format(
-            "http://{}:{}/api/_tablet/_download?token={}&channel=ingest_binlog&file={}/{}",
-            addr.hostname, addr.port, remote_tablet_snapshot.remote_token, remote_parent,
-            RestoreDigestDecomposed::kLocalFileName);
-    std::string content;
-    auto fetch_cb = [&url, &content](HttpClient* client) {
-        content.clear();
+// Get a manifest or decomposed digest file of a remote BE into memory. `url` is the http download
+// of the file, it has the token so it is not told in the error, `what` is. The body is not read
+// past config::restore_meta_file_max_bytes, a larger file is an error.
+static Status fetch_meta_file(const std::string& url, const std::string& what,
+                              std::string* content) {
+    const int64_t limit = config::restore_meta_file_max_bytes;
+    bool too_large = false;
+    auto fetch_cb = [&url, &too_large, content, limit](HttpClient* client) {
+        content->clear();
         RETURN_IF_ERROR(client->init(url));
         client->set_timeout_ms(config::download_binlog_meta_timeout_ms);
-        return client->execute(&content);
+        Status st = client->execute([&too_large, content, limit](const void* data, size_t length) {
+            if (static_cast<int64_t>(content->size() + length) > limit) {
+                too_large = true;
+                return false;
+            }
+            content->append(static_cast<const char*>(data), length);
+            return true;
+        });
+        // The callback stops the body, which fails the request, but it is not an error to retry:
+        // the file is as large the next time.
+        return too_large ? Status::OK() : st;
     };
-    RETURN_IF_ERROR(HttpClient::execute_with_retry(3, 1, fetch_cb));
-    return RestoreDigestDecomposed::parse(content, root, remote_tablet_snapshot.remote_tablet_id,
-                                          digest);
+    Status st = HttpClient::execute_with_retry(3, 1, fetch_cb);
+    if (st.ok() && too_large) {
+        content->clear();
+        return meta_file_too_large(what);
+    }
+    return st;
 }
 
-// Get a file of the snapshot kept on a remote BE over its http download.
+// Get a manifest or decomposed digest file of the snapshot kept on a remote BE over its http
+// download.
 static Status fetch_file_from_remote_be(const TRemoteTabletSnapshot& remote_tablet_snapshot,
                                         const std::string& remote_file, std::string* content) {
     const auto& addr = remote_tablet_snapshot.remote_be_addr;
     std::string url =
             fmt::format("http://{}:{}/api/_tablet/_download?token={}&channel=ingest_binlog&file={}",
                         addr.hostname, addr.port, remote_tablet_snapshot.remote_token, remote_file);
-    auto fetch_cb = [&url, content](HttpClient* client) {
-        content->clear();
-        RETURN_IF_ERROR(client->init(url));
-        client->set_timeout_ms(config::download_binlog_meta_timeout_ms);
-        return client->execute(content);
-    };
-    return HttpClient::execute_with_retry(3, 1, fetch_cb);
+    return fetch_meta_file(
+            url, fmt::format("the file {} of the BE {}:{}", remote_file, addr.hostname, addr.port),
+            content);
+}
+
+Status fetch_prefix_digest_from_remote_be(const TRemoteTabletSnapshot& remote_tablet_snapshot,
+                                          const std::string& root,
+                                          RestoreDigestDecomposed* digest) {
+    // <storage_root>/snapshot/<time>.<seq>.<timeout>/<tablet_id>/rdigest, next to the manifest
+    std::string remote_parent;
+    RETURN_IF_ERROR(parent_path_of(remote_tablet_snapshot.remote_snapshot_path, &remote_parent));
+    std::string content;
+    RETURN_IF_ERROR(fetch_file_from_remote_be(
+            remote_tablet_snapshot,
+            fmt::format("{}/{}", remote_parent, RestoreDigestDecomposed::kLocalFileName),
+            &content));
+    return RestoreDigestDecomposed::parse(content, root, remote_tablet_snapshot.remote_tablet_id,
+                                          digest);
 }
 
 Status fetch_prefix_digest_from_remote_be_by_manifest(
@@ -1559,13 +1598,11 @@ Status SnapshotHttpDownloader::_fetch_manifest() {
     std::string url = fmt::format("{}&file={}/{}", _base_url, remote_parent,
                                   SnapshotManifest::kLocalFileName);
     std::string content;
-    auto fetch_cb = [&url, &content](HttpClient* client) {
-        content.clear();
-        RETURN_IF_ERROR(client->init(url));
-        client->set_timeout_ms(config::download_binlog_meta_timeout_ms);
-        return client->execute(&content);
-    };
-    RETURN_IF_ERROR(HttpClient::execute_with_retry(kDownloadFileMaxRetry, 1, fetch_cb));
+    RETURN_IF_ERROR(fetch_meta_file(url,
+                                    fmt::format("the manifest {}/{} of the BE {}:{}", remote_parent,
+                                                SnapshotManifest::kLocalFileName,
+                                                _remote_be_addr.hostname, _remote_be_addr.port),
+                                    &content));
 
     auto status = SnapshotManifest::parse(content, _remote_tablet_snapshot.manifest_root,
                                           _remote_tablet_id, &_manifest);
@@ -2266,10 +2303,9 @@ Status SnapshotLoader::_upload_prefix_digest(const std::string& src_path,
         *size = 0;
         return Status::OK();
     }
-    std::string content;
-    RETURN_IF_ERROR(read_local_file(local_file, &content));
-    *root = sha256_hex(content);
-    *size = static_cast<int64_t>(content.size());
+    // The root and the size are taken from the file as it is read in chunks: it is as large as the
+    // digest of the tablet is, and nothing here needs it in memory.
+    RETURN_IF_ERROR(compute_file_digests(local_file, nullptr, root, size));
     std::string remote_name = prefix_digest_remote_file_name(tablet_id, *root);
     size_t dot = remote_name.find_last_of('.');
     RETURN_IF_ERROR(upload_with_checksum(*_remote_fs, local_file,
@@ -2308,7 +2344,7 @@ Status SnapshotLoader::fetch_prefix_digest_to_dir(const std::string& remote_path
     std::string local_file = fmt::format("{}/rdigest.{}.download", local_parent, _task_id);
     RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_local_file(local_file, &content);
+    Status st = read_meta_file(local_file, remote_file, &content);
     static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
     RETURN_IF_ERROR(st);
     return RestoreDigestDecomposed::parse(content, root, remote_tablet_id, digest);
@@ -2330,7 +2366,7 @@ Status SnapshotLoader::fetch_prefix_digest_by_manifest_to_dir(const std::string&
     std::string local_file = fmt::format("{}/manifest.{}.download", tmp_dir, _task_id);
     RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_local_file(local_file, &content);
+    Status st = read_meta_file(local_file, remote_file, &content);
     static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
     RETURN_IF_ERROR(st);
     SnapshotManifest manifest;
@@ -2357,7 +2393,7 @@ Status SnapshotLoader::_fetch_remote_manifest(const std::string& remote_path,
     std::string local_file = fmt::format("{}/manifest.{}.download", local_parent, _task_id);
     RETURN_IF_ERROR(_remote_fs->download(remote_file, local_file));
     std::string content;
-    Status st = read_local_file(local_file, &content);
+    Status st = read_meta_file(local_file, remote_file, &content);
     static_cast<void>(io::global_local_filesystem()->delete_file(local_file));
     RETURN_IF_ERROR(st);
     return SnapshotManifest::parse(content, root, remote_tablet_id, manifest);

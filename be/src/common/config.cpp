@@ -268,6 +268,12 @@ DEFINE_mBool(enable_download_md5sum_check, "false");
 // (retrying would never help).
 DEFINE_mBool(restore_manifest_check, "true");
 DEFINE_mBool(restore_manifest_digest_check, "false");
+// The largest manifest, or decomposed digest (rdigest), file of a tablet snapshot which a restore
+// reads into memory whole, from a repository or from another BE: a larger file is an error, it is
+// not read. A decomposed digest is ~30 MB at most (2000 rowsets and 4096 marks of ~5 KB), a
+// manifest has ~200 bytes for each file of the tablet snapshot: the default is more than twice of
+// the first, and ~300 thousand files of the second.
+DEFINE_mInt64(restore_meta_file_max_bytes, "67108864");
 // number of RESTORE_DIGEST tasks (logical digest of a tablet, see olap/restore_digest) run at the
 // same time on this BE
 DEFINE_Int32(restore_digest_task_concurrency, "2");
