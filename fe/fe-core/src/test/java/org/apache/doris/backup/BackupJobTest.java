@@ -218,6 +218,10 @@ public class BackupJobTest {
 
         // Create second table in setUp to avoid Env initialization issues
         table2 = UnitTestUtil.createTable(db, tblId2, table2Name, partId2, idxId2, tabletId2, backendId, version);
+        // UnitTestUtil makes aggregate tables, whose logical digest is not asked for (the backend digests the
+        // duplicate and the unique tables only): the cases that look at the digest go on with duplicate tables
+        Deencapsulation.setField(db.getTableNullable(tblId), "keysType", KeysType.DUP_KEYS);
+        Deencapsulation.setField(table2, "keysType", KeysType.DUP_KEYS);
 
         catalog = Deencapsulation.newInstance(InternalCatalog.class);
         new Expectations(env) {
@@ -1770,6 +1774,63 @@ public class BackupJobTest {
             tbl.setEnableUniqueKeyMergeOnWrite(false);
             Deencapsulation.setField(tbl, "keysType", KeysType.DUP_KEYS);
         }
+    }
+
+    // The backend digests the duplicate and the unique tables only (restore_digest.cpp build_plan answers
+    // NOT_SUPPORTED for an aggregate table), and a restore never reuses an aggregate table: it is not asked for the
+    // digest, whatever the configs of the hidden state models and of the merge-on-write reuse say.
+    @Test
+    public void testLogicalDigestOfAggregateTableIsNotAskedFor() {
+        boolean origHidden = Config.restore_reuse_allow_hidden_state_models;
+        boolean origMow = Config.restore_reuse_mow;
+        OlapTable tbl = (OlapTable) db.getTableNullable(tblId);
+        try {
+            Deencapsulation.setField(tbl, "keysType", KeysType.AGG_KEYS);
+            int n = 0;
+            for (boolean hidden : new boolean[] {false, true}) {
+                for (boolean mow : new boolean[] {false, true}) {
+                    Config.restore_reuse_allow_hidden_state_models = hidden;
+                    Config.restore_reuse_mow = mow;
+                    job = new BackupJob("agg" + n++, dbId, UnitTestUtil.DB_NAME, tableRefsOf(UnitTestUtil.TABLE_NAME),
+                            13600 * 1000, BackupStmt.BackupContent.ALL, env, repo.getId(), 0);
+                    job.setLogicalDigest(true);
+                    List<SnapshotTask> tasks = runToSnapshotTasks(job);
+                    Assert.assertEquals(1, tasks.size());
+                    Assert.assertFalse("hidden " + hidden + ", mow " + mow, tasks.get(0).isComputeLogicalDigest());
+                    Assert.assertFalse(tasks.get(0).toThrift().isSetComputeLogicalDigest());
+                    // the manifest is not affected
+                    Assert.assertTrue(tasks.get(0).toThrift().isSetListFiles());
+                }
+            }
+            // the same table as a duplicate table is asked for it
+            Deencapsulation.setField(tbl, "keysType", KeysType.DUP_KEYS);
+            job = new BackupJob("agg" + n, dbId, UnitTestUtil.DB_NAME, tableRefsOf(UnitTestUtil.TABLE_NAME),
+                    13600 * 1000, BackupStmt.BackupContent.ALL, env, repo.getId(), 0);
+            job.setLogicalDigest(true);
+            Assert.assertTrue(runToSnapshotTasks(job).get(0).isComputeLogicalDigest());
+        } finally {
+            Config.restore_reuse_allow_hidden_state_models = origHidden;
+            Config.restore_reuse_mow = origMow;
+            Deencapsulation.setField(tbl, "keysType", KeysType.DUP_KEYS);
+        }
+    }
+
+    // The tablets of an aggregate table are not asked for the digest, so the job info has none of them, and SHOW
+    // BACKUP counts them as not asked, not as without a digest (which the backend could not compute).
+    @Test
+    public void testAggregateTableHasNoLogicalDigestInJobInfo() throws IOException {
+        OlapTable tbl = (OlapTable) db.getTableNullable(tblId);
+        Deencapsulation.setField(tbl, "keysType", KeysType.AGG_KEYS);
+        logicalDigestAsked = false;
+        // the backend reports none, as it was not asked
+        BackupJobInfo jobInfo = runBackupToSavedJobInfo(true, true, true, null);
+        Assert.assertNull(onlyIndex(jobInfo).getLogicalDigest(tabletId));
+        String json = new String(Files.readAllBytes(new File(job.getLocalJobInfoFilePath()).toPath()));
+        Assert.assertFalse(json, json.contains("\"lra\""));
+        Assert.assertFalse(json, json.contains("\"lna\""));
+        Assert.assertTrue(jobInfo.hasManifest());
+        List<String> info = job.getInfo();
+        Assert.assertEquals("RECORDED:digest=0,no_digest=0,not_asked=1", info.get(info.size() - 1));
     }
 
     @Test

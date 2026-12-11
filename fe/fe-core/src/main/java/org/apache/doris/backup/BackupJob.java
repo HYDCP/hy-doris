@@ -242,14 +242,22 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
      * restore_reuse_mow: the backup must have it when the switch is turned on later), are computed. A merge-on-write
      * table with a sequence column has no digest. A unique merge-on-read table is not reused by a restore unless the
      * source cluster allows the hidden state models (restore_reuse_allow_hidden_state_models), so its digest is
-     * neither computed nor recorded otherwise.
+     * neither computed nor recorded otherwise. An aggregate table has none: the backend digests the duplicate and the
+     * unique tables only (restore_digest.cpp build_plan answers NOT_SUPPORTED for the others), and a restore never
+     * reuses an aggregate table (AGGREGATE_TABLE), so it is not asked for it, and its tablets are counted as not
+     * asked, not as without a digest, in the LogicalDigest column of SHOW BACKUP. This only leaves out a flag of the
+     * snapshot task, which every backend accepts: a backend that is asked anyway (a job of an older frontend) answers
+     * NOT_SUPPORTED, which never fails the snapshot, and a restore treats a tablet without a digest as before.
      */
     private boolean computeLogicalDigestInSnapshot(OlapTable table) {
         if (!isLogicalDigest() || Config.isCloudMode() || getLogicalDigestSkipReason() != null) {
             return false;
         }
-        if (table.getKeysType() != KeysType.UNIQUE_KEYS) {
+        if (table.getKeysType() == KeysType.DUP_KEYS) {
             return true;
+        }
+        if (table.getKeysType() != KeysType.UNIQUE_KEYS) {
+            return false;
         }
         if (table.getEnableUniqueKeyMergeOnWrite()) {
             return !table.hasSequenceCol() && table.getSequenceMapCol() == null;
