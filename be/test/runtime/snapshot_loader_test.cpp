@@ -1976,7 +1976,8 @@ TEST_F(SnapshotLoaderTest, ManifestMismatchIsReportedAsInternalErrorWithPrefix) 
 // A remote file system over the local disk, only to download from: <remote path> is a local path.
 class LocalDirRemoteFileSystem : public io::RemoteFileSystem {
 public:
-    LocalDirRemoteFileSystem() : RemoteFileSystem("", "local_dir_remote", io::FileSystemType::S3) {}
+    explicit LocalDirRemoteFileSystem(io::FileSystemType type = io::FileSystemType::S3)
+            : RemoteFileSystem("", "local_dir_remote", type) {}
 
 protected:
     Status create_file_impl(const io::Path&, io::FileWriterPtr*,
@@ -2035,6 +2036,9 @@ public:
 
 // A remote file system over the local disk which also uploads (copies), to upload to.
 class LocalDirUploadFileSystem : public LocalDirRemoteFileSystem {
+public:
+    using LocalDirRemoteFileSystem::LocalDirRemoteFileSystem;
+
 protected:
     Status create_directory_impl(const io::Path& path, bool failed_if_exists) override {
         return io::global_local_filesystem()->create_directory(path, failed_if_exists);
@@ -2045,6 +2049,31 @@ protected:
     }
     Status rename_impl(const io::Path& orig, const io::Path& new_path) override {
         return io::global_local_filesystem()->rename(orig, new_path);
+    }
+};
+
+// A file system of the type of HDFS over the local disk: the upload replaces a file, but the rename
+// does not (it fails if the target is there), as the rename of HDFS and of the broker.
+class LocalDirHdfsFileSystem : public LocalDirUploadFileSystem {
+public:
+    LocalDirHdfsFileSystem() : LocalDirUploadFileSystem(io::FileSystemType::HDFS) {}
+
+protected:
+    Status delete_file_impl(const io::Path& file) override {
+        return io::global_local_filesystem()->delete_file(file);
+    }
+    Status upload_impl(const io::Path& local_file, const io::Path& remote_file) override {
+        RETURN_IF_ERROR(io::global_local_filesystem()->delete_file(remote_file));
+        return LocalDirUploadFileSystem::upload_impl(local_file, remote_file);
+    }
+    Status rename_impl(const io::Path& orig, const io::Path& new_path) override {
+        bool exists = false;
+        RETURN_IF_ERROR(io::global_local_filesystem()->exists(new_path, &exists));
+        if (exists) {
+            return Status::IOError("failed to rename from {} to {}: the target exists",
+                                   orig.native(), new_path.native());
+        }
+        return LocalDirUploadFileSystem::rename_impl(orig, new_path);
     }
 };
 
@@ -2197,6 +2226,121 @@ TEST_F(SnapshotLoaderTest, UploadRecordsPrefixDigestInManifest) {
         }
         EXPECT_EQ(tablet_files[tablet_id].size(), manifest.files.size());
     }
+}
+
+// The names of the files of a directory which end with .part, the temp files of the upload.
+static std::vector<std::string> temp_files_of(const std::string& dir) {
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    EXPECT_TRUE(io::global_local_filesystem()->list(dir, true, &files, &exists).ok()) << dir;
+    std::vector<std::string> temps;
+    for (const auto& file : files) {
+        if (file.file_name.ends_with(".part")) {
+            temps.push_back(file.file_name);
+        }
+    }
+    return temps;
+}
+
+// The upload of a snapshot which is done again, as the retry of a task is, uploads the manifest and
+// the decomposed digest to the names they have got already: they depend on the content only. The
+// rename of HDFS and of the broker fails if the target is there, the upload has to find the file
+// and go on.
+TEST_F(SnapshotLoaderTest, UploadAgainKeepsTheFilesUploadedBefore) {
+    int64_t tablet_id = 3801;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    std::string rdigest_content = "decomposed digest of the tablet";
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+
+    std::string idx_dir = fmt::format("{}/repo_up_again_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+    // what a crashed upload has left: a part of the manifest, in the temp file of the manifest
+    write_test_file(fmt::format("{}/__manifest__{}.part", idx_dir, tablet_id), "partial");
+
+    std::string manifest_file;
+    std::string manifest_md5;
+    std::string rdigest_file;
+    std::string rdigest_md5;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 80L + attempt, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirHdfsFileSystem>());
+        loader.set_write_manifest(true);
+        std::map<int64_t, std::vector<std::string>> tablet_files;
+        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+        ASSERT_TRUE(st.ok()) << "attempt " << attempt << ": " << st;
+        ASSERT_EQ(1, loader.uploaded_manifest_roots().count(tablet_id));
+        ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
+
+        std::string manifest = idx_dir + "/" +
+                               SnapshotManifest::remote_file_name(
+                                       tablet_id, loader.uploaded_manifest_roots().at(tablet_id));
+        std::string rdigest =
+                idx_dir + "/" +
+                prefix_digest_remote_file_name(tablet_id,
+                                               loader.uploaded_prefix_digest_roots().at(tablet_id));
+        std::string md5;
+        ASSERT_TRUE(io::global_local_filesystem()->md5sum(manifest, &md5).ok());
+        if (attempt == 0) {
+            manifest_file = manifest;
+            manifest_md5 = md5;
+            ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest, &rdigest_md5).ok());
+            rdigest_file = rdigest;
+        } else {
+            // the same names, the files are the ones of the first upload
+            EXPECT_EQ(manifest_file, manifest);
+            EXPECT_EQ(manifest_md5, md5);
+            EXPECT_EQ(rdigest_file, rdigest);
+            ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest, &md5).ok());
+            EXPECT_EQ(rdigest_md5, md5);
+        }
+        // no temp file is left
+        EXPECT_TRUE(temp_files_of(idx_dir).empty()) << attempt;
+        EXPECT_TRUE(temp_files_of(dest).empty()) << attempt;
+    }
+}
+
+// A file of the name which is not of the size of the uploaded one is not the file of the name:
+// nothing is replaced, the upload fails with it.
+TEST_F(SnapshotLoaderTest, UploadFailsWhenTheFileOfTheNameHasAnotherSize) {
+    int64_t tablet_id = 3901;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    std::string rdigest_content = "decomposed digest of the tablet";
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+
+    std::string idx_dir = fmt::format("{}/repo_up_size_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+    std::string rdigest_object =
+            idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, sha256_hex(rdigest_content));
+    write_test_file(rdigest_object, "not the decomposed digest of the tablet, at all");
+    std::string md5;
+    ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest_object, &md5).ok());
+
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 83L, tablet_id);
+    loader.use_remote_fs(std::make_shared<LocalDirHdfsFileSystem>());
+    loader.set_write_manifest(true);
+    std::map<int64_t, std::vector<std::string>> tablet_files;
+    Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("bytes"), std::string::npos) << st;
+    std::string md5_after;
+    ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest_object, &md5_after).ok());
+    EXPECT_EQ(md5, md5_after);
+    // the manifest, which comes after the decomposed digest, was not uploaded
+    EXPECT_FALSE(has_uploaded_manifest(idx_dir));
 }
 
 // Make a repository of the "remote" snapshot, as the upload does:

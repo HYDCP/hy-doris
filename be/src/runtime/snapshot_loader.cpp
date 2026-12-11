@@ -286,15 +286,50 @@ static Status write_loaded_tag(const std::string& snapshot_path, int64_t tablet_
     return writer->close();
 }
 
+// Makes the uploaded temp file the file `target`, whose name has the checksum of the content.
+//
+// The rename of HDFS and of the broker does not replace a file: it fails if `target` is there. An
+// upload which is done again finds the file it has uploaded before there: the retry of a task, or
+// another task of the same snapshot. The manifest and the decomposed digest of a tablet are
+// uploaded every time, to names which depend on their content only. The file at `target` can only
+// come from the rename of a temp file which was written and closed, so it is complete, and its
+// name tells its content: a file of the size of the temp file is the same file and stays, the temp
+// file is removed. A file of another size is not the file of the name: an error, nothing is
+// replaced.
+static Status rename_uploaded_file(io::RemoteFileSystem& fs, const std::string& temp,
+                                   const std::string& target, int64_t size) {
+    Status rename_status = fs.rename(temp, target);
+    if (rename_status.ok()) {
+        return rename_status;
+    }
+    bool target_exists = false;
+    if (!fs.exists(target, &target_exists).ok() || !target_exists) {
+        return rename_status; // the rename failed for another reason
+    }
+    int64_t target_size = -1;
+    RETURN_IF_ERROR(fs.file_size(target, &target_size));
+    if (target_size != size) {
+        return Status::InternalError(
+                "failed to rename {} to {}: {}. The file exists with {} bytes, the uploaded file "
+                "has {} bytes",
+                temp, target, rename_status.msg(), target_size, size);
+    }
+    LOG(INFO) << "the file " << target
+              << " is uploaded already, keep it. rename error: " << rename_status;
+    return fs.delete_file(temp);
+}
+
 Status upload_with_checksum(io::RemoteFileSystem& fs, std::string_view local_path,
                             std::string_view remote_path, std::string_view checksum) {
     auto full_remote_path = fmt::format("{}.{}", remote_path, checksum);
     switch (fs.type()) {
     case io::FileSystemType::HDFS:
     case io::FileSystemType::BROKER: {
+        int64_t size = 0;
+        RETURN_IF_ERROR(io::global_local_filesystem()->file_size(local_path, &size));
         std::string temp = fmt::format("{}.part", remote_path);
         RETURN_IF_ERROR(fs.upload(local_path, temp));
-        RETURN_IF_ERROR(fs.rename(temp, full_remote_path));
+        RETURN_IF_ERROR(rename_uploaded_file(fs, temp, full_remote_path, size));
         break;
     }
     case io::FileSystemType::S3:
