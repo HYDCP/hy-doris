@@ -68,7 +68,8 @@ public class RestoreReuseResult {
     public static final String DOWNLOAD_DIGEST_ERROR = "DOWNLOAD_DIGEST_ERROR";
     // The digest tasks did not finish in time.
     public static final String DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT";
-    // The version or a replica of the partition changed while verifying.
+    // The partition changed while verifying: its version (or a load committed into it), its replicas, the state token
+    // that kept it, or the binding of the staging replicas to them (atomic restore). The log of the job tells which.
     public static final String DOWNLOAD_CHANGED = "DOWNLOAD_CHANGED";
     // Atomic restore: a replica of the partition is on a backend that is not alive, or does not report the capability
     // of the local source snapshot (it was started again as another version), when the decision is fixed.

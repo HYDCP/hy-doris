@@ -325,6 +325,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // What the backup meta carried before it was cleared: backup table name -> its restore source and the restore
     // lineage of its partitions (by partition name), for the reverse L0 checks.
     private transient Map<String, BackupStamps> backupStamps = Maps.newHashMap();
+    // Atomic restore: the staging tablet to the tablet of the table being replaced it is bound to, as the candidates
+    // were selected. The binding is checked again when the decisions are fixed, see findChangeOfCandidate.
+    private transient Map<Long, TabletRef> atomicTabletBases = Collections.emptyMap();
 
     // the meta version is used when reading backup meta from file.
     // we do not persist this field, because this is just a temporary solution.
@@ -3461,6 +3464,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         digestSignatureToCandidate = Maps.newHashMap();
         verifyRound = 0;
         digestBatchTask = null;
+        atomicTabletBases = Collections.emptyMap();
     }
 
     /**
@@ -3578,6 +3582,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             Map<Long, TabletRef> tabletBases) {
         reuseCandidates.clear();
         reuseResult = null;
+        atomicTabletBases = tabletBases;
         Set<Pair<Long, Long>> keys = Sets.newHashSet();
         if (!Config.enable_restore_partition_reuse || Config.isCloudMode()
                 || (isAtomicRestore && !Config.enable_restore_atomic_reuse)
@@ -4257,11 +4262,22 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     /**
-     * Why a candidate that keeps its local data, or appends the increment, can not any more, as it was judged: the
-     * partition is gone or not at the version it was verified at, or a replica is not healthy at it (DOWNLOAD_CHANGED).
-     * Atomic restore: a replica is on a backend that can not make the local source snapshot of it, which is sent to
-     * the backend next (DOWNLOAD_BACKEND, see findReplicaBackendReject: the backend may have gone down or been started
-     * again as another version since the candidates were selected).
+     * Why a candidate that keeps its local data, or appends the increment, can not any more, as it was judged
+     * (DOWNLOAD_CHANGED, and what changed is logged): the partition is gone, or not at the version it was verified at
+     * (a load that is committed and not published yet counts, as it does when an atomic restore replaces the table,
+     * see checkAtomicLocalVersions), or a tablet has no replica or a replica is not healthy at the version, or the
+     * state token that keeps the partition (KEPT_STATE_TOKEN) is not the one of the backup any more. Atomic restore:
+     * the staging replicas are not bound to the replicas of the partition as they were (checkAtomicBinding): the
+     * snapshot task of a staging replica reads the local tablet on its backend, which a replica that was deleted,
+     * moved or added since the candidates were selected does not leave to it, and its failure would cancel the job.
+     * Also atomic restore: a replica is on a backend that can not make the local source snapshot of it, which is sent
+     * to the backend next (DOWNLOAD_BACKEND, see findReplicaBackendReject: the backend may have gone down or been
+     * started again as another version since the candidates were selected).
+     *
+     * <p>No more is looked at, as no more can make the data of a kept partition wrong or its load fail. A non-atomic
+     * restore holds the table and its partitions in the RESTORE state, which the tablet scheduler leaves alone and no
+     * load is committed into: no replica is added, repaired or moved, and the loss of one leaves the others as they
+     * were proved. For what is not asked again of a partition kept by the digest see checkKeptPartitions.
      *
      * @return the reason to download the partition, null if the candidate stands
      */
@@ -4273,17 +4289,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         tbl.readLock();
         try {
             Partition part = tbl.getPartition(candidate.partitionId);
-            if (part == null || part.getVisibleVersion() != candidate.digestVersion) {
+            String change = part == null ? "the partition is dropped" : findChangeOfPartition(db, tbl, part, candidate);
+            if (change != null) {
+                LOG.info("restore reuse: partition {}.{} changed since it was judged ({}), download it. job: {}",
+                        candidate.tableName, candidate.partitionName, change, jobId);
                 return RestoreReuseResult.DOWNLOAD_CHANGED;
-            }
-            for (MaterializedIndex index : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
-                for (Tablet tablet : index.getTablets()) {
-                    for (Replica replica : tablet.getReplicas()) {
-                        if (!RestoreReuseJudge.isReplicaHealthyAt(replica, candidate.digestVersion)) {
-                            return RestoreReuseResult.DOWNLOAD_CHANGED;
-                        }
-                    }
-                }
             }
             if (candidate.atomic) {
                 String backendReject = findReplicaBackendReject(part);
@@ -4301,9 +4311,46 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     /**
+     * What of the partition is not as the candidate was judged, see findChangeOfCandidate, null if all is. The caller
+     * holds the read lock of the table (the table being replaced, if the restore is atomic).
+     */
+    private String findChangeOfPartition(Database db, OlapTable tbl, Partition part, ReuseCandidate candidate) {
+        long version = candidate.digestVersion;
+        if (part.getVisibleVersion() != version || part.getNextVersion() != version + 1) {
+            return "it is at version " + part.getVisibleVersion() + " (next version " + part.getNextVersion()
+                    + ") and not at " + version;
+        }
+        if (RestoreReuseJudge.replicasUnhealthyAt(part, version) != null) {
+            return "a tablet has no replica, or a replica is not healthy at version " + version;
+        }
+        if (candidate.kept && RestoreReuseResult.KEPT_STATE_TOKEN.equals(candidate.reason)
+                && !hasStateToken(part, candidate.backupPartition.stateToken)) {
+            return "its state token " + PartitionStateToken.effective(part) + " is not the one of the backup, "
+                    + candidate.backupPartition.stateToken;
+        }
+        if (candidate.atomic) {
+            OlapTable stagingTbl = (OlapTable) db.getTableNullable(candidate.stagingTableId);
+            Preconditions.checkNotNull(stagingTbl, "the staging table %s of the candidate", candidate.stagingTableId);
+            String notBound = checkAtomicBinding(tbl, part, stagingTbl, atomicTabletBases);
+            if (notBound != null) {
+                return "it is not bound to the staging partition any more: " + notBound;
+            }
+        }
+        return null;
+    }
+
+    /**
      * The partitions that keep their local data must still be at the version of the backup, which no write is
      * allowed to change while the table is in the RESTORE state. A different version means a write that should not
      * have happened, the job fails with the reason rather than commit data that is not the backup.
+     *
+     * <p>A partition kept by its state token must still have the token as well (stillHasKeptStateToken), as the token
+     * is all that proves its data. A partition kept by the digest (KEPT_DIGEST_VERIFIED), or the base of an
+     * incremental append (INCREMENTAL_VERIFIED), is not asked for its token, nor for the health of its replicas: what
+     * proves it is the data of the replicas as the digests were computed, which an invalidation or a taint of the
+     * token afterwards does not change. The taint stays with the partition (stampStateToken and
+     * carryTaintToStagingPartitions), so that no name is given to it, and a replica that went wrong afterwards is
+     * repaired from the others, which were proved as well, or fails to load the local source, which cancels the job.
      */
     @VisibleForTesting
     Status checkKeptPartitions() {
@@ -4368,6 +4415,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 break;
             }
         }
+        return hasStateToken(part, backupToken);
+    }
+
+    // The partition has the state token of the backup partition, which is not absent, and the token is in effect.
+    private static boolean hasStateToken(Partition part, String backupToken) {
         String localToken = PartitionStateToken.effective(part);
         return localToken != null && localToken.equals(backupToken);
     }

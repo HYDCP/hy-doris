@@ -1415,6 +1415,88 @@ public class RestoreTokenReuseTest {
         assertAtomicDownloadsAll(job);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // what changed since the candidates were judged, when the decisions are fixed
+    // ---------------------------------------------------------------------------------------------
+
+    // Both partitions were judged to keep their data by their token, and p1 is not as it was when the replicas are
+    // created and the decisions are fixed: p1 is restored as it is without the reuse, p2 still keeps its data.
+    private void assertOnlyP1IsDownloaded(RestoreJob job) {
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(p1()), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertEquals(p1().getId(), task.getPartitionId());
+            Assertions.assertFalse(task.isRestoreLocalSource());
+        }
+    }
+
+    @Test
+    public void testKeepByTokenIsDownloadedWhenThePartitionIsTaintedWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        // an admin operation on a replica of p1: the version and the replicas are as they were
+        PartitionStateToken.taint(p1());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    @Test
+    public void testKeepByTokenIsDownloadedWhenTheTokenIsInvalidatedWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        // a change that keeps the version, such as a rollup job that finished
+        PartitionStateToken.invalidate(p1());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    @Test
+    public void testKeepByTokenIsDownloadedWhenTheTokenIsAnotherOneWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        setToken(p1(), "another-token");
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    // a load that was committed before the job started and is not published yet: the partition is about to change
+    @Test
+    public void testKeepByTokenIsDownloadedWhenALoadIsCommittedWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        p1().setNextVersion(V1 + 2);
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    @Test
+    public void testAtomicKeepByTokenIsDownloadedWhenAReplicaIsDeletedWhenTheDecisionsAreFixed() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        // the tablet scheduler drops a replica of the table being replaced after p1 was judged: the others are
+        // healthy, but a staging replica is bound to a backend that has no local tablet to read any more
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(2));
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        // only the staging partition of p2 is protected and loaded from the local source
+        Set<Long> stagingP2 = stagingPartitionIds(job, p2());
+        Assertions.assertEquals(stagingP2, job.getLocalSourceStagingPartitions());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(stagingP2.contains(task.getPartitionId()), task.isRestoreLocalSource());
+        }
+    }
+
     @Test
     public void testReplicaBackendsAreAConditionOfTheTokenChain() {
         RestoreReuseJudge.Input in = tokenInput();

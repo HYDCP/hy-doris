@@ -2147,6 +2147,77 @@ public class RestoreReuseTest {
         Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
     }
 
+    // A load that was committed before the job started and is not published yet: the version is still the one of the
+    // backup and the digests prove it, but the partition is about to change.
+    @Test
+    public void testLoadCommittedWhileVerifyingDownloads() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        p1().setNextVersion(V1 + 2);
+        waitDigests(job);
+        Assertions.assertEquals(1, job.getReuseResult().getKeptPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, job.getReuseResult().getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    // why the candidate of the partition does not stand when the decisions are fixed, null if it stands
+    private String changeOf(RestoreJob job, Partition part) {
+        return Deencapsulation.invoke(job, "findChangeOfCandidate", db, candidateOf(job, part));
+    }
+
+    // A tablet without a replica proves nothing, whatever the digests said of the replicas it had.
+    @Test
+    public void testTabletWithoutReplicaWhileVerifyingChangesTheCandidate() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Assertions.assertNull(changeOf(job, p1()));
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        for (Replica replica : Lists.newArrayList(tablet.getReplicas())) {
+            tablet.deleteReplica(replica);
+        }
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+    }
+
+    // A non-atomic restore holds the partitions in the RESTORE state: no replica is added, repaired or moved while it
+    // runs, and the loss of one leaves the others as the digests proved them.
+    @Test
+    public void testNonAtomicLostReplicaWhileVerifyingKeepsThePartition() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(0));
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertTrue(versionInfo(job).isEmpty());
+    }
+
+    // What proves a partition kept by the digest is the data the digests were computed of, not the token: a taint of
+    // the token afterwards (an admin operation on a replica) changes neither the decision nor the check before the
+    // commit, and the taint stays on the partition, which is not given a name.
+    @Test
+    public void testPartitionProvedByTheDigestKeepsWhenItsTokenIsTaintedWhileVerifying() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        PartitionStateToken.taint(p1());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertEquals(2, job.getReuseResult().countKeptReason(RestoreReuseResult.KEPT_DIGEST_VERIFIED));
+        Assertions.assertTrue(job.checkKeptPartitions().ok());
+        Deencapsulation.setField(job, "state", RestoreJobState.COMMITTING);
+        Status st = job.allTabletCommitted(false);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertTrue(PartitionStateToken.isTainted(p1()));
+        Assertions.assertNull(PartitionStateToken.effective(p1()));
+        Assertions.assertFalse(PartitionStateToken.isTainted(p2()));
+    }
+
     // ---------------------------------------------------------------------------------------------
     // cancel, persistence and replay, the recheck before commit
     // ---------------------------------------------------------------------------------------------
@@ -3216,6 +3287,87 @@ public class RestoreReuseTest {
         String download = job.getFullInfo().stream().filter(x -> x.contains("atomic_local")).findFirst().orElse("");
         Assertions.assertTrue(download.contains("\"linked_bytes\":0"), download);
         Assertions.assertTrue(download.contains("\"copied_bytes\":" + 500 * replicasOf(p1())), download);
+    }
+
+    // The table being replaced stays NORMAL during an atomic restore: its replicas are repaired and balanced as usual.
+    // The staging replicas are bound to them, and the snapshot task of a staging replica reads the local tablet on its
+    // backend. A partition that is not bound as it was when the decisions are fixed is downloaded as it is without
+    // the reuse, and the other one keeps its data.
+    private void assertOnlyP1IsDownloadedWhenTheBindingChanged(RestoreJob job) {
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        OlapTable stagingTbl = staging(job);
+        Partition stagingP1 = stagingTbl.getPartition(p1().getName());
+        Partition stagingP2 = stagingTbl.getPartition(p2().getName());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertNull(result.getKept(stagingTbl.getId(), stagingP1.getId()));
+        Assertions.assertNotNull(result.getKept(stagingTbl.getId(), stagingP2.getId()));
+        Assertions.assertEquals(Sets.newHashSet(stagingP2.getId()), job.getLocalSourceStagingPartitions());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(stagingP1) + replicasOf(stagingP2), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            boolean ofP2 = task.getPartitionId() == stagingP2.getId();
+            Assertions.assertEquals(ofP2, task.isRestoreLocalSource());
+            Assertions.assertEquals(ofP2, task.getVersion() == V1);
+        }
+    }
+
+    // a replica of p1 on another backend, healthy at the version of the backup
+    private Replica newReplicaOfP1(long backendId) {
+        return new Replica(90000000L + backendId, backendId, ReplicaState.NORMAL, V1,
+                tbl2.getSchemaHashByIndexId(p1().getBaseIndex().getId()));
+    }
+
+    @Test
+    public void testAtomicDeletedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a replica of p1 is dropped after the digests are computed: the others are healthy
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(2));
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicMigratedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a replica of p1 is moved to another backend, where it is healthy at the version of the backup: the
+        // backend of the first staging replica has no local tablet to read any more
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(0));
+        tablet.addReplica(newReplicaOfP1(CatalogMocker.BACKEND3_ID + 1), true);
+        Assertions.assertEquals(3, tablet.getReplicas().size());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicAddedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a healthy replica is added to p1: the staging replicas are bound to the replicas it had
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.addReplica(newReplicaOfP1(CatalogMocker.BACKEND3_ID + 1), true);
+        Assertions.assertEquals(4, tablet.getReplicas().size());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicTabletWithoutReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        for (Replica replica : Lists.newArrayList(tablet.getReplicas())) {
+            tablet.deleteReplica(replica);
+        }
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
     }
 
     @Test

@@ -963,7 +963,9 @@ public final class RestoreReuseJudge {
         return in.replicaBackendReject;
     }
 
-    private static String replicasUnhealthyAt(Partition localPartition, long version) {
+    // A tablet without a replica proves nothing, so it counts as unhealthy. Also asked when the decisions of a job are
+    // fixed (RestoreJob#findChangeOfCandidate), for the replicas as they are then.
+    static String replicasUnhealthyAt(Partition localPartition, long version) {
         for (MaterializedIndex index : localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
             for (Tablet tablet : index.getTablets()) {
                 if (tablet.getReplicas().isEmpty()) {
