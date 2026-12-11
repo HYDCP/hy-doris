@@ -17,6 +17,8 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.alter.IndexChangeJob;
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.AdminSetReplicaStatusStmt;
 import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.RollupRenameClause;
@@ -52,6 +54,7 @@ import org.apache.doris.transaction.TransactionState.TxnSourceType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -301,25 +304,63 @@ public class PartitionStateTokenInvalidateTest {
         replica.setBad(false);
     }
 
+    // the partition is dropped from the table into the recycle bin, its tablets stay in the inverted index
+    private void recycle(CatalogRecycleBin recycleBin) {
+        Assertions.assertSame(partition, table.dropPartitionAndReserveTablet(partition.getName()));
+        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
+                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
+                new ReplicaAllocation((short) 3), false, true));
+        Assertions.assertNull(table.getPartition(partition.getId()));
+    }
+
     @Test
-    public void testRecoverPartitionInvalidates() throws Exception {
-        // RECOVER PARTITION, as the follower replays it: while the partition was in the recycle bin its replicas
-        // could be changed and its indexes renamed with nothing to invalidate it
+    public void testRecoverPartitionTaints() throws Exception {
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        long backendId = CatalogTestUtil.testBackendId1;
+        long tabletId = CatalogTestUtil.testTabletId1;
+        // While the partition is in the recycle bin its tablets are in the inverted index and the table is there, so
+        // an admin operation on a replica of one of them is allowed, and does not find the partition in the table to
+        // taint it
+        name("aaaa");
+        recycle(recycleBin);
+        env.replaySetReplicaStatus(new SetReplicaStatusOperationLog(backendId, tabletId, ReplicaStatus.BAD, -1L));
+        Assertions.assertTrue(Env.getCurrentInvertedIndex().getReplica(tabletId, backendId).isBad());
+        Assertions.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+
+        // RECOVER PARTITION, as the follower replays it: the partition is tainted, as no name may be given to it
+        recycleBin.replayRecoverPartition(table, partition.getId(), null);
+        Assertions.assertSame(partition, table.getPartition(partition.getId()));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        // not named by a backup either
+        Config.restore_state_token_track = true;
+        env.namePartitionsWithoutStateToken(db, table);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Mockito.verify(env.getEditLog(), Mockito.never()).logSetPartitionStateToken(Mockito.any());
+    }
+
+    @Test
+    public void testRecoverPartitionOnTheMasterTaints() throws Exception {
         CatalogRecycleBin recycleBin = new CatalogRecycleBin();
         name("aaaa");
-        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
-                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
-                new ReplicaAllocation((short) 3), false, true));
-        recycleBin.replayRecoverPartition(table, partition.getId(), null);
+        recycle(recycleBin);
+        Mockito.verify(env.getEditLog(), Mockito.never()).logRecoverPartition(Mockito.any());
+        recycleBin.recoverPartition(db.getId(), table, partition.getName(), -1L, null);
+        Assertions.assertSame(partition, table.getPartition(partition.getId()));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
         Assertions.assertNull(PartitionStateToken.effective(partition));
-        Assertions.assertTrue(partition.getStateToken().isBad());
-        // a tainted one stays tainted
-        PartitionStateToken.taint(partition);
-        Assertions.assertTrue(recycleBin.recyclePartition(db.getId(), table.getId(), table.getName(), partition,
-                null, null, new DataProperty(DataProperty.DEFAULT_STORAGE_MEDIUM),
-                new ReplicaAllocation((short) 3), false, true));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logRecoverPartition(Mockito.any());
+
+        // a partition that never had a token is tainted too, and one that is tainted stays tainted
+        partition.setStateToken(null);
+        recycle(recycleBin);
+        recycleBin.recoverPartition(db.getId(), table, partition.getName(), -1L, null);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        recycle(recycleBin);
         recycleBin.replayRecoverPartition(table, partition.getId(), null);
         Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
     }
 
     @Test
@@ -459,6 +500,46 @@ public class PartitionStateTokenInvalidateTest {
         PartitionStateToken.taint(partition);
         job.omitStateTokenOfTaintedPartitions();
         Assertions.assertNull(partInfo.stateToken);
+    }
+
+    // The OP_INVERTED_INDEX_JOB log of a job of the partition of the test table, as a follower reads it.
+    private IndexChangeJob loggedIndexChangeJob(long jobId, String state, long finishedTimeMs) {
+        return GsonUtils.GSON.fromJson(String.format("{\"jobId\":%d,\"jobState\":\"%s\",\"dbId\":%d,"
+                + "\"tableId\":%d,\"partitionId\":%d,\"finishedTimeMs\":%d}", jobId, state, db.getId(),
+                table.getId(), partition.getId(), finishedTimeMs), IndexChangeJob.class);
+    }
+
+    @Test
+    public void testAnIndexChangeJobTaintsNothingUntilItIsCancelled() throws Exception {
+        Config.restore_state_token_track = true;
+        SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
+        name("aaaa");
+
+        // created: the token is kept, the backup and the restore ask the job instead
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
+        Assertions.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        Assertions.assertEquals(Sets.newHashSet(partition.getId()),
+                schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().get(table.getId()));
+
+        // finished: the token no longer names the files, and the partition is not tainted, so that a backup names it
+        // again (and a restore of that backup keeps the partition the next time)
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        Assertions.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+        env.namePartitionsWithoutStateToken(db, table);
+        Assertions.assertNotNull(PartitionStateToken.effective(partition));
+        Assertions.assertNotEquals("aaaa", PartitionStateToken.effective(partition));
+
+        // cancelled: the replicas may differ, the partition is tainted and a backup does not name it
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "WAITING_TXN", -1L));
+        Assertions.assertNotNull(PartitionStateToken.effective(partition));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "CANCELLED", 6000L));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        env.namePartitionsWithoutStateToken(db, table);
+        Assertions.assertNull(PartitionStateToken.effective(partition));
     }
 
     // a new partition of the test table, at the initial version

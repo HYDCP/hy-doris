@@ -131,6 +131,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class SchemaChangeHandler extends AlterHandler {
@@ -3327,6 +3328,8 @@ public class SchemaChangeHandler extends AlterHandler {
                     indexChangeJob.setPartitionId(partitionId);
                     indexChangeJob.setPartitionName(partitionName);
 
+                    // The job does not change the state token of the partition, nor taint it, until it finishes or
+                    // is cancelled: a backup and a restore ask the jobs, see IndexChangeJob#mayChangeIndexFilesSince.
                     addIndexChangeJob(indexChangeJob);
 
                     // write edit log
@@ -3359,6 +3362,40 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
         return false;
+    }
+
+    /**
+     * The ids of the partitions that have an inverted index job that is not done, by the id of the table. A restore
+     * asks for it when it holds the tables in the RESTORE state or in an atomic restore, for which no job can be
+     * created any more (OlapTable#checkNormalStateForAlter). See getPartitionIdsOfIndexChangeJobsSince for the lock.
+     */
+    public Map<Long, Set<Long>> getPartitionIdsOfUnfinishedIndexChangeJobs() {
+        return getPartitionIdsOfIndexChangeJobs(job -> !job.isDone());
+    }
+
+    /**
+     * The ids of the partitions that have an inverted index job that may change the index files of their replicas at
+     * or after the time (IndexChangeJob#mayChangeIndexFilesSince: not done, or ended at or after the time), by the id
+     * of the table. A backup asks for it with the time it was created at. Takes no lock, so a caller may hold the lock
+     * of a table (it never takes the lock of a job, see IndexChangeJob#mayChangeIndexFilesSince): the jobs are in a
+     * concurrent map, and a job that is added meanwhile may be missed, which is a job that was created after the
+     * snapshots of the backup were taken. A job that is done is removed after Config#history_job_keep_max_second
+     * (clearExpireFinishedOrCancelledIndexChangeJobs), so a job that ended at or after the time is found as long as the
+     * time is not older than that.
+     */
+    public Map<Long, Set<Long>> getPartitionIdsOfIndexChangeJobsSince(long sinceMs) {
+        return getPartitionIdsOfIndexChangeJobs(job -> job.mayChangeIndexFilesSince(sinceMs));
+    }
+
+    private Map<Long, Set<Long>> getPartitionIdsOfIndexChangeJobs(Predicate<IndexChangeJob> filter) {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        for (IndexChangeJob job : indexChangeJobs.values()) {
+            if (filter.test(job)) {
+                partitionIds.computeIfAbsent(job.getTableId(), tableId -> Sets.newHashSet())
+                        .add(job.getPartitionId());
+            }
+        }
+        return partitionIds;
     }
 
     public void replayIndexChangeJob(IndexChangeJob indexChangeJob) throws MetaNotFoundException {

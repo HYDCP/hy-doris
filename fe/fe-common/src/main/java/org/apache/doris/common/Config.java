@@ -3124,45 +3124,59 @@ public class Config extends ConfigBase {
             "分区级复用（以及打开时的增量追加）是否也用于原子恢复（还需要打开 "
                     + "enable_restore_partition_reuse）：被替换的表中被证明与备份逻辑相同的分区，"
                     + "用被替换表 tablet 的本地快照（硬链接，跨盘时拷贝）放进暂存表，而不是下载。只用于 schema 没有变化、"
-                    + "且暂存副本与被替换表的副本一一绑定的表。这样的分区如果在替换表之前版本变了，恢复失败（被替换的表不受影响）"
+                    + "且暂存副本与被替换表的副本一一绑定的表，并且保存在 tablet 元数据里的表属性（binlog、compaction、压缩、"
+                    + "行存、索引等）与备份中的表相同（保留的 tablet 沿用被替换表的元数据，不同时该分区改为下载）。"
+                    + "这样的分区如果在替换表之前版本变了，恢复失败（被替换的表不受影响）"
                     + "。默认关闭，关闭时原子恢复的行为与原来相同。",
             "Whether partition level reuse (and the incremental append, if enabled) also works for an atomic restore "
                     + "(needs enable_restore_partition_reuse too): the partitions of the table being replaced that are "
                     + "proved logically equal to the backup are made into the staging table by a local snapshot (hard "
                     + "links, or a copy on another disk) of the tablets of the table being replaced instead of a "
-                    + "download. Only for a table whose schema is not changed and whose staging replicas are bound to "
-                    + "the replicas of the table being replaced. If the version of such a partition changed before the "
-                    + "tables are replaced, the restore fails (the table being replaced is not touched). Disabled by "
-                    + "default, the atomic restore behaves as before if disabled."})
+                    + "download. Only for a table whose schema is not changed, whose staging replicas are bound to "
+                    + "the replicas of the table being replaced, and whose table properties that are kept in the meta "
+                    + "of a tablet (binlog, compaction, compression, row store, indexes, ...) are the same as those of "
+                    + "the table in the backup (a kept tablet keeps the meta of the table being replaced, so with "
+                    + "other values the partition is downloaded). If the version of such a partition changed before "
+                    + "the tables are replaced, the restore fails (the table being replaced is not touched). Disabled "
+                    + "by default, the atomic restore behaves as before if disabled."})
     public static boolean enable_restore_atomic_reuse = false;
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "带分区级复用的原子恢复（enable_restore_atomic_reuse）：快照任务是否直接把保留分区的本地数据装"
                     + "载进暂存 tablet（在 BE 的快照线程池上），让提交阶段的移动任务只做核对。为 false 时由移动任务装载，"
                     + "它的线程池每个 BE 只有一个线程；两种方式下，保留分区的移动失败都最多重试 "
-                    + "restore_local_source_task_max_retry 次。旧版本的 BE 会忽略它，"
-                    + "仍由移动任务装载。在发送快照任务时读取，修改不影响正在运行的作业。",
+                    + "restore_local_source_task_max_retry 次。不认识它的 BE 仍由移动任务装载；"
+                    + "连本地来源快照任务也不认识的 BE（例如作业决定复用后被回滚成旧版本）回的是普通快照，"
+                    + "作业会因此被取消，并说明原因。在发送快照任务时读取，修改不影响正在运行的作业。",
             "Atomic restore with partition level reuse (enable_restore_atomic_reuse): whether the snapshot task loads "
                     + "the local data of a kept partition into the staging tablet at once (on the snapshot worker pool "
                     + "of the backend), so that the move task of the commit only checks it. If false the move task "
                     + "loads it, on the pool of one thread per backend; a failed move of a kept partition is retried "
-                    + "up to restore_local_source_task_max_retry times either way. A backend of an old version ignores "
-                    + "it and loads by the move. Read when the snapshot tasks are sent, a running job is not affected "
-                    + "by a change."})
+                    + "up to restore_local_source_task_max_retry times either way. A backend that does not know it "
+                    + "still loads by the move; a backend that does not know the local source snapshot task either "
+                    + "(e.g. rolled back to an old version after the job decided the reuse) answers with an ordinary "
+                    + "snapshot, and the job is cancelled with the reason. Read when the snapshot tasks are sent, a "
+                    + "running job is not affected by a change."})
     public static boolean restore_reuse_kept_load_at_snapshot = true;
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "恢复作业是否只在每个 follower FE（包括 master，不包括 observer）"
                     + "和每个存活的 BE 都在心跳里汇报了相应能力时，才使用分区级复用（摘要任务、本地来源快照和增量追加）"
                     + "。旧版本的节点不会汇报，这时作业与原来一样下载全部数据，并记录原因 MIXED_VERSIONS。"
-                    + "只在作业开始决定复用时检查一次。为 false 时跳过检查：作业可能发出旧版本 BE 不认识的任务，"
+                    + "作业开始决定复用时检查所有节点一次（此时不在线的 BE 被跳过）；原子恢复还会在判断每个分区、"
+                    + "确定复用决定时，再检查该分区各副本所在的 BE：不在线或没有汇报能力的，该分区改为下载。"
+                    + "为 false 时跳过能力检查（BE 仍须在线）：作业可能发出旧版本 BE 不认识的任务，"
                     + "也可能被旧版本 FE 接手，导致作业失败或卡住。只用于实验。",
             "Whether a restore job uses partition level reuse (the digest tasks, the local source snapshot and the "
                     + "incremental append) only if every follower frontend (the master included, the observers "
                     + "excluded) and every alive backend reports the capability of it in the heartbeat. A node of an "
                     + "old version does not report it, then the job downloads all the data as before and the reason "
-                    + "MIXED_VERSIONS is recorded. It is checked once, when the job starts to decide the reuse. If "
-                    + "false, the check is skipped: a restore job may then send tasks that an old backend does not "
+                    + "MIXED_VERSIONS is recorded. All the nodes are checked once, when the job starts to decide the "
+                    + "reuse (a backend that is not alive is skipped then); an atomic restore also checks the "
+                    + "backends of the replicas of each partition when the partition is judged and when the "
+                    + "decisions are fixed: a partition with a replica on a backend that is not alive, or does not "
+                    + "report the capability, is downloaded. If false, the check of the capability is skipped (the "
+                    + "backends must be alive still): a restore job may then send tasks that an old backend does not "
                     + "know, and be taken over by an old frontend, which fails the job or makes it wait. For "
                     + "experiments only."})
     public static boolean restore_reuse_require_capability = true;

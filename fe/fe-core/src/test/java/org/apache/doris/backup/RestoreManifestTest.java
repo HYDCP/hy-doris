@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.ShowRestoreStmt;
 import org.apache.doris.analysis.StorageBackend;
@@ -81,6 +82,7 @@ public class RestoreManifestTest {
         mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(Mockito.mock(SchemaChangeHandler.class));
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
     }
 

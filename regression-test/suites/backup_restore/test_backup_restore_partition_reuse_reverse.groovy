@@ -21,7 +21,7 @@ import groovy.json.JsonSlurper
 // of B carry the lineage that points to A), then B is backed up and restored back onto A. The partitions of A have no
 // lineage, but the source partitions in the backup of B carry one that points to them, so the partitions of A that B
 // did not change are kept and not downloaded, and the one that B changed is downloaded.
-suite("test_backup_restore_partition_reuse_reverse", "backup_restore") {
+suite("test_backup_restore_partition_reuse_reverse", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The other switches of the reuse that change
     // what the case checks are set to their defaults, so the case does not depend on the config of the cluster.

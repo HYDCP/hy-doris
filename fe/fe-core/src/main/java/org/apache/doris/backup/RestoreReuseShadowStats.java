@@ -101,7 +101,10 @@ public class RestoreReuseShadowStats {
         // with a delete sign. Never trusted, whatever restore_reuse_allow_hidden_state_models says.
         HIDDEN_STATE_MOW_DIGEST_V1,
         // A unique merge-on-read table: the overwritten versions of a key are hidden state, a later delete predicate
-        // makes them visible again. Not reused unless restore_reuse_allow_hidden_state_models.
+        // makes them visible again. Not reused unless restore_reuse_allow_hidden_state_models. One with a sequence
+        // column (or a sequence mapping) is never reused: a base compaction drops a row with a delete sign and the
+        // rows below it, so the local base may lack a deleted row that the base of the backup still has, and a later
+        // row of a smaller sequence value wins where it loses in the backup (the backend has no digest of it).
         HIDDEN_STATE_MOR,
         // A frontend or a backend of the cluster does not report the capability of partition level reuse (an old
         // version, a rolling upgrade or rollback), the job downloads all the data. Only the reason is counted.
@@ -272,13 +275,16 @@ public class RestoreReuseShadowStats {
      * without a sequence column is covered by the digest of algorithm version 2, and is reused only when
      * Config.restore_reuse_mow is on (it takes precedence over restore_reuse_allow_hidden_state_models, which does
      * not apply to it); one with a sequence column never is. A unique merge-on-read table is reused only when
-     * Config.restore_reuse_allow_hidden_state_models is on.
+     * Config.restore_reuse_allow_hidden_state_models is on, and one with a sequence column never is.
      */
     public static Unsupported checkHiddenState(OlapTable localTbl) {
         if (localTbl.getKeysType() != KeysType.UNIQUE_KEYS) {
             return Unsupported.NONE;
         }
         if (!localTbl.getEnableUniqueKeyMergeOnWrite()) {
+            if (localTbl.hasSequenceCol() || localTbl.getSequenceMapCol() != null) {
+                return Unsupported.HIDDEN_STATE_MOR;
+            }
             return Config.restore_reuse_allow_hidden_state_models ? Unsupported.NONE : Unsupported.HIDDEN_STATE_MOR;
         }
         if (!Config.restore_reuse_mow) {
@@ -545,7 +551,7 @@ public class RestoreReuseShadowStats {
         json.addProperty("download_not_supported", actual.countReasons(RestoreReuseResult.DOWNLOAD_DIGEST_ERROR));
         json.addProperty("download_sample_failed", actual.countReasons(RestoreReuseResult.DOWNLOAD_SAMPLE_FAILED));
         json.addProperty("download_other", actual.countReasons(RestoreReuseResult.DOWNLOAD_CHANGED,
-                RestoreReuseResult.DOWNLOAD_VERIFY_ERROR));
+                RestoreReuseResult.DOWNLOAD_BACKEND, RestoreReuseResult.DOWNLOAD_VERIFY_ERROR));
         if (Config.enable_restore_atomic_reuse || actual.getKeptAtomicPartitions() > 0
                 || actual.getIncrementalAtomicPartitions() > 0) {
             // the partitions of an atomic restore made from the local snapshot of the table being replaced

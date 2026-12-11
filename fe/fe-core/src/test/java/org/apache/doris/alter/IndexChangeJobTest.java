@@ -19,6 +19,7 @@ package org.apache.doris.alter;
 
 import org.apache.doris.analysis.AlterClause;
 import org.apache.doris.analysis.Analyzer;
+import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.BuildIndexClause;
 import org.apache.doris.analysis.CancelAlterTableStmt;
 import org.apache.doris.analysis.CreateIndexClause;
@@ -26,6 +27,10 @@ import org.apache.doris.analysis.DropIndexClause;
 import org.apache.doris.analysis.IndexDef;
 import org.apache.doris.analysis.ShowAlterStmt;
 import org.apache.doris.analysis.TableName;
+import org.apache.doris.backup.BackupJob;
+import org.apache.doris.backup.BackupJobInfo;
+import org.apache.doris.backup.BackupMeta;
+import org.apache.doris.backup.SnapshotInfo;
 import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -40,10 +45,12 @@ import org.apache.doris.catalog.Partition.PartitionState;
 import org.apache.doris.catalog.PartitionStateToken;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.task.AgentTask;
@@ -55,6 +62,7 @@ import org.apache.doris.transaction.GlobalTransactionMgr;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.Assert;
@@ -65,8 +73,10 @@ import org.junit.rules.ExpectedException;
 
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class IndexChangeJobTest {
 
@@ -821,8 +831,10 @@ public class IndexChangeJobTest {
         return partition;
     }
 
-    // Creates an inverted index on the test table of the master and a BUILD INDEX job of it, in WAITING_TXN.
-    private static IndexChangeJob createBuildIndexJob(SchemaChangeHandler schemaChangeHandler) throws UserException {
+    // Creates an inverted index on the test table of the master and a job of it in WAITING_TXN: a BUILD INDEX job, or
+    // a DROP INDEX job that drops the index again.
+    private static IndexChangeJob createIndexChangeJob(SchemaChangeHandler schemaChangeHandler, boolean isDrop)
+            throws UserException {
         Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
         OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
         String indexName = "index1";
@@ -838,15 +850,25 @@ public class IndexChangeJobTest {
         alterClauses.add(createIndexClause);
         schemaChangeHandler.process(alterClauses, db, olapTable);
         alterClauses.clear();
-        BuildIndexClause buildIndexClause = new BuildIndexClause(tableName, indexName, null, false);
-        buildIndexClause.analyze(analyzer);
-        alterClauses.add(buildIndexClause);
+        if (isDrop) {
+            DropIndexClause dropIndexClause = new DropIndexClause(indexName, false, tableName, false);
+            dropIndexClause.analyze(analyzer);
+            alterClauses.add(dropIndexClause);
+        } else {
+            BuildIndexClause buildIndexClause = new BuildIndexClause(tableName, indexName, null, false);
+            buildIndexClause.analyze(analyzer);
+            alterClauses.add(buildIndexClause);
+        }
         schemaChangeHandler.process(alterClauses, db, olapTable);
         Map<Long, IndexChangeJob> indexChangeJobMap = schemaChangeHandler.getIndexChangeJobs();
         Assert.assertEquals(1, indexChangeJobMap.size());
         IndexChangeJob indexChangeJob = indexChangeJobMap.values().stream().findAny().get();
         Assert.assertEquals(IndexChangeJob.JobState.WAITING_TXN, indexChangeJob.getJobState());
         return indexChangeJob;
+    }
+
+    private static IndexChangeJob createBuildIndexJob(SchemaChangeHandler schemaChangeHandler) throws UserException {
+        return createIndexChangeJob(schemaChangeHandler, false);
     }
 
     // Replays the logged job on the follower catalog, as EditLog does with OP_INVERTED_INDEX_JOB.
@@ -857,9 +879,52 @@ public class IndexChangeJobTest {
         FakeEnv.setEnv(masterEnv);
     }
 
+    // The partition of the test table is the only one that has an inverted index job that is not done.
+    private static void assertOnlyThePartitionHasAJobThatIsNotDone(SchemaChangeHandler schemaChangeHandler) {
+        Map<Long, Set<Long>> partitionIdsOfTables = schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs();
+        Assert.assertEquals(Sets.newHashSet(CatalogTestUtil.testTableId1), partitionIdsOfTables.keySet());
+        Assert.assertEquals(Sets.newHashSet(CatalogTestUtil.testPartitionId1),
+                partitionIdsOfTables.get(CatalogTestUtil.testTableId1));
+    }
+
+    // The tasks of the job change the index files of the replicas in place while the table is NORMAL and the version
+    // stays the same. The job neither taints the partition nor invalidates its token when it is created, on the master
+    // and in the replay: a backup and a restore ask the jobs instead (IndexChangeJob#mayChangeIndexFilesSince).
+    private void assertCreatingTheJobChangesNoStateToken(boolean isDrop) throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Partition partition = givePartitionStateToken(masterEnv);
+        Partition slavePartition = givePartitionStateToken(slaveEnv);
+        Assert.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+        Assert.assertTrue(slaveEnv.getSchemaChangeHandler().getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+
+        IndexChangeJob indexChangeJob = createIndexChangeJob(schemaChangeHandler, isDrop);
+        Assert.assertEquals(0, AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX).size());
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assert.assertFalse(PartitionStateToken.isTainted(partition));
+        assertOnlyThePartitionHasAJobThatIsNotDone(schemaChangeHandler);
+
+        replayOnSlave(indexChangeJob.toJson());
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(slavePartition));
+        Assert.assertFalse(PartitionStateToken.isTainted(slavePartition));
+        assertOnlyThePartitionHasAJobThatIsNotDone(slaveEnv.getSchemaChangeHandler());
+    }
+
     @Test
-    // the tasks wrote the index files of the partition at its version: the state token no longer names them
-    public void testFinishedIndexChangeInvalidatesStateToken() throws Exception {
+    public void testBuildIndexJobChangesNoStateTokenWhenCreated() throws Exception {
+        assertCreatingTheJobChangesNoStateToken(false);
+    }
+
+    @Test
+    public void testDropIndexJobChangesNoStateTokenWhenCreated() throws Exception {
+        assertCreatingTheJobChangesNoStateToken(true);
+    }
+
+    // The tasks wrote the index files of the partition at its version: the state token no longer names them. The
+    // partition is not tainted, so its next write (or a backup) gives it a new token.
+    private void assertFinishedJobInvalidatesStateToken(boolean isDrop) throws Exception {
         fakeEnv = new FakeEnv();
         fakeEditLog = new FakeEditLog();
         FakeEnv.setEnv(masterEnv);
@@ -867,12 +932,13 @@ public class IndexChangeJobTest {
         Partition partition = givePartitionStateToken(masterEnv);
         Partition slavePartition = givePartitionStateToken(slaveEnv);
         long version = partition.getVisibleVersion();
-        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        IndexChangeJob indexChangeJob = createIndexChangeJob(schemaChangeHandler, isDrop);
         String createLog = indexChangeJob.toJson();
 
         schemaChangeHandler.runAfterCatalogReady();
         Assert.assertEquals(IndexChangeJob.JobState.RUNNING, indexChangeJob.getJobState());
         Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        assertOnlyThePartitionHasAJobThatIsNotDone(schemaChangeHandler);
         for (AgentTask agentTask : AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX)) {
             agentTask.setFinished(true);
         }
@@ -881,12 +947,24 @@ public class IndexChangeJobTest {
         Assert.assertEquals(version, partition.getVisibleVersion());
         Assert.assertNull(PartitionStateToken.effective(partition));
         Assert.assertFalse(PartitionStateToken.isTainted(partition));
+        Assert.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
 
         replayOnSlave(createLog);
         Assert.assertEquals("aaaa", PartitionStateToken.effective(slavePartition));
         replayOnSlave(indexChangeJob.toJson());
         Assert.assertNull(PartitionStateToken.effective(slavePartition));
         Assert.assertFalse(PartitionStateToken.isTainted(slavePartition));
+        Assert.assertTrue(slaveEnv.getSchemaChangeHandler().getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+    }
+
+    @Test
+    public void testFinishedIndexChangeInvalidatesStateToken() throws Exception {
+        assertFinishedJobInvalidatesStateToken(false);
+    }
+
+    @Test
+    public void testFinishedDropIndexChangeInvalidatesStateToken() throws Exception {
+        assertFinishedJobInvalidatesStateToken(true);
     }
 
     @Test
@@ -903,6 +981,7 @@ public class IndexChangeJobTest {
 
         schemaChangeHandler.runAfterCatalogReady();
         Assert.assertEquals(IndexChangeJob.JobState.RUNNING, indexChangeJob.getJobState());
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
         Assert.assertTrue(indexChangeJob.cancel("user cancelled"));
         Assert.assertEquals(IndexChangeJob.JobState.CANCELLED, indexChangeJob.getJobState());
         Assert.assertTrue(PartitionStateToken.isTainted(partition));
@@ -927,6 +1006,7 @@ public class IndexChangeJobTest {
         Partition slavePartition = givePartitionStateToken(slaveEnv);
         IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
         String createLog = indexChangeJob.toJson();
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
 
         Assert.assertTrue(indexChangeJob.cancel("user cancelled"));
         Assert.assertEquals(IndexChangeJob.JobState.CANCELLED, indexChangeJob.getJobState());
@@ -939,5 +1019,226 @@ public class IndexChangeJobTest {
         replayOnSlave(indexChangeJob.toJson());
         Assert.assertTrue(PartitionStateToken.isTainted(slavePartition));
         Assert.assertNull(PartitionStateToken.effective(slavePartition));
+    }
+
+    @Test
+    // The table is dropped, and the job is cancelled for that reason: the replay of the cancel finds no table, so no
+    // partition to change the token of
+    public void testReplayOfTheCancelOfAJobOfADroppedTableChangesNothing() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Partition slavePartition = givePartitionStateToken(slaveEnv);
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        String createLog = indexChangeJob.toJson();
+        Assert.assertTrue(indexChangeJob.cancel("table dropped"));
+
+        replayOnSlave(createLog);
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(slavePartition));
+        Database slaveDb = slaveEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+        OlapTable slaveTable = (OlapTable) slaveDb.getTableOrDdlException(CatalogTestUtil.testTableId1);
+        slaveDb.unregisterTable(slaveTable.getName());
+        replayOnSlave(indexChangeJob.toJson());
+        Assert.assertEquals(IndexChangeJob.JobState.CANCELLED, slaveEnv.getSchemaChangeHandler()
+                .getIndexChangeJobs().get(indexChangeJob.getJobId()).getJobState());
+    }
+
+    @Test
+    // What a backup and a restore ask the jobs: the partitions, by table, of the jobs that are not done, or that ended
+    // at or after a time (a job that is cancelled is as one that is finished)
+    public void testTheJobsTellWhichPartitionsMayHaveChangedIndexFilesSince() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Assert.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+        Assert.assertTrue(schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(0L).isEmpty());
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        Map<Long, Set<Long>> theTestPartition = Collections.singletonMap(CatalogTestUtil.testTableId1,
+                Sets.newHashSet(CatalogTestUtil.testPartitionId1));
+        Map<Long, Set<Long>> nothing = Collections.emptyMap();
+
+        // not done: whatever the time is
+        Assert.assertEquals(theTestPartition, schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs());
+        Assert.assertEquals(theTestPartition,
+                schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(Long.MAX_VALUE));
+        Assert.assertTrue(indexChangeJob.mayChangeIndexFilesSince(Long.MAX_VALUE));
+
+        for (IndexChangeJob.JobState doneState : new IndexChangeJob.JobState[] {
+                IndexChangeJob.JobState.FINISHED, IndexChangeJob.JobState.CANCELLED}) {
+            indexChangeJob.setJobState(doneState);
+            indexChangeJob.setFinishedTimeMs(5000L);
+            Assert.assertEquals(nothing, schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs());
+            Assert.assertEquals(theTestPartition, schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(4999L));
+            Assert.assertEquals(theTestPartition, schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(5000L));
+            Assert.assertEquals(nothing, schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(5001L));
+            Assert.assertTrue(indexChangeJob.mayChangeIndexFilesSince(5000L));
+            Assert.assertFalse(indexChangeJob.mayChangeIndexFilesSince(5001L));
+        }
+    }
+
+    @Test
+    // the job writes its state before its end time: a reader that sees only the state does not take it for an old job
+    public void testAJobThatIsDoneWithoutAnEndTimeYetMayChangeIndexFiles() {
+        IndexChangeJob indexChangeJob = new IndexChangeJob();
+        indexChangeJob.setJobState(IndexChangeJob.JobState.FINISHED);
+        Assert.assertEquals(-1L, indexChangeJob.getFinishedTimeMs());
+        Assert.assertTrue(indexChangeJob.mayChangeIndexFilesSince(Long.MAX_VALUE));
+        indexChangeJob.setFinishedTimeMs(5000L);
+        Assert.assertFalse(indexChangeJob.mayChangeIndexFilesSince(5001L));
+    }
+
+    // The token that a backup of the test table, created at createTime, records for its partition: the token is copied
+    // with the metadata of the table before the snapshots are taken, and omitted when all the snapshots are taken if an
+    // index job of the partition may have changed its index files since the backup was created.
+    private static String stateTokenRecordedByABackupCreatedAt(long createTime) throws Exception {
+        boolean origTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+            OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
+            Partition partition = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
+            BackupMeta meta = new BackupMeta(Lists.newArrayList(olapTable), Lists.newArrayList());
+            Map<Long, SnapshotInfo> snapshots = Maps.newHashMap();
+            for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE)) {
+                for (Tablet tablet : index.getTablets()) {
+                    snapshots.put(tablet.getId(), new SnapshotInfo(db.getId(), olapTable.getId(), partition.getId(),
+                            index.getId(), tablet.getId(), 1L, 0, "/p", Lists.newArrayList()));
+                }
+            }
+            BackupJobInfo info = BackupJobInfo.fromCatalog(createTime, "l", db.getFullName(), db.getId(),
+                    BackupContent.ALL, meta, snapshots, Maps.newHashMap());
+            BackupJob job = new BackupJob();
+            Deencapsulation.setField(job, "env", masterEnv);
+            Deencapsulation.setField(job, "dbId", db.getId());
+            Deencapsulation.setField(job, "jobInfo", info);
+            Deencapsulation.setField(job, "createTime", createTime);
+            job.omitStateTokenOfTaintedPartitions();
+            return info.getOlapTableInfo(olapTable.getName()).getPartInfo(partition.getName()).stateToken;
+        } finally {
+            Config.restore_state_token_track = origTrack;
+        }
+    }
+
+    @Test
+    // The tasks of the job are being sent or run, and the backup is created before or after the job: the files change
+    // while the snapshots are taken, or have been changed by tasks that are not done
+    public void testBackupRecordsNoTokenOfAPartitionWhoseIndexJobIsNotDone() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Partition partition = givePartitionStateToken(masterEnv);
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+
+        // the job is created while the snapshots are taken (and the token was copied before)
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+
+        schemaChangeHandler.runAfterCatalogReady();
+        Assert.assertEquals(IndexChangeJob.JobState.RUNNING, indexChangeJob.getJobState());
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+        // the job was created before the backup
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis() + 3600 * 1000L));
+    }
+
+    @Test
+    // A job that ended at or after the creation of the backup: the files may have changed while the snapshots were
+    // taken. A job that ended before it: its tasks are done, and the partition got a new token afterwards.
+    public void testBackupRecordsTheTokenOfAPartitionWhoseIndexJobEndedBeforeItWasCreated() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        schemaChangeHandler.runAfterCatalogReady();
+        for (AgentTask agentTask : AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX)) {
+            agentTask.setFinished(true);
+        }
+        schemaChangeHandler.runAfterCatalogReady();
+        Assert.assertEquals(IndexChangeJob.JobState.FINISHED, indexChangeJob.getJobState());
+        long finishedTime = indexChangeJob.getFinishedTimeMs();
+        // the finished job invalidated the token: the partition got a new one after that (a write, or a backup)
+        Partition partition = givePartitionStateToken(masterEnv);
+        Assert.assertEquals("aaaa", PartitionStateToken.effective(partition));
+
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(finishedTime - 1));
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(finishedTime));
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(finishedTime + 1));
+    }
+
+    @Test
+    // A job that is cancelled is asked as one that is finished: the cancel tainted the partition (a restore that
+    // downloads it adopts the token of its backup and untaints it, and the job may have changed the files before that)
+    public void testBackupAsksACancelledIndexJobAsAFinishedOne() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        schemaChangeHandler.runAfterCatalogReady();
+        Assert.assertTrue(indexChangeJob.cancel("user cancelled"));
+        long cancelledTime = indexChangeJob.getFinishedTimeMs();
+        Assert.assertNotEquals(-1L, cancelledTime);
+        // the taint is not what is asked here: untaint the partition, as a download of a restore does
+        Partition partition = givePartitionStateToken(masterEnv);
+        Assert.assertFalse(PartitionStateToken.isTainted(partition));
+
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(cancelledTime - 1));
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(cancelledTime));
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(cancelledTime + 1));
+    }
+
+    @Test
+    // The jobs are asked by table and partition: the job of another partition, or of another table, changes nothing
+    // of this partition
+    public void testBackupRecordsTheTokenOfAPartitionWhoseOnlyIndexJobsAreOfOtherPartitions() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        givePartitionStateToken(masterEnv);
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+
+        // the job is of another partition of the table
+        indexChangeJob.setPartitionId(CatalogTestUtil.testPartitionId1 + 1);
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+
+        // the job is of a partition with the id of this partition, of another table
+        indexChangeJob.setPartitionId(CatalogTestUtil.testPartitionId1);
+        schemaChangeHandler.getIndexChangeJobs().remove(indexChangeJob.getJobId());
+        IndexChangeJob jobOfAnotherTable = new IndexChangeJob(masterEnv.getNextId(), CatalogTestUtil.testDbId1,
+                CatalogTestUtil.testTableId1 + 1, "another_table", 1000L);
+        jobOfAnotherTable.setPartitionId(CatalogTestUtil.testPartitionId1);
+        schemaChangeHandler.getIndexChangeJobs().put(jobOfAnotherTable.getJobId(), jobOfAnotherTable);
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(System.currentTimeMillis()));
+    }
+
+    @Test
+    // A job that is done is removed after history_job_keep_max_second: one that ended since a backup (that is younger
+    // than that) was created is still there to be asked
+    public void testAJobThatEndedSinceAYoungBackupWasCreatedIsNotCleaned() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        givePartitionStateToken(masterEnv);
+        IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+        long now = System.currentTimeMillis();
+        indexChangeJob.setJobState(IndexChangeJob.JobState.FINISHED);
+        indexChangeJob.setFinishedTimeMs(now - 1000L);
+
+        Deencapsulation.invoke(schemaChangeHandler, "clearExpireFinishedOrCancelledIndexChangeJobs");
+        Assert.assertTrue(schemaChangeHandler.getIndexChangeJobs().containsKey(indexChangeJob.getJobId()));
+        Assert.assertNull(stateTokenRecordedByABackupCreatedAt(now - 2000L));
+        Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(now));
+
+        // only the jobs that ended long before any backup that could still be running was created are removed
+        indexChangeJob.setFinishedTimeMs(now - (Config.history_job_keep_max_second + 10L) * 1000L);
+        Deencapsulation.invoke(schemaChangeHandler, "clearExpireFinishedOrCancelledIndexChangeJobs");
+        Assert.assertFalse(schemaChangeHandler.getIndexChangeJobs().containsKey(indexChangeJob.getJobId()));
     }
 }

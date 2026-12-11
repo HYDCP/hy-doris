@@ -35,9 +35,12 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.RestoreSource;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
+import org.apache.doris.thrift.TEncryptionAlgorithm;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -174,6 +177,15 @@ public final class RestoreReuseJudge {
         // replaced (the schema is changed, the staging tablets are not bound to the local ones, see
         // RestoreJob#checkAtomicBinding), null if it can.
         public String atomicReject;
+        // Atomic restore: why a replica of the local partition is on a backend that can not make the local source
+        // snapshot of it (the backend is not alive, or does not report the capability of it, see
+        // RestoreJob#findReplicaBackendReject), null if every replica is on one that can. Not set for a restore in
+        // place: a partition kept there needs nothing of the backends.
+        public String replicaBackendReject;
+        // The local partition has an inverted index job (BUILD INDEX, DROP INDEX) that is not done: its tasks change
+        // the index files of the replicas in place, one after the other, see checkIndexChangeJob. Set by the caller
+        // that selects the candidates (RestoreJob#selectReuseCandidates), not by buildReuseInput.
+        public boolean indexChangeJobUnfinished;
         public boolean allowLoad;
         public boolean cloudMode;
         // The first node which does not report the capability that a reuse proved by the digest needs
@@ -383,10 +395,13 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkMode,
             RestoreReuseJudge::checkL0,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicas);
+            RestoreReuseJudge::checkReplicas,
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition is not a candidate, null if it is. */
     public static String firstReject(Input in) {
@@ -407,8 +422,11 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkMode,
             RestoreReuseJudge::checkToken,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicas);
+            RestoreReuseJudge::checkReplicas,
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition can not be kept by its state token, null if it can. */
     public static String firstRejectByToken(Input in) {
@@ -470,6 +488,10 @@ public final class RestoreReuseJudge {
      * stores its own parameters, so a difference is not known to change a result: it is compared to keep the kept
      * files the same as the files a download would make, at the cost of a download after a change of them.</li>
      * </ul>
+     * The table properties that land in the meta of a tablet, and what an atomic restore needs of the schema ids of the
+     * local data (the schema version and the max column unique id of each index), are not here but in
+     * checkTabletMeta, which every chain has: a non-atomic restore keeps the meta of the local table, whose ids the
+     * local data can not be ahead of.
      */
     static String checkSameStructure(Input in) {
         OlapTable local = in.localTable;
@@ -503,9 +525,7 @@ public final class RestoreReuseJudge {
         }
         for (MaterializedIndex localIdx : localIndexes) {
             String name = local.getIndexNameById(localIdx.getId());
-            // the base index is named by the table, which an atomic restore renames to the temp name
-            Long backupIdxId = localIdx.getId() == local.getBaseIndexId() ? Long.valueOf(backup.getBaseIndexId())
-                    : backup.getIndexIdByName(name);
+            Long backupIdxId = backupIndexId(local, backup, localIdx.getId(), name);
             BackupIndexInfo backupIdx = in.backupPartition.getIdx(name);
             if (backupIdxId == null || backupIdx == null) {
                 return "STRUCTURE_INDEX_NAME";
@@ -538,15 +558,51 @@ public final class RestoreReuseJudge {
      * of the files is read as: the type, key, nullable, aggregation, the default value and the real default value
      * (a file written before the column was added by a light schema change is read with it), auto increment, the
      * visibility (a hidden column), the sub columns of a complex type and the cluster key id (the sort order of a
-     * merge-on-write table). The comment is metadata only, a change of it must not break the reuse. The unique id is
-     * how the files name the column. Not compared, as they only matter to the rows written later, which the restore
-     * does not keep: the expression of a generated column and the ON UPDATE default.
+     * merge-on-write table). The comment is metadata only, a change of it must not break the reuse. The unique id,
+     * also of the sub columns, is how the files name the column, see sameUniqueIds. Not compared, as they only matter
+     * to the rows written later, which the restore does not keep: the expression of a generated column and the ON
+     * UPDATE default.
      */
     static boolean sameColumn(Column local, Column backup) {
         Column backupWithLocalComment = new Column(backup);
         backupWithLocalComment.setComment(local.getComment());
-        return local.getName().equals(backup.getName()) && local.getUniqueId() == backup.getUniqueId()
-                && local.equals(backupWithLocalComment);
+        return local.getName().equals(backup.getName()) && local.equals(backupWithLocalComment)
+                && sameUniqueIds(local, backup);
+    }
+
+    /**
+     * The unique id of the column and, recursively, of its sub columns (the element of an array, the key and the value
+     * of a map, the fields of a struct, the typed paths of a variant), which must be as many on both sides. The FE
+     * gives a unique id to the columns of an index only (MaterializedIndexMeta#initSchemaColumnUniqueId and the new
+     * columns of a schema change), and the sub columns are created with -1 (Column#createChildrenColumn) and sent to
+     * the BE with the default of the thrift field, -1 (TabletMeta::init_column_from_tcolumn), so they are the same
+     * today. They are compared all the same: the unique id of a sub column is part of the schema that the files were
+     * written with.
+     */
+    static boolean sameUniqueIds(Column local, Column backup) {
+        if (local.getUniqueId() != backup.getUniqueId()) {
+            return false;
+        }
+        List<Column> localChildren = local.getChildren();
+        List<Column> backupChildren = backup.getChildren();
+        if (localChildren.size() != backupChildren.size()) {
+            // the typed paths of a variant are not in the table signature of the atomic binding
+            return false;
+        }
+        for (int i = 0; i < localChildren.size(); i++) {
+            if (!sameUniqueIds(localChildren.get(i), backupChildren.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The index of the backup table that a local index stands for: the base index of the backup for the base index,
+    // which is named by the table (an atomic restore renames the table of the backup to the temp name), the index of
+    // the same name for the others. Null if there is none.
+    private static Long backupIndexId(OlapTable local, OlapTable backup, long localIndexId, String indexName) {
+        return localIndexId == local.getBaseIndexId() ? Long.valueOf(backup.getBaseIndexId())
+                : backup.getIndexIdByName(indexName);
     }
 
     /**
@@ -643,6 +699,194 @@ public final class RestoreReuseJudge {
         return null;
     }
 
+    // Atomic restore: the table properties that land in the meta of a tablet are the same as those of the table being
+    // replaced, see firstTabletMetaDifference, and the schema of the local data is not ahead of the schema of the
+    // table after the restore, see firstSchemaDifference. A non-atomic restore keeps the table that is restored into:
+    // a kept tablet has the meta of that table, which is the table after the restore, so there is nothing to compare.
+    static String checkTabletMeta(Input in) {
+        if (!in.atomicRestore) {
+            return null;
+        }
+        if (in.backupOlapTable == null) {
+            return "TABLET_META_UNKNOWN";
+        }
+        String reason = firstTabletMetaDifference(in.localTable, in.backupOlapTable);
+        return reason != null ? reason : firstSchemaDifference(in);
+    }
+
+    /**
+     * The first table property that lands in the meta of a tablet and is not the same on the table being replaced
+     * (local) and on the table of the backup (the staging table of an atomic restore), null if they all are.
+     *
+     * <p>Why: the table after an atomic restore is the table of the backup, and the staging replicas are created from
+     * it (RestoreJob#createReplicas). But the BE loads a tablet that is kept (or appended to) from the local tablet,
+     * and the meta of the loaded tablet is a copy of the meta of the local one (SnapshotManager::convert_rowset_ids
+     * copies the whole TabletMetaPB), while a tablet that is downloaded gets the meta of the snapshot that the backup
+     * made. So a kept tablet would carry the values of the original table, and a downloaded one those of the table it
+     * belongs to. Not reusable if they differ: the partition is downloaded (nothing is sent to the BE to change the
+     * meta of a kept tablet).
+     *
+     * <p>What: the values that createReplicas gives to the CreateReplicaTask of a tablet and the BE keeps in its meta:
+     * <ul>
+     * <li>the binlog config;</li>
+     * <li>the compaction: the policy, the time series parameters (goal size, file count, time threshold, empty
+     * rowsets, level), the switch of the auto compaction, the single replica compaction;</li>
+     * <li>the compression, in memory, skip write index on load, the variant flatten nested;</li>
+     * <li>the row store: the switch, the columns, the page size;</li>
+     * <li>the storage page size and the dictionary page size;</li>
+     * <li>the inverted index file storage format, the encryption algorithm, the storage policy, the sort info;</li>
+     * <li>the indexes of the table, see sameIndexes (the table signature of the atomic binding has their names,
+     * types and columns, not the ids and the properties).</li>
+     * </ul>
+     * The columns, the short keys, the bloom filter and the partitioning are compared by the table signature of the
+     * atomic binding (a table with another one is not bound), and by checkSameStructure when a state token is used.
+     * The properties that only the FE uses (the replica allocation, the colocate group, the dynamic partition, ...)
+     * are not in the meta of a tablet.
+     */
+    static String firstTabletMetaDifference(OlapTable local, OlapTable backup) {
+        if (!Objects.equals(local.getBinlogConfig(), backup.getBinlogConfig())) {
+            return "TABLET_META_BINLOG";
+        }
+        if (!sameCompaction(local, backup)) {
+            return "TABLET_META_COMPACTION";
+        }
+        if (local.getCompressionType() != backup.getCompressionType()) {
+            return "TABLET_META_COMPRESSION";
+        }
+        if (!Objects.equals(local.isInMemory(), backup.isInMemory())) {
+            return "TABLET_META_IN_MEMORY";
+        }
+        if (!Objects.equals(local.skipWriteIndexOnLoad(), backup.skipWriteIndexOnLoad())) {
+            return "TABLET_META_SKIP_WRITE_INDEX";
+        }
+        if (!Objects.equals(local.variantEnableFlattenNested(), backup.variantEnableFlattenNested())) {
+            return "TABLET_META_VARIANT_FLATTEN_NESTED";
+        }
+        if (!sameRowStore(local, backup)) {
+            return "TABLET_META_ROW_STORE";
+        }
+        if (local.storagePageSize() != backup.storagePageSize()
+                || local.storageDictPageSize() != backup.storageDictPageSize()) {
+            return "TABLET_META_PAGE_SIZE";
+        }
+        if (local.getInvertedIndexFileStorageFormat() != backup.getInvertedIndexFileStorageFormat()) {
+            return "TABLET_META_INDEX_FILE_FORMAT";
+        }
+        if (encryptionOf(local) != encryptionOf(backup)) {
+            return "TABLET_META_ENCRYPTION";
+        }
+        if (!Objects.equals(local.getStoragePolicy(), backup.getStoragePolicy())) {
+            return "TABLET_META_STORAGE_POLICY";
+        }
+        if (!Objects.equals(local.getDataSortInfo(), backup.getDataSortInfo())) {
+            return "TABLET_META_SORT_INFO";
+        }
+        if (!sameIndexes(local.getIndexes(), backup.getIndexes())) {
+            return "TABLET_META_TABLE_INDEX";
+        }
+        return null;
+    }
+
+    // The reasons of firstSchemaDifference
+    public static final String TABLET_META_SCHEMA_VERSION = "TABLET_META_SCHEMA_VERSION";
+    public static final String TABLET_META_MAX_COL_UNIQUE_ID = "TABLET_META_MAX_COL_UNIQUE_ID";
+    public static final String TABLET_META_COLUMN_UNIQUE_ID = "TABLET_META_COLUMN_UNIQUE_ID";
+
+    /**
+     * The first visible index of the local partition whose schema ids are such that the local data can not be kept
+     * under the table of the backup, null if there is none: the schema version of the index meta or its max column
+     * unique id is above that of the backup, or a column (or a sub column of it) has another unique id.
+     *
+     * <p>Why: the rowsets of a kept tablet are the local ones, and each of them keeps the schema it was written with
+     * (the schema version, and the unique ids by which the files name the columns), while the table after an atomic
+     * restore is the table of the backup, and the next schema change and the loads go on from the index meta of the
+     * backup: the new schema version is the one of the meta + 1 (SchemaChangeHandler#updateBaseIndexSchema), the unique
+     * id of a new column is the max column unique id of the meta + 1 (the colUniqueIdSupplier of
+     * SchemaChangeHandler#process). The BE compacts rowsets with the schema of the one that has the max schema version
+     * (BaseTablet::tablet_schema_with_merged_max_schema_version, in CompactionMixin::build_basic_info), so:
+     * <ul>
+     * <li>local schema version above: a light schema change after the restore gets a version that a kept rowset has
+     * or exceeds, a compaction of the kept rowset with the rowsets of the load after the change takes the schema of
+     * the kept one (the first of the equal versions), which does not have the new column, and the data of the column
+     * is dropped from the output;</li>
+     * <li>local max column unique id above: a column added after the restore gets the unique id of a column that
+     * was dropped from the local table, whose data the kept files still have, and it reads that data;</li>
+     * <li>another unique id of a column: the kept files have the column under the unique id of the local table, the
+     * table of the backup reads it under another one that the files do not have, so it reads the default value.</li>
+     * </ul>
+     * Below is no problem: a version or a unique id that the table of the backup gives later is above all of those
+     * that the local rowsets have, and they stay readable by their own schema. So a local table that is behind the
+     * backup is kept, and one that went through the same adds and drops of columns (the same schema version and max
+     * column unique id) is too, as a restore of a table from its own backup. The id of a sub column is compared too
+     * (see sameUniqueIds), but the FE gives none to them, they are all -1, so that never differs today.
+     *
+     * <p>Only an atomic restore compares them. A non-atomic restore keeps the index meta of the local table, which
+     * every local rowset was written under: they can not be ahead of it. The plain download of an atomic restore
+     * brings the rowsets of the backup, which are not ahead of the meta of the backup either.
+     */
+    static String firstSchemaDifference(Input in) {
+        OlapTable local = in.localTable;
+        OlapTable backup = in.backupOlapTable;
+        for (MaterializedIndex localIdx : in.localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            String name = local.getIndexNameById(localIdx.getId());
+            Long backupIdxId = backupIndexId(local, backup, localIdx.getId(), name);
+            // the atomic binding has checked the table signature, which has the names and the columns of the indexes
+            Preconditions.checkNotNull(backupIdxId, "index %s of the table being replaced is not in the backup", name);
+            MaterializedIndexMeta localMeta = local.getIndexMetaByIndexId(localIdx.getId());
+            MaterializedIndexMeta backupMeta = backup.getIndexMetaByIndexId(backupIdxId);
+            if (localMeta.getSchemaVersion() > backupMeta.getSchemaVersion()) {
+                return TABLET_META_SCHEMA_VERSION;
+            }
+            if (localMeta.getMaxColUniqueId() > backupMeta.getMaxColUniqueId()) {
+                return TABLET_META_MAX_COL_UNIQUE_ID;
+            }
+            List<Column> localCols = localMeta.getSchema();
+            List<Column> backupCols = backupMeta.getSchema();
+            Preconditions.checkState(localCols.size() == backupCols.size(),
+                    "index %s has %s columns, and %s in the backup", name, localCols.size(), backupCols.size());
+            for (int i = 0; i < localCols.size(); i++) {
+                if (!sameUniqueIds(localCols.get(i), backupCols.get(i))) {
+                    return TABLET_META_COLUMN_UNIQUE_ID;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean sameCompaction(OlapTable local, OlapTable backup) {
+        return Objects.equals(local.getCompactionPolicy(), backup.getCompactionPolicy())
+                && Objects.equals(local.getTimeSeriesCompactionGoalSizeMbytes(),
+                        backup.getTimeSeriesCompactionGoalSizeMbytes())
+                && Objects.equals(local.getTimeSeriesCompactionFileCountThreshold(),
+                        backup.getTimeSeriesCompactionFileCountThreshold())
+                && Objects.equals(local.getTimeSeriesCompactionTimeThresholdSeconds(),
+                        backup.getTimeSeriesCompactionTimeThresholdSeconds())
+                && Objects.equals(local.getTimeSeriesCompactionEmptyRowsetsThreshold(),
+                        backup.getTimeSeriesCompactionEmptyRowsetsThreshold())
+                && Objects.equals(local.getTimeSeriesCompactionLevelThreshold(),
+                        backup.getTimeSeriesCompactionLevelThreshold())
+                && Objects.equals(local.disableAutoCompaction(), backup.disableAutoCompaction())
+                && Objects.equals(local.enableSingleReplicaCompaction(), backup.enableSingleReplicaCompaction());
+    }
+
+    private static boolean sameRowStore(OlapTable local, OlapTable backup) {
+        return Objects.equals(local.storeRowColumn(), backup.storeRowColumn())
+                && local.rowStorePageSize() == backup.rowStorePageSize()
+                && Objects.equals(rowStoreColumnsOf(local), rowStoreColumnsOf(backup));
+    }
+
+    // OlapTable#getTDEAlgorithm and the row store columns need the property object, which a table of an old version
+    // may not have: that table is as one with the defaults.
+    private static TEncryptionAlgorithm encryptionOf(OlapTable table) {
+        TableProperty property = table.getTableProperty();
+        return property == null ? TEncryptionAlgorithm.PLAINTEXT : property.getTDEAlgorithm();
+    }
+
+    private static List<String> rowStoreColumnsOf(OlapTable table) {
+        TableProperty property = table.getTableProperty();
+        return property == null ? null : property.getCopiedRowStoreColumns();
+    }
+
     // A node which only keeps partitions by their state token understands neither the digest task nor the incremental
     // download, see RestoreJob#RESTORE_REUSE_CAPABILITY_DIGEST.
     static String checkDigestCapability(Input in) {
@@ -718,7 +962,39 @@ public final class RestoreReuseJudge {
         return replicasUnhealthyAt(in.localPartition, in.backupPartition.version);
     }
 
-    private static String replicasUnhealthyAt(Partition localPartition, long version) {
+    // 7. atomic restore: the snapshot task of the local source is sent to the backend of every replica, so each of
+    // them must be alive and understand it. The nodes are checked once when the job starts to decide the reuse, which
+    // skips the backends that are not alive: one may have come back since, as an older version.
+    static String checkReplicaBackends(Input in) {
+        return in.replicaBackendReject;
+    }
+
+    /** The reason of checkIndexChangeJob, also the one that is counted in the result of the job. */
+    public static final String INDEX_CHANGE_JOB_UNFINISHED = "INDEX_CHANGE_JOB_UNFINISHED";
+
+    // 8. the partition has an inverted index job (BUILD INDEX, DROP INDEX) that is not done: its tasks write or delete
+    // the index files of the replicas in place, one after the other, and a new master sends them again, so the files
+    // may differ between the replicas and still change after the restore, whatever the state token or the digest (of
+    // the data, not of the index files) says. The partition is downloaded, not kept and not appended to. A job does
+    // not taint its partition, see PartitionStateToken. No job is created for the table once the restore holds it
+    // (OlapTable#checkNormalStateForAlter), and a job that is done changes nothing any more.
+    static String checkIndexChangeJob(Input in) {
+        return in.indexChangeJobUnfinished ? INDEX_CHANGE_JOB_UNFINISHED : null;
+    }
+
+    /**
+     * Whether the partition is one of those that have an inverted index job that is not done, as
+     * SchemaChangeHandler#getPartitionIdsOfUnfinishedIndexChangeJobs returns them, by the id of the table. Also asked
+     * when the decisions of a job are fixed (RestoreJob#findChangeOfCandidate), for the jobs as they are then.
+     */
+    public static boolean hasUnfinishedIndexChangeJob(Map<Long, Set<Long>> partitionIdsOfJobs, long tableId,
+            long partitionId) {
+        return partitionIdsOfJobs.getOrDefault(tableId, Collections.emptySet()).contains(partitionId);
+    }
+
+    // A tablet without a replica proves nothing, so it counts as unhealthy. Also asked when the decisions of a job are
+    // fixed (RestoreJob#findChangeOfCandidate), for the replicas as they are then.
+    static String replicasUnhealthyAt(Partition localPartition, long version) {
         for (MaterializedIndex index : localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
             for (Tablet tablet : index.getTablets()) {
                 if (tablet.getReplicas().isEmpty()) {
@@ -748,12 +1024,15 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkIncrementalLevel,
             RestoreReuseJudge::checkIncrementalRelation,
             RestoreReuseJudge::checkSupported,
+            RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkDigestCapability,
             RestoreReuseJudge::checkIncrementalModel,
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkIncrementalSources,
             RestoreReuseJudge::checkSize,
-            RestoreReuseJudge::checkReplicasAtLocalVersion);
+            RestoreReuseJudge::checkReplicasAtLocalVersion,
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition is not a candidate of the incremental append, null if it is. */
     public static String firstRejectIncremental(Input in) {

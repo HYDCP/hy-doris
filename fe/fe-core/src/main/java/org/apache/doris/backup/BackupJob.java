@@ -240,19 +240,33 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
      * Whether the backend computes the logical digest of the tablets of the table in the snapshot task. A duplicate
      * table, and a unique merge-on-write table without a sequence column (the version 2 digest, whatever the value of
      * restore_reuse_mow: the backup must have it when the switch is turned on later), are computed. A merge-on-write
-     * table with a sequence column has no digest. A unique merge-on-read table is not reused by a restore unless the
-     * source cluster allows the hidden state models (restore_reuse_allow_hidden_state_models), so its digest is
-     * neither computed nor recorded otherwise.
+     * table or a unique merge-on-read table with a sequence column has no digest. A unique merge-on-read table is not
+     * reused by a restore unless the source cluster allows the hidden state models
+     * (restore_reuse_allow_hidden_state_models), so its digest is neither computed nor recorded otherwise. An aggregate
+     * table has none: the backend digests the duplicate and the unique tables only (restore_digest.cpp build_plan
+     * answers NOT_SUPPORTED for the others), and a restore never reuses an aggregate table (AGGREGATE_TABLE), so it is
+     * not asked for it, and its tablets are counted as not asked, not as without a digest, in the LogicalDigest column
+     * of SHOW BACKUP. This only leaves out a flag of the snapshot task, which every backend accepts: a backend that is
+     * asked anyway (a job of an older frontend) answers NOT_SUPPORTED, which never fails the snapshot, and a restore
+     * treats a tablet without a digest as before.
      */
     private boolean computeLogicalDigestInSnapshot(OlapTable table) {
         if (!isLogicalDigest() || Config.isCloudMode() || getLogicalDigestSkipReason() != null) {
             return false;
         }
-        if (table.getKeysType() != KeysType.UNIQUE_KEYS) {
+        if (table.getKeysType() == KeysType.DUP_KEYS) {
             return true;
         }
+        if (table.getKeysType() != KeysType.UNIQUE_KEYS) {
+            return false;
+        }
+        if (table.hasSequenceCol() || table.getSequenceMapCol() != null) {
+            // the backend answers NOT_SUPPORTED for a unique table with a sequence column, merge-on-write or
+            // merge-on-read (restore_digest.cpp build_plan), and a restore never reuses one
+            return false;
+        }
         if (table.getEnableUniqueKeyMergeOnWrite()) {
-            return !table.hasSequenceCol() && table.getSequenceMapCol() == null;
+            return true;
         }
         return Config.restore_reuse_allow_hidden_state_models;
     }
@@ -1119,9 +1133,31 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
      * Env#taintPartitionOfLostReplica) may have its snapshot taken from that replica: its token does not name the
      * data of the backup, record none. Called when all snapshots are taken; a partition still tainted from before the
      * copy has no token in the job info already.
+     *
+     * <p>The same for a partition that has an inverted index job (BUILD INDEX, DROP INDEX) whose tasks may have
+     * changed its index files since this job was created (IndexChangeJob#mayChangeIndexFilesSince): the job is not
+     * done, or it finished or was cancelled at or after createTime. The tasks change the files of the replicas in
+     * place, one after the other, while the table stays NORMAL, so a snapshot taken meanwhile has the files of some
+     * replicas as they were and of others as they are, and the token does not name them. The job does not taint the
+     * partition for that, which only a download would undo (a DROP INDEX makes a job for every partition of the
+     * table). A job that ended before createTime is left alone: its tasks were all done before the tokens were
+     * copied. A job that was created after the snapshots were taken is looked at as well, which costs the token of
+     * this backup only.
+     *
+     * <p>The decision is recorded in the job info, which is what is uploaded, and nothing replays it: a follower that
+     * replays the log of SAVE_META takes it again for its own copy of the job info, from the jobs it has replayed up
+     * to that log, and a job that is created later was created after all the snapshots were taken. The end time of a
+     * job is the clock of the master that ended it, createTime that of the master that created this job: the same
+     * clock unless a master switch is between the two, and the clocks of two frontends differ by less than
+     * Config#max_bdbje_clock_delta_ms (a frontend that is further off does not stay in the group), so the order can
+     * be wrong only for a job that ends, on another master than the one that created this job, within that delta of
+     * the creation of this job. A job that is done is removed by the master after Config#history_job_keep_max_second
+     * (7 days), so a job that ended since createTime is still there while this job is younger than that, which its
+     * timeout (Config#backup_job_default_timeout_ms, 1 day) makes sure of unless it is set beyond it.
      */
     @VisibleForTesting
     public void omitStateTokenOfTaintedPartitions() {
+        omitStateTokenOfPartitionsWithIndexChangeJob();
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (db == null) {
             return;
@@ -1144,6 +1180,27 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
                 }
             } finally {
                 olapTbl.readUnlock();
+            }
+        }
+    }
+
+    // See omitStateTokenOfTaintedPartitions. The jobs are asked once, and only if a token is recorded. No lock is
+    // taken: the jobs are read as they are, and a state that is not seen yet is the one of a job that is not done.
+    private void omitStateTokenOfPartitionsWithIndexChangeJob() {
+        Map<Long, Set<Long>> partitionIdsOfJobs = null;
+        for (BackupJobInfo.BackupOlapTableInfo tblInfo : jobInfo.backupOlapTableObjects.values()) {
+            for (BackupJobInfo.BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
+                if (partInfo.stateToken == null) {
+                    continue;
+                }
+                if (partitionIdsOfJobs == null) {
+                    partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
+                }
+                if (partitionIdsOfJobs.getOrDefault(tblInfo.id, Collections.emptySet()).contains(partInfo.id)) {
+                    LOG.info("partition {} has an inverted index job that is not done or ended since this job was "
+                            + "created, no state token in the backup. {}", partInfo.id, this);
+                    partInfo.stateToken = null;
+                }
             }
         }
     }

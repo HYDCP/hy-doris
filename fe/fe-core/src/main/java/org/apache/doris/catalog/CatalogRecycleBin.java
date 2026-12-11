@@ -1070,10 +1070,11 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable, GsonPos
                 recoverPartition.setName(newPartitionName);
             }
 
-            // recover partition. Its state token is invalidated (a taint is kept): while it was in the recycle bin
-            // its replicas could be changed (its tablets stay in the inverted index) and its indexes renamed, and
-            // nothing invalidated it. See PartitionStateToken.
-            PartitionStateToken.invalidate(recoverPartition);
+            // recover partition. It is tainted: while it was in the recycle bin its replicas were not watched, though
+            // its tablets stay in the inverted index (an admin operation on a replica does not find the partition in
+            // the table to taint it), and its indexes could be renamed, so no name may be given to it, see
+            // PartitionStateToken. A restore that downloads it clears the taint.
+            PartitionStateToken.taint(recoverPartition);
             table.addPartition(recoverPartition);
 
             // recover partition info
@@ -1129,7 +1130,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable, GsonPos
                 }
                 String recycledPartitionName = recyclePartitionInfo.getPartition().getName();
                 // as recoverPartition does
-                PartitionStateToken.invalidate(recyclePartitionInfo.getPartition());
+                PartitionStateToken.taint(recyclePartitionInfo.getPartition());
                 table.addPartition(recyclePartitionInfo.getPartition());
                 if (!Strings.isNullOrEmpty(newPartitionName)) {
                     table.renamePartition(recycledPartitionName, newPartitionName);

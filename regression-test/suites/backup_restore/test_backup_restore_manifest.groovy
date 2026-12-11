@@ -24,7 +24,7 @@ import groovy.json.JsonSlurper
 // records its SHA-256 (the root) in the job info. The restore fetches the manifest, checks it against the root,
 // downloads the files in it and checks the downloaded snapshot against it on BE. The result is shown in the
 // ManifestCheck column of SHOW RESTORE; a mismatch cancels the restore at once.
-suite("test_backup_restore_manifest", "backup_restore") {
+suite("test_backup_restore_manifest", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The other switches of the reuse that change
     // what the case checks are set to their defaults, so the case does not depend on the config of the cluster.

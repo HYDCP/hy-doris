@@ -69,13 +69,27 @@ import java.security.SecureRandom;
  *
  * <p>A tainted partition (see {@link #taint}) had an operation on one of its replicas outside of the versions (ADMIN
  * SET REPLICA VERSION, ADMIN SET REPLICA STATUS to BAD or OK), a consistency check that failed, a lost replica made
- * empty (Config#recover_with_empty_tablet), or a cancelled inverted index job (its tasks may have changed the index
- * files of some of its replicas, in any state of the job): its replicas may not agree any more or lost data, so no name
- * may be given to it, for another cluster would adopt a name of content this cluster does not have on every replica. A
- * write keeps the taint (and names nothing), a backup names nothing, an invalidation keeps it. Only a restore that
- * adopts the token of the backup for the partition clears it: a restore keeps the local data of a partition by its
- * token or by the digest of every replica (unless Config#restore_reuse_allow_unverified_keep, for experiments only),
- * and a tainted partition has no token, so it is downloaded or proved the same on every replica.
+ * empty (Config#recover_with_empty_tablet), a cancelled inverted index job (its tasks may have changed the index files
+ * of some of its replicas, in any state of the job), or the recovery from the recycle bin (RECOVER PARTITION: nothing
+ * watched its replicas there, and an admin operation on a replica does not find the partition of its tablet in the
+ * table): its replicas may not agree any more or lost data, or the files of a backup of it are not the ones that its
+ * token names, so no name may be given to it, for another cluster would adopt a name of content this cluster does not
+ * have on every replica. A write keeps the taint (and names nothing), a backup names nothing, an invalidation keeps
+ * it. Only a restore that adopts the token of the backup for the partition clears it: a restore keeps the local data
+ * of a partition by its token or by the digest of every replica (unless Config#restore_reuse_allow_unverified_keep,
+ * for experiments only), and a tainted partition has no token, so it is downloaded or proved the same on every
+ * replica.
+ *
+ * <p>An inverted index job of BUILD INDEX or DROP INDEX that is running does not taint its partition, nor invalidate
+ * its token, though its tasks write or delete the index files of the replicas in place, one replica after the other,
+ * while the table stays NORMAL: a taint is cleared only by a download, and a DROP INDEX makes a job for every partition
+ * of the table, so one would cost the whole table its tokens for good, and a job that finishes invalidates the token
+ * and the next write gives a new one. The jobs are asked instead, by the paths that take the files as they are: a
+ * backup records no token of a partition that has a job that is not done or ended since the backup was created
+ * (BackupJob#omitStateTokenOfTaintedPartitions), and a restore does not keep or append to a partition that has a job
+ * that is not done (RestoreReuseJudge#checkIndexChangeJob). The jobs are in the memory of the frontend, not in the
+ * image: a job that was created before the last image and is not done when the frontend restarts is not known any
+ * more.
  *
  * <p>The object is immutable. The serialized names are part of the persisted metadata and must not be changed.
  */
