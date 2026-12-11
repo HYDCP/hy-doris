@@ -381,6 +381,8 @@ Status BetaRowset::link_files_to(const std::string& dir, RowsetId new_rowset_id,
     return Status::OK();
 }
 
+// Copies the files link_files_to links (and skips the same V1 index files, which a segment may not
+// have). If it fails, the files it has copied are removed, the ones which were in `dir` stay.
 Status BetaRowset::copy_files_to(const std::string& dir, const RowsetId& new_rowset_id) {
     if (!is_local()) {
         DCHECK(false) << _rowset_meta->tablet_id() << ' ' << rowset_id();
@@ -388,15 +390,42 @@ Status BetaRowset::copy_files_to(const std::string& dir, const RowsetId& new_row
                                      _rowset_meta->tablet_id(), rowset_id().to_string());
     }
 
-    bool exists = false;
+    const auto& local_fs = io::global_local_filesystem();
+    Status status;
+    std::vector<std::string> copied_files;
+    Defer remove_copied_files {[&]() { // clear copied files if errors happen
+        if (!status.ok()) {
+            LOG(WARNING) << "will delete copied files due to error " << status;
+            for (const auto& file : copied_files) {
+                LOG(WARNING) << "will delete copied file " << file << " due to error";
+                static_cast<void>(local_fs->delete_file(file));
+            }
+            LOG(WARNING) << "done delete copied files due to error " << status;
+        }
+    }};
+
+    // Copies a file to a path where there is no file. What is at `dst` after that is made by this
+    // function, so it is removed with the rest if the copy of the rowset fails: the path is
+    // remembered before the copy, a failed copy may leave a part of the file.
+    auto copy_file = [&](const std::string& src, const std::string& dst) {
+        bool dst_exists = false;
+        status = local_fs->exists(dst, &dst_exists);
+        if (status.ok() && dst_exists) {
+            status = Status::Error<FILE_ALREADY_EXIST>("file already exist: {}", dst);
+        }
+        if (status.ok()) {
+            copied_files.push_back(dst);
+            status = local_fs->copy_path(src, dst);
+        }
+        return status.ok();
+    };
+
     for (int i = 0; i < num_segments(); ++i) {
         auto dst_path = local_segment_path(dir, new_rowset_id.to_string(), i);
-        RETURN_IF_ERROR(io::global_local_filesystem()->exists(dst_path, &exists));
-        if (exists) {
-            return Status::Error<FILE_ALREADY_EXIST>("file already exist: {}", dst_path);
-        }
         auto src_path = local_segment_path(_tablet_path, rowset_id().to_string(), i);
-        RETURN_IF_ERROR(io::global_local_filesystem()->copy_path(src_path, dst_path));
+        if (!copy_file(src_path, dst_path)) {
+            return status;
+        }
         if (_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
             for (const auto& column : _schema->columns()) {
                 auto index_metas = _schema->inverted_indexs(*column);
@@ -409,8 +438,21 @@ Status BetaRowset::copy_files_to(const std::string& dir, const RowsetId& new_row
                             InvertedIndexDescriptor::get_index_file_path_v1(
                                     InvertedIndexDescriptor::get_index_file_path_prefix(dst_path),
                                     index_meta->index_id(), index_meta->get_index_suffix());
-                    RETURN_IF_ERROR(io::global_local_filesystem()->copy_path(
-                            inverted_index_src_file_path, inverted_index_dst_file_path));
+                    // A segment has no file of an index when there is nothing to index in it,
+                    // link_files_to skips the file as well.
+                    bool index_file_exists = false;
+                    status = local_fs->exists(inverted_index_src_file_path, &index_file_exists);
+                    if (!status.ok()) {
+                        return status;
+                    }
+                    if (!index_file_exists) {
+                        LOG(WARNING) << "skip copy to not existed index file="
+                                     << inverted_index_src_file_path;
+                        continue;
+                    }
+                    if (!copy_file(inverted_index_src_file_path, inverted_index_dst_file_path)) {
+                        return status;
+                    }
                     LOG(INFO) << "success to copy file. from=" << inverted_index_src_file_path
                               << ", "
                               << "to=" << inverted_index_dst_file_path;
@@ -424,8 +466,10 @@ Status BetaRowset::copy_files_to(const std::string& dir, const RowsetId& new_row
                 std::string inverted_index_dst_file =
                         InvertedIndexDescriptor::get_index_file_path_v2(
                                 InvertedIndexDescriptor::get_index_file_path_prefix(dst_path));
-                RETURN_IF_ERROR(io::global_local_filesystem()->copy_path(inverted_index_src_file,
-                                                                         inverted_index_dst_file));
+                // the file of V2 has to be there, as link_files_to wants it
+                if (!copy_file(inverted_index_src_file, inverted_index_dst_file)) {
+                    return status;
+                }
                 LOG(INFO) << "success to copy file. from=" << inverted_index_src_file << ", "
                           << "to=" << inverted_index_dst_file;
             }
