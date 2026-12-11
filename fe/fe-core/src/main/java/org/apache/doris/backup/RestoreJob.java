@@ -3256,7 +3256,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 TableType tableType = table.getType();
                 if (tableType == TableType.OLAP) {
                     BackupOlapTableInfo backupTableInfo = jobInfo.backupOlapTableObjects.get(tableName);
-                    if (tableType == TableType.OLAP && backupTableInfo != null) {
+                    if (backupTableInfo != null && !isRestoredOlapTable(tableName, tableId)) {
+                        // The tables are released before this step, and a DDL has put another table under the name of a
+                        // table of the backup since the master recorded the tables that this job restored (a follower
+                        // replays the journal of that DDL before the job). That table is neither one that this job
+                        // restored nor one that is not in the backup: its partitions are not this job's to clean.
+                        LOG.info("skip cleaning table {}, table id: {}, which is not the table that this job restored. "
+                                + "{}", tableName, tableId, this);
+                    } else if (tableType == TableType.OLAP && backupTableInfo != null) {
                         // drop the non restored partitions.
                         dropNonRestoredPartitions(db, (OlapTable) table, backupTableInfo);
                     } else if (isCleanTables) {
@@ -4820,17 +4827,33 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         restoredOlapTables = recorded;
     }
 
+    // The OLAP table that the table of the backup is restored as, by name, null if there is none.
+    private OlapTable findOlapTableByName(Database db, String backupTableName) {
+        return asOlapTable(db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(backupTableName)));
+    }
+
     // The table that this job restored for the table of the backup, null if it is not there (any more) or not an
     // OLAP table. By the recorded id, or by name in a job committed without the record.
     private OlapTable findRestoredOlapTable(Database db, String backupTableName) {
-        Table tbl;
         if (restoredOlapTables == null) {
-            tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(backupTableName));
-        } else {
-            RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
-            tbl = restored == null ? null : db.getTableNullable(restored.getTableId());
+            return findOlapTableByName(db, backupTableName);
         }
+        RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
+        return restored == null ? null : asOlapTable(db.getTableNullable(restored.getTableId()));
+    }
+
+    private static OlapTable asOlapTable(Table tbl) {
         return tbl == null || tbl.getType() != TableType.OLAP ? null : (OlapTable) tbl;
+    }
+
+    // Whether the table of the id is the one that this job restored for the table of the backup of the name: the one
+    // with the id that the master recorded, or any table of that name in a job committed without the record.
+    private boolean isRestoredOlapTable(String backupTableName, long tableId) {
+        if (restoredOlapTables == null) {
+            return true;
+        }
+        RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
+        return restored != null && restored.getTableId() == tableId;
     }
 
     // The partition that this job restored for the partition of the backup, in the table that
@@ -5676,18 +5699,18 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     protected void setTableStateToNormalAndUpdateProperties(Database db, boolean committed, boolean isReplay) {
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
-            Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
-            if (tbl == null) {
+            // A committed job finds the tables and the partitions that it restored by the ids that the master recorded
+            // where it committed (see recordRestoredOlapTables), as its replay runs after the journals of the DDLs that
+            // ran since the master released the tables, and a name may stand for another table by then. A job that is
+            // rolled back finds the tables that it set to RESTORE, or that it is going to replace, by name: the
+            // recorded ones of an atomic restore are the staging tables.
+            OlapTable olapTbl = committed ? findRestoredOlapTable(db, tableName) : findOlapTableByName(db, tableName);
+            if (olapTbl == null) {
                 LOG.warn("table {} is not found and skip set state to normal", tableName);
                 continue;
             }
 
-            if (tbl.getType() != TableType.OLAP) {
-                continue;
-            }
-
-            OlapTable olapTbl = (OlapTable) tbl;
-            if (!tbl.writeLockIfExist()) {
+            if (!olapTbl.writeLockIfExist()) {
                 continue;
             }
             try {
@@ -5704,7 +5727,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
                 for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
                     String partitionName = partitionEntry.getKey();
-                    Partition partition = olapTbl.getPartition(partitionName);
+                    Partition partition = committed ? findRestoredPartition(olapTbl, tableName, partitionName)
+                            : olapTbl.getPartition(partitionName);
                     if (partition == null) {
                         LOG.warn("table {} partition {} is not found and skip set state to normal",
                                 tableName, partitionName);
@@ -5715,9 +5739,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     }
                 }
                 if (committed && reserveDynamicPartitionEnable) {
-                    if (DynamicPartitionUtil.isDynamicPartitionTable(tbl)) {
+                    if (DynamicPartitionUtil.isDynamicPartitionTable(olapTbl)) {
                         DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), olapTbl, isReplay);
-                        Env.getCurrentEnv().getDynamicPartitionScheduler().createOrUpdateRuntimeInfo(tbl.getId(),
+                        Env.getCurrentEnv().getDynamicPartitionScheduler().createOrUpdateRuntimeInfo(olapTbl.getId(),
                                 DynamicPartitionScheduler.LAST_UPDATE_TIME, TimeUtils.getCurrentFormatTime());
                     }
                 }
@@ -5728,7 +5752,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     olapTbl.analyze(db.getName());
                 }
             } finally {
-                tbl.writeUnlock();
+                olapTbl.writeUnlock();
             }
         }
     }

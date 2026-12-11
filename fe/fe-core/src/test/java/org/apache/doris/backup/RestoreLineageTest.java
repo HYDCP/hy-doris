@@ -1087,6 +1087,119 @@ public class RestoreLineageTest {
     }
 
     @Test
+    public void testPropertiesOfTheCommitAreSetOfTheRestoredTableNotOfTheName() {
+        // The table that the job restored was swapped with another one after the master released the tables, and the
+        // replay of the job runs after the journal of the DDL: is_being_synced is set on the restored table only.
+        Deencapsulation.setField(job, "isBeingSynced", true);
+        job.recordRestoredOlapTables(db);
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 100);
+        swapWithForeign(tbl2, foreign);
+        Assertions.assertFalse(tbl2.isBeingSynced());
+        Assertions.assertFalse(foreign.isBeingSynced());
+
+        job.setTableStateToNormalAndUpdateProperties(db, true, true /* replay */);
+
+        Assertions.assertTrue(tbl2.isBeingSynced());
+        Assertions.assertFalse(foreign.isBeingSynced());
+    }
+
+    @Test
+    public void testPropertiesOfTheCommitOfAJobWithoutTheRecordAreSetByName() {
+        // A job that a frontend without the record committed is replayed by name, as before
+        Deencapsulation.setField(job, "isBeingSynced", true);
+        Assertions.assertNull(Deencapsulation.getField(job, "restoredOlapTables"));
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 100);
+        swapWithForeign(tbl2, foreign);
+
+        job.setTableStateToNormalAndUpdateProperties(db, true, true /* replay */);
+
+        Assertions.assertTrue(foreign.isBeingSynced());
+        Assertions.assertFalse(tbl2.isBeingSynced());
+    }
+
+    @Test
+    public void testRollbackAfterTheRecordSetsTheTableBeingReplacedBackByName() {
+        // An atomic restore that has recorded the tables and fails before it replaces them: the recorded tables are
+        // the staging tables, and what the rollback sets back is the table that has the name, the one being replaced
+        BackupMeta backupMeta = backupMetaWithStaleLineage();
+        OlapTable stagingTbl = (OlapTable) backupMeta.getTable(CatalogMocker.TEST_TBL2_NAME);
+        stagingTbl.setId(tbl2.getId() + 100);
+        stagingTbl.setName(RestoreJob.tableAliasWithAtomicRestore(CatalogMocker.TEST_TBL2_NAME));
+        db.registerTable(stagingTbl);
+        tbl2.setInAtomicRestore();
+        RestoreJob atomicJob = newJob(jobInfo, backupMeta, true);
+        atomicJob.recordRestoredOlapTables(db);
+        Map<String, RestoreJob.RestoredOlapTable> recorded = Deencapsulation.getField(atomicJob, "restoredOlapTables");
+        Assertions.assertEquals(stagingTbl.getId(), recorded.get(CatalogMocker.TEST_TBL2_NAME).getTableId());
+        Assertions.assertTrue(tbl2.isInAtomicRestore());
+
+        atomicJob.setTableStateToNormalAndUpdateProperties(db, false /* rollback */, false);
+
+        Assertions.assertFalse(tbl2.isInAtomicRestore());
+    }
+
+    // The backup has p1 only, so p2 of a table that the job restored is not in it, and the job cleans it
+    private void backupHasP1Only() {
+        jobInfo.getOlapTableInfo(CatalogMocker.TEST_TBL2_NAME).partitions.remove(CatalogMocker.TEST_PARTITION2_NAME);
+    }
+
+    private void verifyCleanedP2Of(OlapTable table, int times) throws Exception {
+        Mockito.verify(catalog, Mockito.times(times)).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(table),
+                Mockito.eq(CatalogMocker.TEST_PARTITION2_NAME), Mockito.anyBoolean(), Mockito.anyBoolean());
+    }
+
+    @Test
+    public void testCleanDropsThePartitionsNotInTheBackupOfTheRestoredTable() throws Exception {
+        backupHasP1Only();
+        Deencapsulation.setField(job, "isCleanPartitions", true);
+
+        Status st = job.allTabletCommitted(false /* not replay */);
+
+        Assertions.assertTrue(st.ok(), st.toString());
+        verifyCleanedP2Of(tbl2, 1);
+    }
+
+    @Test
+    public void testCleanSkipsTheTableSwappedAfterTheStateIsNormal() throws Exception {
+        backupHasP1Only();
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 100);
+        RestoreJob swappingJob = newJobWithDdlAfterNormal(false, null, () -> swapWithForeign(tbl2, foreign));
+        Deencapsulation.setField(swappingJob, "isCleanPartitions", true);
+
+        Status st = swappingJob.allTabletCommitted(false /* not replay */);
+
+        Assertions.assertTrue(st.ok(), st.toString());
+        // the DDL ran in the commit: the table under the name is not what the job restored, and keeps its p2
+        Assertions.assertSame(foreign, currentTbl2());
+        Assertions.assertSame(tbl2, db.getTableNullable(SWAPPED_NAME));
+        verifyCleanedP2Of(foreign, 0);
+    }
+
+    @Test
+    public void testReplayedCleanSkipsTheTableSwappedBeforeTheJob() throws Exception {
+        backupHasP1Only();
+        RestoreJob master = newJob(jobInfo, null, false);
+        Assertions.assertTrue(master.allTabletCommitted(false /* not replay */).ok());
+        Mockito.clearInvocations(catalog);
+
+        // the follower replays the DDL that the master logged before the job
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 100);
+        swapWithForeign(tbl2, foreign);
+
+        // with the ids that the master recorded, the table under the name is left alone
+        RestoreJob withRecord = persistedFinishedJobOf(master, true);
+        Deencapsulation.setField(withRecord, "isCleanPartitions", true);
+        withRecord.replayRun();
+        verifyCleanedP2Of(foreign, 0);
+
+        // a job that a frontend without the record committed cleans what is under the name, as before
+        RestoreJob withoutRecord = persistedFinishedJobOf(master, false);
+        Deencapsulation.setField(withoutRecord, "isCleanPartitions", true);
+        withoutRecord.replayRun();
+        verifyCleanedP2Of(foreign, 1);
+    }
+
+    @Test
     public void testReplayOfAJobWithoutTheRecordStampsByName() throws Exception {
         // A job that a frontend without the record committed is replayed by name, which is the same objects when no
         // DDL ran in between: the result is the same as with the record.
