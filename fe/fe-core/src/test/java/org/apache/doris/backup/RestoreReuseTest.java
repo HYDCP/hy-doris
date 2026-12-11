@@ -1522,6 +1522,38 @@ public class RestoreReuseTest {
         Assertions.assertNull(RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
     }
 
+    // A merge-on-read table with a sequence column is never reused, the experiment switch does not lift it.
+    @Test
+    public void testMorWithSequenceColumnIsNeverReused() {
+        Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);
+        tbl2.setEnableUniqueKeyMergeOnWrite(false);
+        digestAlgo = 1;
+        Config.restore_reuse_allow_hidden_state_models = true;
+        try {
+            Assertions.assertNull(RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            tbl2.setSequenceMapCol("v1");
+            Assertions.assertEquals("HIDDEN_STATE_MOR", RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            Assertions.assertEquals("HIDDEN_STATE_MOR",
+                    RestoreReuseJudge.firstRejectIncremental(incrementalInput(CheckLevel.FULL)));
+            Assertions.assertEquals(RestoreReuseShadowStats.Unsupported.HIDDEN_STATE_MOR,
+                    RestoreReuseShadowStats.checkUnsupported(false, tbl2, p1()));
+            tbl2.setSequenceMapCol(null);
+            Column seq = new Column(Column.SEQUENCE_COL, org.apache.doris.catalog.Type.INT);
+            seq.setIsVisible(false);
+            seq.setAggregationType(org.apache.doris.catalog.AggregateType.NONE, false);
+            tbl2.getBaseSchema(true).add(seq);
+            try {
+                Assertions.assertTrue(tbl2.hasSequenceCol());
+                Assertions.assertEquals("HIDDEN_STATE_MOR", RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            } finally {
+                tbl2.getBaseSchema(true).remove(seq);
+            }
+        } finally {
+            Config.restore_reuse_allow_hidden_state_models = false;
+            tbl2.setSequenceMapCol(null);
+        }
+    }
+
     @Test
     public void testMowWithSequenceColumnIsNeverReused() {
         Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);

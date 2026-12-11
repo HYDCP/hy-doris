@@ -1767,6 +1767,12 @@ public class BackupJobTest {
                     13600 * 1000, BackupStmt.BackupContent.ALL, env, repo.getId(), 0);
             job.setLogicalDigest(true);
             Assert.assertTrue(runToSnapshotTasks(job).get(0).isComputeLogicalDigest());
+            // merge-on-read with a sequence mapping column: never (the BE would say NOT_SUPPORTED)
+            tbl.setSequenceMapCol("k1");
+            job = new BackupJob("mow" + n++, dbId, UnitTestUtil.DB_NAME, tableRefsOf(UnitTestUtil.TABLE_NAME),
+                    13600 * 1000, BackupStmt.BackupContent.ALL, env, repo.getId(), 0);
+            job.setLogicalDigest(true);
+            Assert.assertFalse(runToSnapshotTasks(job).get(0).isComputeLogicalDigest());
         } finally {
             Config.restore_reuse_allow_hidden_state_models = origHidden;
             Config.restore_reuse_mow = origMow;
