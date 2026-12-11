@@ -27,6 +27,8 @@
 #include <gtest/gtest.h>
 #include <gtest/gtest_pred_impl.h>
 
+#include <algorithm>
+#include <array>
 #include <boost/algorithm/string/replace.hpp>
 #include <chrono>
 #include <cstddef>
@@ -34,8 +36,10 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <random>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 #include "agent/task_worker_pool.h"
@@ -910,6 +914,19 @@ private:
     bool _digest_check;
 };
 
+// Sets config::restore_meta_file_max_bytes, the largest manifest or decomposed digest file which
+// is read into memory.
+class MetaFileLimitGuard {
+public:
+    explicit MetaFileLimitGuard(int64_t limit) : _limit(config::restore_meta_file_max_bytes) {
+        config::restore_meta_file_max_bytes = limit;
+    }
+    ~MetaFileLimitGuard() { config::restore_meta_file_max_bytes = _limit; }
+
+private:
+    int64_t _limit;
+};
+
 TEST_F(SnapshotLoaderTest, HttpDownloadCheckManifest) {
     ManifestConfigGuard guard(true, true);
     TRemoteTabletSnapshot remote_snapshot;
@@ -1095,6 +1112,152 @@ TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeByManifest) {
     st = fetch_prefix_digest_from_remote_be_by_manifest(remote_snapshot, none_root, &fetched);
     EXPECT_FALSE(st.ok());
     EXPECT_FALSE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+}
+
+// A decomposed digest of a tablet with a rowset.
+static RestoreDigestDecomposed make_decomposed_digest(int64_t tablet_id) {
+    RestoreDigestDecomposed digest;
+    digest.schema_sig = std::string(64, 'a');
+    digest.tablet_id = tablet_id;
+    digest.base_version = 1;
+    digest.root = std::string(64, 'b');
+    digest.rows = 1;
+    RestoreDigestRowsetPart part;
+    part.rowset_id = "rowset1";
+    part.start_version = part.end_version = 1;
+    part.buckets[1].count = 1;
+    part.buckets[1].sum = static_cast<unsigned __int128>(1) << 100;
+    digest.rowsets.push_back(std::move(part));
+    return digest;
+}
+
+// The files of a snapshot kept on a remote BE, which the mock download of the test serves: the
+// decomposed digest and the manifest which has it as an entry, next to the snapshot dir.
+struct RemotePrefixDigest {
+    TRemoteTabletSnapshot snapshot;
+    std::string rdigest_root;
+    std::string manifest_root;
+    int64_t rdigest_bytes = 0;
+    int64_t manifest_bytes = 0;
+};
+
+static void make_remote_prefix_digest(int64_t tablet_id, RemotePrefixDigest* remote) {
+    std::string remote_dir = fmt::format("{}/remote_prefix_limit_{}", storage_root_path, tablet_id);
+    std::string remote_tablet_path = fmt::format("{}/{}/{}", remote_dir, tablet_id, 777);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(remote_tablet_path).ok());
+    std::string content = make_decomposed_digest(tablet_id).serialize();
+    ASSERT_TRUE(write_prefix_digest_file(content,
+                                         fmt::format("{}/{}/{}", remote_dir, tablet_id,
+                                                     RestoreDigestDecomposed::kLocalFileName),
+                                         &remote->rdigest_root)
+                        .ok());
+    remote->rdigest_bytes = static_cast<int64_t>(content.size());
+    SnapshotManifest manifest;
+    manifest.tablet_id = tablet_id;
+    manifest.files = {
+            SnapshotManifestFile {.name = "rs1_0.dat", .size = 7, .md5 = "", .sha256 = ""}};
+    manifest.prefix_digest_sha256 = remote->rdigest_root;
+    manifest.prefix_digest_size = remote->rdigest_bytes;
+    std::string manifest_path =
+            fmt::format("{}/{}/{}", remote_dir, tablet_id, SnapshotManifest::kLocalFileName);
+    ASSERT_TRUE(write_snapshot_manifest(manifest, manifest_path, &remote->manifest_root).ok());
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(manifest_path, &remote->manifest_bytes).ok());
+
+    remote->snapshot.__set_remote_tablet_id(tablet_id);
+    remote->snapshot.__set_remote_snapshot_path(remote_tablet_path);
+    TNetworkAddress addr;
+    addr.hostname = "127.0.0.1";
+    addr.port = 1234;
+    remote->snapshot.__set_remote_be_addr(addr);
+    remote->snapshot.__set_remote_token("fake_token");
+}
+
+// The error of a manifest or decomposed digest file larger than
+// config::restore_meta_file_max_bytes: told with the file and the config, not with the token of
+// the download, and it is the error which cancels the restore job, as the file is as large the
+// next time.
+static void expect_meta_file_too_large(const Status& st) {
+    ASSERT_TRUE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+    EXPECT_NE(st.to_string().find("is larger than the limit"), std::string::npos) << st;
+    EXPECT_NE(st.to_string().find("restore_meta_file_max_bytes"), std::string::npos) << st;
+    EXPECT_EQ(st.to_string().find("fake_token"), std::string::npos) << st;
+    EXPECT_NE(st.to_thrift().error_msgs[0].find("[RESTORE_MANIFEST_MISMATCH]"), std::string::npos);
+}
+
+// The decomposed digest file of a remote BE is read into memory up to
+// config::restore_meta_file_max_bytes, a larger file is an error.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeRejectsATooLargeFile) {
+    RemotePrefixDigest remote;
+    make_remote_prefix_digest(2311, &remote);
+    ASSERT_FALSE(HasFatalFailure());
+
+    RestoreDigestDecomposed fetched;
+    {
+        // the largest file that the limit lets through
+        MetaFileLimitGuard guard(remote.rdigest_bytes);
+        auto st =
+                fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    MetaFileLimitGuard guard(remote.rdigest_bytes - 1);
+    auto st = fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
+    expect_meta_file_too_large(st);
+}
+
+// The same for the manifest of a remote BE and the decomposed digest file it has: whichever is
+// larger does not fit under the limit of the smaller one.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeByManifestRejectsATooLargeFile) {
+    RemotePrefixDigest remote;
+    make_remote_prefix_digest(2321, &remote);
+    ASSERT_FALSE(HasFatalFailure());
+    int64_t larger = std::max(remote.manifest_bytes, remote.rdigest_bytes);
+    int64_t smaller = std::min(remote.manifest_bytes, remote.rdigest_bytes);
+
+    RestoreDigestDecomposed fetched;
+    {
+        MetaFileLimitGuard guard(larger);
+        auto st = fetch_prefix_digest_from_remote_be_by_manifest(remote.snapshot,
+                                                                 remote.manifest_root, &fetched);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    for (int64_t limit : {larger - 1, smaller - 1}) {
+        MetaFileLimitGuard guard(limit);
+        auto st = fetch_prefix_digest_from_remote_be_by_manifest(remote.snapshot,
+                                                                 remote.manifest_root, &fetched);
+        expect_meta_file_too_large(st);
+    }
+}
+
+// The manifest of a remote BE which the download goes by is read up to the limit too. The error is
+// returned as it is, the download is not done again without reusing the local files: they do not
+// have anything to do with it.
+TEST_F(SnapshotLoaderTest, HttpDownloadRejectsATooLargeManifest) {
+    ManifestConfigGuard config_guard(true, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7201, 7202, 7203, 7211, 7212, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    remote_snapshot.__set_manifest_root(
+            write_remote_manifest(remote_snapshot.remote_snapshot_path, 7211, false));
+    std::string parent;
+    ASSERT_TRUE(parent_path_of(remote_snapshot.remote_snapshot_path, &parent).ok());
+    int64_t manifest_bytes = 0;
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(parent + "/manifest", &manifest_bytes).ok());
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    {
+        MetaFileLimitGuard guard(manifest_bytes);
+        SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 72L, 7201);
+        auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(std::vector<int64_t> {7201}, loader.manifest_verified_tablets());
+    }
+    MetaFileLimitGuard guard(manifest_bytes - 1);
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 73L, 7201);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    expect_meta_file_too_large(status);
+    EXPECT_TRUE(loader.manifest_verified_tablets().empty());
 }
 
 TEST_F(SnapshotLoaderTest, HttpDownloadWithoutManifestOrCheckDisabled) {
@@ -1295,6 +1458,8 @@ static RowsetMetaPB make_rowset_meta(const std::string& id, int64_t start, int64
                                      const std::string& source = "", bool remote = false,
                                      int64_t num_segments = 1) {
     RowsetMetaPB meta;
+    // rowset_id is a required field: a tablet meta saved without it can not be parsed again.
+    meta.set_rowset_id(0);
     meta.set_rowset_id_v2(id);
     meta.set_start_version(start);
     meta.set_end_version(end);
@@ -1370,6 +1535,81 @@ TEST_F(SnapshotLoaderTest, HttpDownloadStatsSkippedAndDownloaded) {
     EXPECT_EQ(1, stats.tablets_partial_reuse);
     EXPECT_EQ(0, stats.tablets_no_reuse);
     EXPECT_EQ(0, stats.unmatched_rowsets);
+}
+
+// The files of the rowsets are found by the rowset id, whatever the number of the files: so many
+// that the local files of the download are rehashed while the linked files are added to them. The
+// rowsets in the first half of the local ones were downloaded from the remote ones, the rowsets in
+// the second half of the remote ones are derived from the local ones, and each rowset has two
+// files, to link both of them.
+TEST_F(SnapshotLoaderTest, HttpDownloadLinksTheFilesOfManyRowsets) {
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7101, 7102, 7103, 7111, 7112, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    int64_t files = 0;
+    int64_t bytes = 0;
+    data_files_of(remote_snapshot.remote_snapshot_path, &files, &bytes);
+    ASSERT_GT(files, 0);
+
+    constexpr int kRowsets = 200;
+    std::vector<RowsetMetaPB> local_metas;
+    std::vector<RowsetMetaPB> remote_metas;
+    std::vector<std::string> linked_files;
+    for (int i = 0; i < kRowsets; ++i) {
+        std::string local_id = fmt::format("local_rowset_{:04}", i);
+        std::string remote_id = fmt::format("remote_rowset_{:04}", i);
+        bool local_derived = i < kRowsets / 2;
+        int64_t version = 1000 + i;
+        local_metas.push_back(
+                make_rowset_meta(local_id, version, version, local_derived ? remote_id : ""));
+        remote_metas.push_back(
+                make_rowset_meta(remote_id, version, version, local_derived ? "" : local_id));
+        for (int segment = 0; segment < 2; ++segment) {
+            std::string content = fmt::format("the segment {} of the rowset {}", segment, i);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.local_snapshot_path,
+                                        local_id, segment),
+                            content);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.remote_snapshot_path,
+                                        remote_id, segment),
+                            content);
+            linked_files.push_back(fmt::format("{}_{}.dat", remote_id, segment));
+            ++files;
+            bytes += static_cast<int64_t>(content.size());
+        }
+    }
+    ASSERT_FALSE(HasFatalFailure());
+    edit_tablet_meta(fmt::format("{}/7101.hdr", remote_snapshot.local_snapshot_path),
+                     [&local_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : local_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    edit_tablet_meta(fmt::format("{}/7111.hdr", remote_snapshot.remote_snapshot_path),
+                     [&remote_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : remote_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    ASSERT_FALSE(HasFatalFailure());
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 71L, 7101);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    ASSERT_TRUE(status.ok()) << status;
+    // every file is linked, none is downloaded
+    const auto& stats = loader.download_stats();
+    EXPECT_EQ(files, stats.linked_files);
+    EXPECT_EQ(bytes, stats.linked_bytes);
+    EXPECT_EQ(0, stats.skipped_files);
+    EXPECT_EQ(0, stats.downloaded_files);
+    EXPECT_EQ(0, loader.get_http_download_files_num());
+    EXPECT_EQ(1, stats.tablets_full_reuse);
+    for (const auto& linked_file : linked_files) {
+        std::string path = remote_snapshot.local_snapshot_path + "/" + linked_file;
+        bool exists = false;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+        EXPECT_TRUE(exists) << path;
+    }
 }
 
 // Download a "remote" snapshot made from the local tablet, after changing the tablet meta of the local or the
@@ -1504,6 +1744,280 @@ TEST_F(SnapshotLoaderTest, CountUnmatchedRowsets) {
     EXPECT_EQ(stats.unmatched_rowsets, stats.unmatched_no_source_rowset_id +
                                                stats.unmatched_source_not_in_snapshot +
                                                stats.unmatched_version_mismatch);
+}
+
+// ---- count_unmatched_rowsets finds the overlapping local rowsets by an index, not by a scan ----
+
+using VersionRanges = std::vector<std::pair<int64_t, int64_t>>;
+
+// The definition of VersionRangeIndex::overlaps(): look at all the ranges.
+static bool overlaps_by_scan(const VersionRanges& ranges, int64_t start, int64_t end) {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+        return range.first <= end && range.second >= start;
+    });
+}
+
+TEST_F(SnapshotLoaderTest, VersionRangeIndexOverlaps) {
+    VersionRangeIndex empty(VersionRanges {});
+    EXPECT_FALSE(empty.overlaps(0, 0));
+    EXPECT_FALSE(empty.overlaps(-100, 100));
+    EXPECT_EQ(0, empty.probes());
+
+    // not sorted, on purpose
+    VersionRangeIndex index(VersionRanges {{4, 6}, {2, 2}, {9, 9}});
+    EXPECT_FALSE(index.overlaps(0, 1));
+    EXPECT_TRUE(index.overlaps(0, 2)); // the end of the query is the start of [2, 2]
+    EXPECT_TRUE(index.overlaps(2, 2));
+    EXPECT_FALSE(index.overlaps(3, 3)); // between two ranges
+    EXPECT_TRUE(index.overlaps(3, 4));  // the end of the query is the start of [4, 6]
+    EXPECT_TRUE(index.overlaps(5, 5));  // inside
+    EXPECT_TRUE(index.overlaps(6, 8));  // the start of the query is the end of [4, 6]
+    EXPECT_FALSE(index.overlaps(7, 8));
+    EXPECT_TRUE(index.overlaps(0, 100)); // all the ranges inside
+    EXPECT_TRUE(index.overlaps(9, 20));
+    EXPECT_FALSE(index.overlaps(10, 20));
+    EXPECT_GT(index.probes(), 0);
+
+    // a range which starts early and ends late hides the ranges after it: only the largest end counts
+    VersionRangeIndex nested(VersionRanges {{1, 100}, {5, 5}, {6, 7}});
+    EXPECT_TRUE(nested.overlaps(50, 60));
+    EXPECT_FALSE(nested.overlaps(101, 200));
+    EXPECT_FALSE(nested.overlaps(-5, 0));
+    // the ranges with the same start
+    VersionRangeIndex same_start(VersionRanges {{3, 3}, {3, 8}, {3, 4}});
+    EXPECT_TRUE(same_start.overlaps(7, 7));
+    EXPECT_FALSE(same_start.overlaps(9, 9));
+    EXPECT_FALSE(same_start.overlaps(0, 2));
+}
+
+// The same answers as looking at all the ranges, for many sets and queries: nested ranges, the same start, the
+// same end, adjacent ranges, ranges which end before they start and queries like that.
+TEST_F(SnapshotLoaderTest, VersionRangeIndexMatchesScan) {
+    for (uint64_t seed = 0; seed < 300; ++seed) {
+        std::mt19937_64 rng(seed);
+        // few versions, so that all of these are common
+        int64_t versions = 1 + rng() % 30;
+        VersionRanges ranges;
+        for (int64_t num = rng() % 40; num > 0; --num) {
+            int64_t start = rng() % versions;
+            ranges.emplace_back(start, start + static_cast<int64_t>(rng() % 8) - 2);
+        }
+        VersionRangeIndex index(ranges);
+        for (int64_t start = -3; start <= versions + 8; ++start) {
+            for (int64_t end = start - 2; end <= versions + 8; ++end) {
+                ASSERT_EQ(overlaps_by_scan(ranges, start, end), index.overlaps(start, end))
+                        << "seed " << seed << ", query [" << start << ", " << end << "]";
+            }
+        }
+    }
+}
+
+// A query looks at O(log n) ranges: 512 queries on 512 ranges look at about 512 * 10 of them, not at 512 * 512.
+TEST_F(SnapshotLoaderTest, VersionRangeIndexProbesAreLogarithmic) {
+    for (int64_t n : {512, 4096}) {
+        VersionRanges ranges;
+        for (int64_t i = 0; i < n; ++i) {
+            ranges.emplace_back(i * 3, i * 3 + 1); // [0, 1], [3, 4], ...: a gap after each range
+        }
+        VersionRangeIndex index(ranges);
+        for (int64_t i = 0; i < n; ++i) {
+            ASSERT_TRUE(index.overlaps(i * 3 + 1, i * 3 + 1));
+            // misses: in the gap, or after all the ranges
+            ASSERT_FALSE(index.overlaps(i * 3 + 2, i * 3 + 2));
+        }
+        int64_t queries = 2 * n;
+        int64_t log2_n = 0;
+        while ((int64_t(1) << (log2_n + 1)) <= n) {
+            ++log2_n;
+        }
+        // the binary search of a query takes at most log2(n) + 1 steps
+        EXPECT_LE(index.probes(), queries * (log2_n + 2)) << "n " << n;
+        EXPECT_GT(index.probes(), queries);
+        // far less than all the ranges for each query
+        EXPECT_LT(index.probes(), queries * n / 20) << "n " << n;
+    }
+}
+
+// The original count_unmatched_rowsets, which looks at all the local rowsets for each remote rowset without a
+// lineage match: the reference of the one which finds the overlapping local rowsets by VersionRangeIndex.
+static void count_unmatched_rowsets_by_scan(const TabletMetaPB& local_meta,
+                                            const TabletMetaPB& remote_meta,
+                                            SnapshotDownloadStats* stats) {
+    std::vector<const RowsetMetaPB*> local_rowsets;
+    std::unordered_map<std::string, const RowsetMetaPB*> local_by_id;
+    for (const auto& meta : local_meta.rs_metas()) {
+        if (meta.has_resource_id() || meta.num_segments() == 0) {
+            continue;
+        }
+        local_rowsets.push_back(&meta);
+        local_by_id.emplace(meta.rowset_id_v2(), &meta);
+    }
+    // the source rowset id of the local rowsets -> the local rowsets
+    std::unordered_multimap<std::string, const RowsetMetaPB*> local_by_source;
+    for (const auto* meta : local_rowsets) {
+        if (meta->has_source_rowset_id()) {
+            local_by_source.emplace(meta->source_rowset_id(), meta);
+        }
+    }
+
+    auto same_version = [](const RowsetMetaPB& a, const RowsetMetaPB& b) {
+        return a.start_version() == b.start_version() && a.end_version() == b.end_version();
+    };
+    for (const auto& remote : remote_meta.rs_metas()) {
+        if (remote.has_resource_id() || remote.num_segments() == 0) {
+            continue;
+        }
+        bool matched = false;
+        bool version_mismatch = false;
+        auto sources = local_by_source.equal_range(remote.rowset_id_v2());
+        for (auto it = sources.first; it != sources.second; ++it) {
+            (same_version(*it->second, remote) ? matched : version_mismatch) = true;
+        }
+        if (remote.has_source_rowset_id()) {
+            auto it = local_by_id.find(remote.source_rowset_id());
+            if (it != local_by_id.end()) {
+                (same_version(*it->second, remote) ? matched : version_mismatch) = true;
+            }
+        }
+        if (matched) {
+            continue;
+        }
+
+        ++stats->unmatched_rowsets;
+        if (version_mismatch) {
+            ++stats->unmatched_version_mismatch;
+            continue;
+        }
+        bool overlapped = false;
+        bool overlapped_without_source = false;
+        for (const auto* local : local_rowsets) {
+            if (local->start_version() > remote.end_version() ||
+                local->end_version() < remote.start_version()) {
+                continue;
+            }
+            overlapped = true;
+            overlapped_without_source |= !local->has_source_rowset_id();
+        }
+        if (overlapped && !overlapped_without_source) {
+            ++stats->unmatched_source_not_in_snapshot;
+        } else {
+            ++stats->unmatched_no_source_rowset_id;
+        }
+    }
+}
+
+static std::array<int64_t, 4> unmatched_counts(const SnapshotDownloadStats& stats) {
+    return {stats.unmatched_rowsets, stats.unmatched_no_source_rowset_id,
+            stats.unmatched_source_not_in_snapshot, stats.unmatched_version_mismatch};
+}
+
+// Random rowsets over a few versions, named <prefix><n>. A rowset is empty, in a remote storage, without source
+// or derived from <source_prefix><n> (a rowset which may not exist in the other tablet), with a random version
+// range, so that overlapping, nested, adjacent and same start ranges are all common.
+static TabletMetaPB random_tablet_meta(std::mt19937_64& rng, const std::string& prefix,
+                                       const std::string& source_prefix, int64_t num_rowsets,
+                                       int64_t num_sources, int64_t versions) {
+    TabletMetaPB meta;
+    for (int64_t i = 0; i < num_rowsets; ++i) {
+        int64_t start = rng() % versions;
+        int64_t end = start + rng() % 5;
+        std::string source;
+        if (rng() % 8 != 0) {
+            source = fmt::format("{}{}", source_prefix, rng() % num_sources);
+        }
+        bool remote_storage = rng() % 12 == 0;
+        int64_t num_segments = rng() % 6 == 0 ? 0 : 1 + rng() % 3;
+        *meta.add_rs_metas() = make_rowset_meta(fmt::format("{}{}", prefix, i), start, end, source,
+                                                remote_storage, num_segments);
+    }
+    return meta;
+}
+
+// Make some of the rowsets of the two tablets derived from each other, with the same version range: matches.
+static void derive_some_rowsets(std::mt19937_64& rng, TabletMetaPB* local, TabletMetaPB* remote) {
+    int num = std::min(local->rs_metas_size(), remote->rs_metas_size());
+    for (int i = 0; i < num; ++i) {
+        RowsetMetaPB* local_rowset = local->mutable_rs_metas(i);
+        RowsetMetaPB* remote_rowset = remote->mutable_rs_metas(i);
+        int64_t derived = rng() % 6;
+        if (derived == 0) {
+            local_rowset->set_source_rowset_id(remote_rowset->rowset_id_v2());
+            local_rowset->set_start_version(remote_rowset->start_version());
+            local_rowset->set_end_version(remote_rowset->end_version());
+        } else if (derived == 1) {
+            remote_rowset->set_source_rowset_id(local_rowset->rowset_id_v2());
+            remote_rowset->set_start_version(local_rowset->start_version());
+            remote_rowset->set_end_version(local_rowset->end_version());
+        }
+    }
+}
+
+// Item by item the same as the scan of all the local rowsets, for the whole tablet meta and for each remote
+// rowset alone (the rowsets do not depend on each other).
+TEST_F(SnapshotLoaderTest, CountUnmatchedRowsetsMatchesScan) {
+    int64_t counted = 0;
+    int64_t unmatched = 0;
+    int64_t source_not_in_snapshot = 0;
+    int64_t no_source = 0;
+    int64_t version_mismatch = 0;
+    for (uint64_t seed = 0; seed < 300; ++seed) {
+        std::mt19937_64 rng(seed);
+        int64_t num_local = rng() % 30;
+        int64_t num_remote = rng() % 30;
+        int64_t versions = 1 + rng() % 25;
+        // sources among the rowsets of the other tablet, and some which are not there
+        TabletMetaPB local = random_tablet_meta(rng, "l", "r", num_local, num_remote + 3, versions);
+        TabletMetaPB remote =
+                random_tablet_meta(rng, "r", "l", num_remote, num_local + 3, versions);
+        derive_some_rowsets(rng, &local, &remote);
+        for (const auto& rowset : remote.rs_metas()) {
+            counted += !rowset.has_resource_id() && rowset.num_segments() > 0;
+        }
+
+        SnapshotDownloadStats expected;
+        SnapshotDownloadStats actual;
+        count_unmatched_rowsets_by_scan(local, remote, &expected);
+        count_unmatched_rowsets(local, remote, &actual);
+        ASSERT_EQ(unmatched_counts(expected), unmatched_counts(actual)) << "seed " << seed;
+        unmatched += actual.unmatched_rowsets;
+        source_not_in_snapshot += actual.unmatched_source_not_in_snapshot;
+        no_source += actual.unmatched_no_source_rowset_id;
+        version_mismatch += actual.unmatched_version_mismatch;
+
+        for (const auto& rowset : remote.rs_metas()) {
+            TabletMetaPB one;
+            *one.add_rs_metas() = rowset;
+            SnapshotDownloadStats expected_one;
+            SnapshotDownloadStats actual_one;
+            count_unmatched_rowsets_by_scan(local, one, &expected_one);
+            count_unmatched_rowsets(local, one, &actual_one);
+            ASSERT_EQ(unmatched_counts(expected_one), unmatched_counts(actual_one))
+                    << "seed " << seed << ", remote rowset " << rowset.rowset_id_v2();
+        }
+    }
+    // some of the rowsets match, and all the reasons of the others are in the random tablets
+    EXPECT_GT(counted, unmatched);
+    EXPECT_GT(unmatched, 0);
+    EXPECT_GT(source_not_in_snapshot, 0);
+    EXPECT_GT(no_source, 0);
+    EXPECT_GT(version_mismatch, 0);
+}
+
+// Many rowsets, more versions: the same as the scan.
+TEST_F(SnapshotLoaderTest, CountUnmatchedRowsetsOfManyRowsetsMatchesScan) {
+    for (uint64_t seed = 1000; seed < 1004; ++seed) {
+        std::mt19937_64 rng(seed);
+        const int64_t num = 2000;
+        TabletMetaPB local = random_tablet_meta(rng, "l", "r", num, num + 100, num / 2);
+        TabletMetaPB remote = random_tablet_meta(rng, "r", "l", num, num + 100, num / 2);
+        derive_some_rowsets(rng, &local, &remote);
+        SnapshotDownloadStats expected;
+        SnapshotDownloadStats actual;
+        count_unmatched_rowsets_by_scan(local, remote, &expected);
+        count_unmatched_rowsets(local, remote, &actual);
+        ASSERT_EQ(unmatched_counts(expected), unmatched_counts(actual)) << "seed " << seed;
+        EXPECT_GT(actual.unmatched_rowsets, 0);
+    }
 }
 
 TEST_F(SnapshotLoaderTest, DownloadStatsClassifyAndMerge) {
@@ -1698,7 +2212,8 @@ TEST_F(SnapshotLoaderTest, ManifestMismatchIsReportedAsInternalErrorWithPrefix) 
 // A remote file system over the local disk, only to download from: <remote path> is a local path.
 class LocalDirRemoteFileSystem : public io::RemoteFileSystem {
 public:
-    LocalDirRemoteFileSystem() : RemoteFileSystem("", "local_dir_remote", io::FileSystemType::S3) {}
+    explicit LocalDirRemoteFileSystem(io::FileSystemType type = io::FileSystemType::S3)
+            : RemoteFileSystem("", "local_dir_remote", type) {}
 
 protected:
     Status create_file_impl(const io::Path&, io::FileWriterPtr*,
@@ -1757,6 +2272,9 @@ public:
 
 // A remote file system over the local disk which also uploads (copies), to upload to.
 class LocalDirUploadFileSystem : public LocalDirRemoteFileSystem {
+public:
+    using LocalDirRemoteFileSystem::LocalDirRemoteFileSystem;
+
 protected:
     Status create_directory_impl(const io::Path& path, bool failed_if_exists) override {
         return io::global_local_filesystem()->create_directory(path, failed_if_exists);
@@ -1767,6 +2285,31 @@ protected:
     }
     Status rename_impl(const io::Path& orig, const io::Path& new_path) override {
         return io::global_local_filesystem()->rename(orig, new_path);
+    }
+};
+
+// A file system of the type of HDFS over the local disk: the upload replaces a file, but the rename
+// does not (it fails if the target is there), as the rename of HDFS and of the broker.
+class LocalDirHdfsFileSystem : public LocalDirUploadFileSystem {
+public:
+    LocalDirHdfsFileSystem() : LocalDirUploadFileSystem(io::FileSystemType::HDFS) {}
+
+protected:
+    Status delete_file_impl(const io::Path& file) override {
+        return io::global_local_filesystem()->delete_file(file);
+    }
+    Status upload_impl(const io::Path& local_file, const io::Path& remote_file) override {
+        RETURN_IF_ERROR(io::global_local_filesystem()->delete_file(remote_file));
+        return LocalDirUploadFileSystem::upload_impl(local_file, remote_file);
+    }
+    Status rename_impl(const io::Path& orig, const io::Path& new_path) override {
+        bool exists = false;
+        RETURN_IF_ERROR(io::global_local_filesystem()->exists(new_path, &exists));
+        if (exists) {
+            return Status::IOError("failed to rename from {} to {}: the target exists",
+                                   orig.native(), new_path.native());
+        }
+        return LocalDirUploadFileSystem::rename_impl(orig, new_path);
     }
 };
 
@@ -1921,6 +2464,197 @@ TEST_F(SnapshotLoaderTest, UploadRecordsPrefixDigestInManifest) {
     }
 }
 
+// The names of the files of a directory which end with .part, the temp files of the upload.
+static std::vector<std::string> temp_files_of(const std::string& dir) {
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    EXPECT_TRUE(io::global_local_filesystem()->list(dir, true, &files, &exists).ok()) << dir;
+    std::vector<std::string> temps;
+    for (const auto& file : files) {
+        if (file.file_name.ends_with(".part")) {
+            temps.push_back(file.file_name);
+        }
+    }
+    return temps;
+}
+
+// The upload of a snapshot which is done again, as the retry of a task is, uploads the manifest and
+// the decomposed digest to the names they have got already: they depend on the content only. The
+// rename of HDFS and of the broker fails if the target is there, the upload has to find the file
+// and go on.
+TEST_F(SnapshotLoaderTest, UploadAgainKeepsTheFilesUploadedBefore) {
+    int64_t tablet_id = 3801;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    std::string rdigest_content = "decomposed digest of the tablet";
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+
+    std::string idx_dir = fmt::format("{}/repo_up_again_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+    // what a crashed upload has left: a part of the manifest, in the temp file of the manifest
+    write_test_file(fmt::format("{}/__manifest__{}.part", idx_dir, tablet_id), "partial");
+
+    std::string manifest_file;
+    std::string manifest_md5;
+    std::string rdigest_file;
+    std::string rdigest_md5;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 80L + attempt, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirHdfsFileSystem>());
+        loader.set_write_manifest(true);
+        std::map<int64_t, std::vector<std::string>> tablet_files;
+        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+        ASSERT_TRUE(st.ok()) << "attempt " << attempt << ": " << st;
+        ASSERT_EQ(1, loader.uploaded_manifest_roots().count(tablet_id));
+        ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
+
+        std::string manifest = idx_dir + "/" +
+                               SnapshotManifest::remote_file_name(
+                                       tablet_id, loader.uploaded_manifest_roots().at(tablet_id));
+        std::string rdigest =
+                idx_dir + "/" +
+                prefix_digest_remote_file_name(tablet_id,
+                                               loader.uploaded_prefix_digest_roots().at(tablet_id));
+        std::string md5;
+        ASSERT_TRUE(io::global_local_filesystem()->md5sum(manifest, &md5).ok());
+        if (attempt == 0) {
+            manifest_file = manifest;
+            manifest_md5 = md5;
+            ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest, &rdigest_md5).ok());
+            rdigest_file = rdigest;
+        } else {
+            // the same names, the files are the ones of the first upload
+            EXPECT_EQ(manifest_file, manifest);
+            EXPECT_EQ(manifest_md5, md5);
+            EXPECT_EQ(rdigest_file, rdigest);
+            ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest, &md5).ok());
+            EXPECT_EQ(rdigest_md5, md5);
+        }
+        // no temp file is left
+        EXPECT_TRUE(temp_files_of(idx_dir).empty()) << attempt;
+        EXPECT_TRUE(temp_files_of(dest).empty()) << attempt;
+    }
+}
+
+// A file of the name which is not of the size of the uploaded one is not the file of the name:
+// nothing is replaced, the upload fails with it.
+TEST_F(SnapshotLoaderTest, UploadFailsWhenTheFileOfTheNameHasAnotherSize) {
+    int64_t tablet_id = 3901;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    std::string rdigest_content = "decomposed digest of the tablet";
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+
+    std::string idx_dir = fmt::format("{}/repo_up_size_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+    std::string rdigest_object =
+            idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, sha256_hex(rdigest_content));
+    write_test_file(rdigest_object, "not the decomposed digest of the tablet, at all");
+    std::string md5;
+    ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest_object, &md5).ok());
+
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 83L, tablet_id);
+    loader.use_remote_fs(std::make_shared<LocalDirHdfsFileSystem>());
+    loader.set_write_manifest(true);
+    std::map<int64_t, std::vector<std::string>> tablet_files;
+    Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("bytes"), std::string::npos) << st;
+    std::string md5_after;
+    ASSERT_TRUE(io::global_local_filesystem()->md5sum(rdigest_object, &md5_after).ok());
+    EXPECT_EQ(md5, md5_after);
+    // the manifest, which comes after the decomposed digest, was not uploaded
+    EXPECT_FALSE(has_uploaded_manifest(idx_dir));
+}
+
+// The upload does not read the decomposed digest into memory: its root and size are taken from the
+// file in chunks. The limit of config::restore_meta_file_max_bytes is about what a restore reads,
+// it does not make a backup fail for the size of its own digest.
+TEST_F(SnapshotLoaderTest, UploadOfAPrefixDigestLargerThanTheReadLimit) {
+    const int64_t tablet_id = 7401;
+    TRemoteTabletSnapshot snapshot;
+    prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10, tablet_id + 11,
+                           &snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string local_parent;
+    ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+    const std::string rdigest_content(1024, 'd');
+    write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                    rdigest_content);
+    std::string idx_dir = fmt::format("{}/repo_up_rd_{}/__idx_1", storage_root_path, tablet_id);
+    std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+
+    MetaFileLimitGuard guard(static_cast<int64_t>(rdigest_content.size()) - 1);
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 79L, tablet_id);
+    loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
+    loader.set_write_manifest(true);
+    std::map<int64_t, std::vector<std::string>> tablet_files;
+    Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+    ASSERT_TRUE(st.ok()) << st;
+    std::string rdigest_root = sha256_hex(rdigest_content);
+    ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
+    EXPECT_EQ(rdigest_root, loader.uploaded_prefix_digest_roots().at(tablet_id));
+    std::string rdigest_object =
+            idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, rdigest_root);
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()->exists(rdigest_object, &exists).ok());
+    EXPECT_TRUE(exists);
+}
+
+// Make a repository of the "remote" snapshot, as the upload does:
+// .../__idx_1/__<remote tablet id>/<file>.<md5> and .../__idx_1/__manifest__<remote tablet id>.<root>.
+// `size_delta` is added to the size of the first segment file in the manifest, to make a manifest
+// which does not match the files.
+static void make_repository(const TRemoteTabletSnapshot& remote_snapshot, int64_t remote_tablet_id,
+                            int64_t size_delta, std::string* repo_path, std::string* root) {
+    std::string idx_dir = fmt::format("{}/repo_{}/__idx_1", storage_root_path, remote_tablet_id);
+    *repo_path = fmt::format("{}/__{}", idx_dir, remote_tablet_id);
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(idx_dir).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(*repo_path).ok());
+    SnapshotManifest manifest;
+    manifest.tablet_id = remote_tablet_id;
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->list(remote_snapshot.remote_snapshot_path, true, &files, &exists)
+                        .ok());
+    bool changed = false;
+    for (const auto& file : files) {
+        std::string src = remote_snapshot.remote_snapshot_path + "/" + file.file_name;
+        std::string md5;
+        ASSERT_TRUE(io::global_local_filesystem()->md5sum(src, &md5).ok());
+        ASSERT_TRUE(
+                io::global_local_filesystem()
+                        ->copy_path(src, fmt::format("{}/{}.{}", *repo_path, file.file_name, md5))
+                        .ok());
+        int64_t size = file.file_size;
+        if (!changed && size_delta != 0 && file.file_name.ends_with(".dat")) {
+            size += size_delta;
+            changed = true;
+        }
+        manifest.files.push_back(SnapshotManifestFile {
+                .name = file.file_name, .size = size, .md5 = md5, .sha256 = ""});
+    }
+    ASSERT_TRUE(write_snapshot_manifest(manifest, idx_dir + "/manifest.tmp", root).ok());
+    std::string manifest_name = SnapshotManifest::remote_file_name(remote_tablet_id, *root);
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->rename(idx_dir + "/manifest.tmp", idx_dir + "/" + manifest_name)
+                        .ok());
+}
+
 TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementLeavesOnlyTheIncrementHdr) {
     ManifestConfigGuard guard(true, false);
     TRemoteTabletSnapshot remote_snapshot;
@@ -1931,34 +2665,10 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementLeavesOnlyTheIncrement
     ASSERT_GE(range.base_version, 1);
 
     // The repository: .../__idx_1/__3311/<file>.<md5> and .../__idx_1/__manifest__3311.<root>
-    std::string idx_dir = fmt::format("{}/repo_3311/__idx_1", storage_root_path);
-    std::string repo_path = idx_dir + "/__3311";
-    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(idx_dir).ok());
-    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo_path).ok());
-    SnapshotManifest manifest;
-    manifest.tablet_id = 3311;
-    std::vector<io::FileInfo> files;
-    bool exists = false;
-    ASSERT_TRUE(io::global_local_filesystem()
-                        ->list(remote_snapshot.remote_snapshot_path, true, &files, &exists)
-                        .ok());
-    for (const auto& file : files) {
-        std::string src = remote_snapshot.remote_snapshot_path + "/" + file.file_name;
-        std::string md5;
-        ASSERT_TRUE(io::global_local_filesystem()->md5sum(src, &md5).ok());
-        ASSERT_TRUE(
-                io::global_local_filesystem()
-                        ->copy_path(src, fmt::format("{}/{}.{}", repo_path, file.file_name, md5))
-                        .ok());
-        manifest.files.push_back(SnapshotManifestFile {
-                .name = file.file_name, .size = file.file_size, .md5 = md5, .sha256 = ""});
-    }
+    std::string repo_path;
     std::string root;
-    ASSERT_TRUE(write_snapshot_manifest(manifest, idx_dir + "/manifest.tmp", &root).ok());
-    ASSERT_TRUE(io::global_local_filesystem()
-                        ->rename(idx_dir + "/manifest.tmp",
-                                 idx_dir + "/" + SnapshotManifest::remote_file_name(3311, root))
-                        .ok());
+    make_repository(remote_snapshot, 3311, 0, &repo_path, &root);
+    ASSERT_FALSE(HasFatalFailure());
 
     // a resent task: the second round finds the increment tablet meta of the first one
     for (int round = 0; round < 2; ++round) {
@@ -1973,6 +2683,369 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementLeavesOnlyTheIncrement
         expect_increment_only_dir(remote_snapshot.local_snapshot_path, 3301, range);
         EXPECT_EQ(std::vector<int64_t> {3301}, loader.manifest_verified_tablets());
         EXPECT_EQ(1, loader.download_stats().tablets_incremental);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// config::restore_manifest_check turns the manifest check of an ordinary restore off. It does not apply to an
+// incremental restore: the files of an increment are known only from the manifest, so the manifest is fetched and
+// checked whatever the switch says, and a mismatch is still the error which cancels the restore job at once (an
+// endless retry otherwise, as the frontend resends the task of any other error until the job times out).
+
+// The increment the frontend asks for: the last rowset of the "remote" snapshot.
+static TRestoreIncrementalRange remote_increment_range(const TRemoteTabletSnapshot& snapshot) {
+    return last_rowset_range(
+            fmt::format("{}/{}.hdr", snapshot.remote_snapshot_path, snapshot.remote_tablet_id));
+}
+
+static bool increment_hdr_exists(const TRemoteTabletSnapshot& snapshot) {
+    return file_exists(fmt::format("{}/{}.hdr.increment", snapshot.local_snapshot_path,
+                                   snapshot.local_tablet_id));
+}
+
+TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementIgnoresTheManifestCheckSwitch) {
+    ManifestConfigGuard guard(false, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(5101, 5102, 5103, 5111, 5112, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    remote_snapshot.__set_manifest_root(
+            write_remote_manifest(remote_snapshot.remote_snapshot_path, 5111, false));
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    remote_snapshot.__set_incremental(range);
+
+    // the second round is a resent task
+    for (int round = 0; round < 2; ++round) {
+        std::vector<int64_t> downloaded_tablet_ids;
+        SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 51L + round, 5101);
+        auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+        ASSERT_TRUE(status.ok()) << "round " << round << ": " << status;
+        expect_increment_only_dir(remote_snapshot.local_snapshot_path, 5101, range);
+        // checked against the manifest, although the switch is off
+        EXPECT_EQ(std::vector<int64_t> {5101}, loader.manifest_verified_tablets());
+        EXPECT_EQ(1, loader.download_stats().tablets_incremental);
+    }
+}
+
+TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementWithTheSwitchOffFailsOnManifestMismatch) {
+    ManifestConfigGuard guard(false, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(5201, 5202, 5203, 5211, 5212, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    // the manifest records a wrong size of a segment file
+    remote_snapshot.__set_manifest_root(
+            write_remote_manifest(remote_snapshot.remote_snapshot_path, 5211, false, 1));
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    remote_snapshot.__set_incremental(range);
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 52L, 5201);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    ASSERT_TRUE(status.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << status;
+    EXPECT_NE(status.to_string().find("size mismatch of file"), std::string::npos) << status;
+    EXPECT_TRUE(loader.manifest_verified_tablets().empty());
+    EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
+    // what the frontend gets: the marker which cancels the restore job
+    EXPECT_NE(status.to_thrift().error_msgs[0].find("[RESTORE_MANIFEST_MISMATCH]"),
+              std::string::npos);
+}
+
+// The request of an incremental restore always has the manifest root: without it the task fails with an error
+// instead of downloading the whole tablet, whatever the switch says.
+TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementWithoutManifestRootFails) {
+    for (bool check : {false, true}) {
+        ManifestConfigGuard guard(check, false);
+        int64_t tablet_id = check ? 5321 : 5301;
+        TRemoteTabletSnapshot remote_snapshot;
+        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
+                               tablet_id + 11, &remote_snapshot);
+        ASSERT_FALSE(HasFatalFailure());
+        write_remote_manifest(remote_snapshot.remote_snapshot_path, tablet_id + 10, false);
+        TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+        ASSERT_GE(range.base_version, 1);
+        remote_snapshot.__set_incremental(range);
+        ASSERT_FALSE(remote_snapshot.__isset.manifest_root);
+
+        std::vector<int64_t> downloaded_tablet_ids;
+        SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 54L, tablet_id);
+        auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("needs the manifest root"), std::string::npos) << status;
+        EXPECT_NE(status.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
+                << status;
+        EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
+    }
+}
+
+TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementIgnoresTheManifestCheckSwitch) {
+    ManifestConfigGuard guard(false, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(5401, 5402, 5403, 5411, 5412, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    std::string repo_path;
+    std::string root;
+    make_repository(remote_snapshot, 5411, 0, &repo_path, &root);
+    ASSERT_FALSE(HasFatalFailure());
+
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 55L, 5401);
+    loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+    loader.set_manifest_roots({{repo_path, root}});
+    loader.set_incremental_ranges({{repo_path, range}});
+    std::vector<int64_t> downloaded_tablet_ids;
+    Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                &downloaded_tablet_ids);
+    ASSERT_TRUE(st.ok()) << st;
+    expect_increment_only_dir(remote_snapshot.local_snapshot_path, 5401, range);
+    // checked against the manifest, although the switch is off
+    EXPECT_EQ(std::vector<int64_t> {5401}, loader.manifest_verified_tablets());
+    EXPECT_EQ(1, loader.download_stats().tablets_incremental);
+}
+
+TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementWithTheSwitchOffFailsOnMismatch) {
+    ManifestConfigGuard guard(false, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(5501, 5502, 5503, 5511, 5512, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    // the manifest records a wrong size of a segment file
+    std::string repo_path;
+    std::string root;
+    make_repository(remote_snapshot, 5511, 1, &repo_path, &root);
+    ASSERT_FALSE(HasFatalFailure());
+
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 56L, 5501);
+    loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+    loader.set_manifest_roots({{repo_path, root}});
+    loader.set_incremental_ranges({{repo_path, range}});
+    std::vector<int64_t> downloaded_tablet_ids;
+    Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                &downloaded_tablet_ids);
+    ASSERT_TRUE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+    EXPECT_TRUE(loader.manifest_verified_tablets().empty());
+    EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
+    EXPECT_NE(st.to_thrift().error_msgs[0].find("[RESTORE_MANIFEST_MISMATCH]"), std::string::npos);
+}
+
+TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementWithoutManifestRootFails) {
+    for (bool check : {false, true}) {
+        ManifestConfigGuard guard(check, false);
+        int64_t tablet_id = check ? 5621 : 5601;
+        TRemoteTabletSnapshot remote_snapshot;
+        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
+                               tablet_id + 11, &remote_snapshot);
+        ASSERT_FALSE(HasFatalFailure());
+        TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+        ASSERT_GE(range.base_version, 1);
+        std::string repo_path;
+        std::string root;
+        make_repository(remote_snapshot, tablet_id + 10, 0, &repo_path, &root);
+        ASSERT_FALSE(HasFatalFailure());
+
+        // the increment is asked for, but not the manifest
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 57L, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.set_incremental_ranges({{repo_path, range}});
+        std::vector<int64_t> downloaded_tablet_ids;
+        Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                    &downloaded_tablet_ids);
+        ASSERT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("needs the manifest root"), std::string::npos) << st;
+        EXPECT_NE(st.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
+                << st;
+        EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The manifest and the decomposed digest file downloaded from a repository are read into memory up
+// to config::restore_meta_file_max_bytes too, as the ones of a remote BE are.
+
+// The decomposed digest of a "remote" tablet and the manifest which has it as an entry, in a
+// repository: .../__idx_1/__<tablet id>/ and the files of the two next to it.
+struct RepositoryPrefixDigest {
+    std::string remote_path;
+    std::string tmp_dir;
+    std::string rdigest_root;
+    std::string manifest_root;
+    int64_t rdigest_bytes = 0;
+    int64_t manifest_bytes = 0;
+};
+
+static void make_repository_prefix_digest(int64_t tablet_id, RepositoryPrefixDigest* repo) {
+    std::string dir = fmt::format("{}/repo_prefix_limit_{}", storage_root_path, tablet_id);
+    std::string idx_dir = dir + "/__idx_1";
+    repo->remote_path = fmt::format("{}/__{}", idx_dir, tablet_id);
+    repo->tmp_dir = dir + "/tmp";
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(dir).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo->remote_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo->tmp_dir).ok());
+
+    std::string content = make_decomposed_digest(tablet_id).serialize();
+    repo->rdigest_root = sha256_hex(content);
+    repo->rdigest_bytes = static_cast<int64_t>(content.size());
+    write_test_file(idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, repo->rdigest_root),
+                    content);
+
+    SnapshotManifest manifest;
+    manifest.tablet_id = tablet_id;
+    manifest.files = {
+            SnapshotManifestFile {.name = "rs1_0.dat", .size = 7, .md5 = "", .sha256 = ""}};
+    manifest.prefix_digest_sha256 = repo->rdigest_root;
+    manifest.prefix_digest_size = repo->rdigest_bytes;
+    std::string manifest_tmp = idx_dir + "/manifest.tmp";
+    ASSERT_TRUE(write_snapshot_manifest(manifest, manifest_tmp, &repo->manifest_root).ok());
+    std::string manifest_path =
+            idx_dir + "/" + SnapshotManifest::remote_file_name(tablet_id, repo->manifest_root);
+    ASSERT_TRUE(io::global_local_filesystem()->rename(manifest_tmp, manifest_path).ok());
+    ASSERT_TRUE(
+            io::global_local_filesystem()->file_size(manifest_path, &repo->manifest_bytes).ok());
+}
+
+// A file system over the local disk which counts the downloads, and can fail them after a part of
+// the file is written, as a full disk does.
+class CountingDownloadFileSystem : public LocalDirRemoteFileSystem {
+public:
+    int downloads = 0;
+    bool fail_after_a_part = false;
+
+protected:
+    Status download_impl(const io::Path& remote_file, const io::Path& local_file) override {
+        ++downloads;
+        if (fail_after_a_part) {
+            write_test_file(local_file.native(), "a part of the file");
+            return Status::IOError("failed to write {}: no space left on device",
+                                   local_file.native());
+        }
+        return LocalDirRemoteFileSystem::download_impl(remote_file, local_file);
+    }
+};
+
+static size_t count_files(const std::string& dir) {
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    EXPECT_TRUE(io::global_local_filesystem()->list(dir, true, &files, &exists).ok()) << dir;
+    return files.size();
+}
+
+// The decomposed digest file, and the manifest which has it, are read up to the limit: the
+// largest file that the limit lets through is read, and a larger one is an error. A file which is
+// too large is not downloaded at all (S3 reads the whole object into memory to download it), and
+// the file of a download is deleted either way.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryRejectsATooLargeFile) {
+    const int64_t tablet_id = 7301;
+    RepositoryPrefixDigest repo;
+    make_repository_prefix_digest(tablet_id, &repo);
+    ASSERT_FALSE(HasFatalFailure());
+    auto fs = std::make_shared<CountingDownloadFileSystem>();
+    auto fetch = [&](bool by_manifest) {
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 74L, tablet_id);
+        loader.use_remote_fs(fs);
+        RestoreDigestDecomposed fetched;
+        if (by_manifest) {
+            return loader.fetch_prefix_digest_by_manifest_to_dir(
+                    repo.remote_path, repo.tmp_dir, tablet_id, repo.manifest_root, &fetched);
+        }
+        return loader.fetch_prefix_digest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                 repo.rdigest_root, &fetched);
+    };
+    const int64_t larger = std::max(repo.manifest_bytes, repo.rdigest_bytes);
+    const int64_t smaller = std::min(repo.manifest_bytes, repo.rdigest_bytes);
+
+    {
+        MetaFileLimitGuard guard(larger);
+        for (bool by_manifest : {false, true}) {
+            fs->downloads = 0;
+            Status st = fetch(by_manifest);
+            ASSERT_TRUE(st.ok()) << by_manifest << ": " << st;
+            EXPECT_EQ(by_manifest ? 2 : 1, fs->downloads);
+            EXPECT_EQ(0, count_files(repo.tmp_dir));
+        }
+    }
+    {
+        MetaFileLimitGuard guard(repo.rdigest_bytes - 1);
+        fs->downloads = 0;
+        expect_meta_file_too_large(fetch(false));
+        EXPECT_EQ(0, fs->downloads);
+        EXPECT_EQ(0, count_files(repo.tmp_dir));
+    }
+    for (int64_t limit : {larger - 1, smaller - 1}) {
+        MetaFileLimitGuard guard(limit);
+        fs->downloads = 0;
+        expect_meta_file_too_large(fetch(true));
+        // the manifest is downloaded if it fits, and then the decomposed digest does not
+        const bool manifest_fits = repo.manifest_bytes <= limit;
+        EXPECT_EQ(manifest_fits ? 1 : 0, fs->downloads);
+        EXPECT_EQ(0, count_files(repo.tmp_dir));
+    }
+}
+
+// What a download which failed has written (the disk is full) is not left in the directory.
+TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryLeavesNothingOfAFailedDownload) {
+    const int64_t tablet_id = 7311;
+    RepositoryPrefixDigest repo;
+    make_repository_prefix_digest(tablet_id, &repo);
+    ASSERT_FALSE(HasFatalFailure());
+    auto fs = std::make_shared<CountingDownloadFileSystem>();
+    fs->fail_after_a_part = true;
+    RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 76L, tablet_id);
+    loader.use_remote_fs(fs);
+
+    RestoreDigestDecomposed fetched;
+    Status st = loader.fetch_prefix_digest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                  repo.rdigest_root, &fetched);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("no space left"), std::string::npos) << st;
+    EXPECT_EQ(1, fs->downloads);
+    EXPECT_EQ(0, count_files(repo.tmp_dir));
+
+    st = loader.fetch_prefix_digest_by_manifest_to_dir(repo.remote_path, repo.tmp_dir, tablet_id,
+                                                       repo.manifest_root, &fetched);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("no space left"), std::string::npos) << st;
+    EXPECT_EQ(2, fs->downloads);
+    EXPECT_EQ(0, count_files(repo.tmp_dir));
+}
+
+// The manifest which a repository download goes by is read up to the limit too: an error which
+// cancels the restore job, after the second try which any mismatch with the manifest gets (the
+// local files are cleared first). An increment is downloaded, as the other tests of the
+// repository do, and the ordinary restore reads the manifest the same way.
+TEST_F(SnapshotLoaderTest, RepositoryDownloadRejectsATooLargeManifest) {
+    ManifestConfigGuard guard(true, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7501, 7502, 7503, 7511, 7512, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    TRestoreIncrementalRange range = remote_increment_range(remote_snapshot);
+    ASSERT_GE(range.base_version, 1);
+    std::string repo_path;
+    std::string root;
+    make_repository(remote_snapshot, 7511, 0, &repo_path, &root);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string manifest_path = fmt::format("{}/repo_7511/__idx_1/{}", storage_root_path,
+                                            SnapshotManifest::remote_file_name(7511, root));
+    int64_t manifest_bytes = 0;
+    ASSERT_TRUE(io::global_local_filesystem()->file_size(manifest_path, &manifest_bytes).ok());
+
+    for (bool too_large : {false, true}) {
+        MetaFileLimitGuard limit_guard(too_large ? manifest_bytes - 1 : manifest_bytes);
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 75L, 7501);
+        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.set_manifest_roots({{repo_path, root}});
+        loader.set_incremental_ranges({{repo_path, range}});
+        std::vector<int64_t> downloaded_tablet_ids;
+        Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                    &downloaded_tablet_ids);
+        if (too_large) {
+            expect_meta_file_too_large(st);
+            EXPECT_TRUE(loader.manifest_verified_tablets().empty());
+        } else {
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_EQ(std::vector<int64_t> {7501}, loader.manifest_verified_tablets());
+        }
     }
 }
 

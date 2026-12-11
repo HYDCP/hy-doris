@@ -30,9 +30,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -54,6 +56,7 @@
 #include "io/fs/local_file_system.h"
 #include "olap/data_dir.h"
 #include "olap/delete_handler.h"
+#include "olap/lru_cache.h"
 #include "olap/merger.h"
 #include "olap/olap_common.h"
 #include "olap/options.h"
@@ -72,6 +75,10 @@
 #include "olap/tablet_schema.h"
 #include "olap/utils.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
+#include "runtime/memory/cache_policy.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/snapshot_loader.h"
 #include "runtime/thread_context.h"
 #include "service/backend_options.h"
@@ -1087,6 +1094,11 @@ TEST_F(RestoreDigestMowTest, SequenceColumnIsNotSupported) {
     Status st = check_restore_digest_supported(*schema, UNIQUE_KEYS, true);
     EXPECT_TRUE(st.is<NOT_IMPLEMENTED_ERROR>()) << st;
     EXPECT_NE(std::string::npos, st.to_string().find("sequence")) << st;
+    // the reason of the MoW table is named as before, MoR has its own
+    EXPECT_NE(std::string::npos,
+              st.to_string().find("restore digest: unique merge on write with a sequence column "
+                                  "is not supported"))
+            << st;
     // the history of the review: upsert K seq 20, DELETE K, a late upsert K seq 15 (a loser),
     // then only a base compaction. The two tablets below have the same bitmap-visible rows, but a
     // later write of seq 12 is accepted by one and rejected by the other.
@@ -1504,16 +1516,13 @@ protected:
         }
         return out;
     }
-    // the visible rows after the versions `1..n` of `versions` were applied
-    static std::vector<MRow> visible(bool has_seq, const std::vector<std::vector<MRow>>& versions,
-                                     size_t n) {
+    // the visible rows after the versions `1..n` of `versions` were applied (the newest row of a
+    // key wins)
+    static std::vector<MRow> visible(const std::vector<std::vector<MRow>>& versions, size_t n) {
         std::map<int, MRow> state;
         for (size_t i = 0; i < n; ++i) {
             for (const MRow& r : versions[i]) {
-                auto it = state.find(r.k);
-                if (it == state.end() || !has_seq || r.seq >= it->second.seq) {
-                    state[r.k] = r;
-                }
+                state[r.k] = r;
             }
         }
         std::vector<MRow> out;
@@ -1525,8 +1534,8 @@ protected:
         return out;
     }
 
-    void run(bool has_seq) {
-        auto schema = make_schema(UNIQUE_KEYS, mor_cols(has_seq), has_seq ? 3 : -1);
+    void run() {
+        auto schema = make_schema(UNIQUE_KEYS, mor_cols(false), -1);
         auto tablet = make_meta_tablet(UNIQUE_KEYS, schema);
         std::vector<std::vector<MRow>> versions(5);
         for (int k = 1; k <= 10; ++k) {
@@ -1535,39 +1544,34 @@ protected:
         versions[1] = {{3, 31, "b3", 2, 0}, {5, 51, "b5", 2, 0}};
         versions[2] = {{3, 32, "c3", 4, 0}, {7, 0, "", 3, 1}, {11, 110, "n11", 3, 0}};
         versions[3] = {{7, 70, "d7", 5, 0}, {9, 0, "", 5, 1}};
-        // with a sequence column this row loses against seq 4, without one it is simply newer
+        // the newest row of key 3
         versions[4] = {{3, 99, "z3", 1, 0}};
 
         std::vector<RowsetSharedPtr> rowsets;
         for (size_t i = 0; i < versions.size(); ++i) {
-            rowsets.push_back(write_rowset(schema, rows_of(has_seq, versions[i]),
+            rowsets.push_back(write_rowset(schema, rows_of(false, versions[i]),
                                            static_cast<int64_t>(i) + 2, 4, i % 2 == 0));
         }
         std::vector<RestoreDigest> expected;
         for (size_t n = 1; n <= versions.size(); ++n) {
-            auto vis = visible(has_seq, versions, n);
+            auto vis = visible(versions, n);
             RestoreDigest ref = mor_digest(
-                    schema, {write_rowset(schema, rows_of(has_seq, vis), 2, 1000, false)}, tablet);
+                    schema, {write_rowset(schema, rows_of(false, vis), 2, 1000, false)}, tablet);
             ASSERT_EQ(vis.size(), ref.rows);
             expected.push_back(ref);
             std::vector<RowsetSharedPtr> prefix(rowsets.begin(), rowsets.begin() + n);
             RestoreDigest d = mor_digest(schema, prefix, tablet, static_cast<int64_t>(n) + 1);
-            EXPECT_TRUE(same_digest(ref, d)) << "has_seq=" << has_seq << " version " << n + 1;
+            EXPECT_TRUE(same_digest(ref, d)) << "version " << n + 1;
             EXPECT_EQ(vis.size(), d.rows);
             EXPECT_EQ(1U, d.threads);
         }
-        if (has_seq) {
-            // key 3 keeps the row with the highest sequence value, v5 changed nothing
-            EXPECT_TRUE(same_digest(expected[3], expected[4]));
-        } else {
-            EXPECT_FALSE(same_digest(expected[3], expected[4]));
-        }
+        EXPECT_FALSE(same_digest(expected[3], expected[4]));
 
         // other layout: every version in one rowset per key range, tiny segments
         {
             std::vector<RowsetSharedPtr> other;
             for (size_t i = 0; i < versions.size(); ++i) {
-                other.push_back(write_rowset(schema, rows_of(has_seq, versions[i]),
+                other.push_back(write_rowset(schema, rows_of(false, versions[i]),
                                              static_cast<int64_t>(i) + 2, 1, i % 2 == 1));
             }
             EXPECT_TRUE(same_digest(expected[4], mor_digest(schema, other, tablet, 6)));
@@ -1594,7 +1598,7 @@ protected:
             f(copy[version_idx][row_idx]);
             std::vector<RowsetSharedPtr> rs;
             for (size_t i = 0; i < copy.size(); ++i) {
-                rs.push_back(write_rowset(schema, rows_of(has_seq, copy[i]),
+                rs.push_back(write_rowset(schema, rows_of(false, copy[i]),
                                           static_cast<int64_t>(i) + 2, 4, false));
             }
             return mor_digest(schema, rs, tablet, 6).root;
@@ -1607,7 +1611,7 @@ protected:
             r.del = 0;
         })); // key 7 deleted -> not deleted: still replaced at v5
         roots.insert(mutate(1, 1, [](MRow& r) { r.v1 = 52; }));
-        // the last one only matters when the version / sequence order decides
+        // one of the changes is replaced by a newer version of the key and shows nothing
         EXPECT_GE(roots.size(), 5U);
     }
 };
@@ -1657,12 +1661,49 @@ TEST_F(RestoreDigestMorTest, DeleteConditionAfterColumnDropped) {
     EXPECT_EQ(visible.size(), d.rows);
 }
 
-TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithSequenceColumn) {
-    run(true);
+TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithoutSequenceColumn) {
+    run();
 }
 
-TEST_F(RestoreDigestMorTest, MultipleUpdatesEqualFinalRowsWithoutSequenceColumn) {
-    run(false);
+// A unique MoR table with a sequence column is not supported, like the MoW one. The merge keeps the
+// row of the largest sequence value, so a row which is not in the digest (the delete sign row of a
+// key, an overwritten row) can win against a row which comes later. A base compaction drops the
+// delete sign rows with the rows below them, and the increment of an incremental restore is
+// appended to the local base, which may be compacted in another way than the base of the backup.
+// With the history below the digest of version 3 is the same (no row) with and without the base
+// compaction of version 2 and 3, and the increment (the late upsert of seq 15) is a loser against
+// the delete sign row of seq 21 in one of them and the visible row in the other.
+TEST_F(RestoreDigestMorTest, SequenceColumnIsNotSupported) {
+    auto schema = make_schema(UNIQUE_KEYS, mor_cols(true), 3);
+    auto tablet = make_meta_tablet(UNIQUE_KEYS, schema);
+    Status st = check_restore_digest_supported(*schema, UNIQUE_KEYS, false);
+    EXPECT_TRUE(st.is<NOT_IMPLEMENTED_ERROR>()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("unique merge on read with a sequence column"))
+            << st;
+    std::string schema_sig;
+    EXPECT_TRUE(compute_restore_digest_schema_sig(*schema, UNIQUE_KEYS, false, &schema_sig)
+                        .is<NOT_IMPLEMENTED_ERROR>());
+
+    // upsert key 1 with seq 20, DELETE key 1 with seq 21, a late upsert of key 1 with seq 15
+    auto rs2 = write_rowset(schema, rows_of(true, {{1, 10, "a", 20, 0}}), 2, 10, false);
+    auto rs3 = write_rowset(schema, rows_of(true, {{1, 0, "", 21, 1}}), 3, 10, false);
+    auto rs4 = write_rowset(schema, rows_of(true, {{1, 15, "b", 15, 0}}), 4, 10, false);
+    RestoreDigestInput in;
+    in.rowsets = {rs2, rs3, rs4};
+    in.schema = schema;
+    in.keys_type = UNIQUE_KEYS;
+    in.enable_mow = false;
+    in.version = 4;
+    in.tablet = tablet;
+    RestoreDigest d;
+    EXPECT_TRUE(compute_restore_digest(in, &d).is<NOT_IMPLEMENTED_ERROR>());
+    RestoreDigestDecomposed dec;
+    EXPECT_TRUE(decompose_restore_digest(in, 1, &dec).is<NOT_IMPLEMENTED_ERROR>());
+    // the version of the base, which an incremental restore compares with the backup
+    in.rowsets = {rs2, rs3};
+    in.version = 3;
+    EXPECT_TRUE(compute_restore_digest(in, &d).is<NOT_IMPLEMENTED_ERROR>());
+    EXPECT_TRUE(decompose_restore_digest(in, 1, &dec).is<NOT_IMPLEMENTED_ERROR>());
 }
 
 // The whole digest of a unique MoR tablet is one scan on the calling thread (an agent or a MOVE
@@ -2227,15 +2268,17 @@ TEST_F(RestoreDigestTest, UnsupportedModelsAndTypes) {
     expect_unsupported(make_schema(UNIQUE_KEYS, uniq_cols, -1, {1}), UNIQUE_KEYS, true,
                        "cluster key");
     {
-        // a sequence column: not for merge on write (version 2), merge on read keeps it
+        // a sequence column: neither for merge on write (version 2) nor for merge on read
         auto seq_cols = base;
         seq_cols.push_back({SEQUENCE_COL, "INT", false, false, 4});
         seq_cols.push_back({DELETE_SIGN, "TINYINT", false, false, 1});
         expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols, 2), UNIQUE_KEYS, true,
                            "mow with a sequence column");
-        EXPECT_TRUE(check_restore_digest_supported(*make_schema(UNIQUE_KEYS, seq_cols, 2),
-                                                   UNIQUE_KEYS, false)
-                            .ok());
+        expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols, 2), UNIQUE_KEYS, false,
+                           "mor with a sequence column");
+        // the sequence column is found by its name as well as by the index of the schema
+        expect_unsupported(make_schema(UNIQUE_KEYS, seq_cols), UNIQUE_KEYS, false,
+                           "mor with a sequence column and no index");
     }
 
     // types
@@ -3114,6 +3157,18 @@ std::atomic<int64_t> g_prefix_bitmap_tablet_id {5000000};
 int64_t next_bitmap_tablet_id() {
     return g_prefix_bitmap_tablet_id.fetch_add(1);
 }
+// The entries of the delete bitmap aggregation cache of a tablet id below zero, the ids the scratch
+// bitmaps of the digest scans get (the tablets of the tests have ids above zero).
+size_t scratch_agg_cache_entries() {
+    size_t entries = 0;
+    DeleteBitmapAggCache::instance()->for_each_entry([&](const LRUHandle* handle) {
+        const std::string key = handle->key().to_string();
+        int64_t tablet_id = 0;
+        std::memcpy(&tablet_id, key.data(), sizeof(tablet_id));
+        entries += tablet_id < 0 ? 1 : 0;
+    });
+    return entries;
+}
 constexpr int64_t kPrefixTabletId = 777;
 constexpr int64_t kNever = INT64_MAX;
 
@@ -3698,6 +3753,134 @@ TEST_F(RestoreDigestPrefixTest, MergeOnWriteStaysComposableAfterCompaction) {
     }
 }
 
+// ---- the bitmap which makes a scan read only the rows which die at one version
+
+// A scan skips the rows its delete bitmap marks, so the bitmap which makes it read only some rows
+// marks all the other rows: the ones the segment has, not the ones the whole rowset has.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapIsBoundedBySegmentRows) {
+    auto schema = make_schema(UNIQUE_KEYS, mow_cols());
+    // 10 rows, 3 to a segment: segments of 3, 3, 3 and 1 rows
+    std::vector<Row> rows;
+    for (int k = 0; k < 10; ++k) {
+        rows.push_back(mow_row({k, k, 2, 0}));
+    }
+    auto rs = write_rowset(schema, rows, 2, 3, false);
+    ASSERT_EQ(4, rs->num_segments());
+    ASSERT_EQ(10, rs->num_rows());
+
+    std::map<uint32_t, roaring::Roaring> read_rows;
+    read_rows[1].add(0);
+    read_rows[1].add(2);
+    read_rows[3].add(0); // the only row of the last segment
+    DeleteBitmapPtr bitmap;
+    ASSERT_TRUE(make_read_only_rows_delete_bitmap(rs, read_rows, 1, 3, &bitmap).ok());
+    const RowsetId& id = rs->rowset_id();
+    // a segment out of the range is not marked
+    EXPECT_EQ(nullptr, bitmap->get({id, 0, 1}));
+    // rows 0 and 2 are read, row 1 is skipped
+    const roaring::Roaring* seg1 = bitmap->get({id, 1, 1});
+    ASSERT_NE(nullptr, seg1);
+    EXPECT_EQ(1U, seg1->cardinality());
+    EXPECT_TRUE(seg1->contains(1));
+    // in the range and no row of it to read: its 3 rows are skipped, and not one more
+    const roaring::Roaring* seg2 = bitmap->get({id, 2, 1});
+    ASSERT_NE(nullptr, seg2);
+    EXPECT_EQ(3U, seg2->cardinality());
+    EXPECT_FALSE(seg2->contains(3));
+    // its only row is read: nothing to skip
+    EXPECT_EQ(nullptr, bitmap->get({id, 3, 1}));
+}
+
+// What is left of the marks of a segment is all its rows but a few: the bitmap has to be as small
+// as the few rows are, not 8 KB for every 64K rows.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapIsCompact) {
+    auto schema = make_schema(UNIQUE_KEYS, mow_cols());
+    // one segment of two containers of the bitmap, both keep more than 4096 ids
+    std::vector<Row> rows;
+    for (int k = 0; k < 70000; ++k) {
+        rows.push_back(mow_row({k, k % 1000, 2, 0}));
+    }
+    auto rs = write_rowset(schema, rows, 2, 70000, false);
+    ASSERT_EQ(1, rs->num_segments());
+
+    std::map<uint32_t, roaring::Roaring> read_rows;
+    for (uint32_t row : {5U, 40000U, 69999U}) {
+        read_rows[0].add(row);
+    }
+    DeleteBitmapPtr bitmap;
+    ASSERT_TRUE(make_read_only_rows_delete_bitmap(rs, read_rows, 0, 0, &bitmap).ok());
+    const roaring::Roaring* marks = bitmap->get({rs->rowset_id(), 0, 1});
+    ASSERT_NE(nullptr, marks);
+    EXPECT_EQ(69997U, marks->cardinality());
+    for (uint32_t row : {5U, 40000U, 69999U}) {
+        EXPECT_FALSE(marks->contains(row));
+    }
+    for (uint32_t row : {0U, 4U, 6U, 39999U, 40001U, 69998U}) {
+        EXPECT_TRUE(marks->contains(row));
+    }
+    EXPECT_FALSE(marks->contains(70000));
+    // run containers: tens of bytes, where a range minus 3 rows kept as it comes is 16 KB
+    EXPECT_LT(marks->getSizeInBytes(), 1024U);
+}
+
+// The bitmap only decides which rows a scan reads. Bounded by the rows of the segments or by the
+// rows of the whole rowset (as it was), it makes the scan read the same rows: the same digest.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapScansLikeTheRowsetWideOne) {
+    for (unsigned seed : {71U, 72U, 73U, 74U}) {
+        auto c = make_mow_chain(seed, 8);
+        for (const auto& b : c.batches) {
+            if (b.rs->num_rows() == 0) {
+                continue;
+            }
+            // every other row of the rowset is read
+            std::map<uint32_t, roaring::Roaring> read_rows;
+            uint64_t read = 0;
+            for (size_t i = 0; i < b.rows.size(); i += 2) {
+                read_rows[static_cast<uint32_t>(b.loc[i].first)].add(
+                        static_cast<uint32_t>(b.loc[i].second));
+                ++read;
+            }
+            const int64_t last = b.rs->num_segments() - 1;
+            DeleteBitmapPtr bounded;
+            ASSERT_TRUE(make_read_only_rows_delete_bitmap(b.rs, read_rows, 0, last, &bounded).ok());
+            auto rowset_wide = std::make_shared<DeleteBitmap>(next_bitmap_tablet_id());
+            for (int64_t seg = 0; seg <= last; ++seg) {
+                roaring::Roaring marks;
+                marks.addRange(0, static_cast<uint64_t>(b.rs->num_rows()));
+                if (auto it = read_rows.find(static_cast<uint32_t>(seg)); it != read_rows.end()) {
+                    marks -= it->second;
+                }
+                rowset_wide->set({b.rs->rowset_id(), static_cast<uint32_t>(seg), 1}, marks);
+            }
+            const std::string what =
+                    "seed " + std::to_string(seed) + " version " + std::to_string(b.version);
+            RestoreDigest narrow =
+                    digest_of(c.schema, {b.rs}, UNIQUE_KEYS, true, bounded, b.version);
+            RestoreDigest wide =
+                    digest_of(c.schema, {b.rs}, UNIQUE_KEYS, true, rowset_wide, b.version);
+            EXPECT_EQ(read, narrow.rows) << what;
+            EXPECT_TRUE(same_digest(wide, narrow)) << what;
+        }
+    }
+}
+
+// The bitmaps of the scans which read only the rows which die at one version are thrown away with
+// the scan: none of their entries may stay in the delete bitmap aggregation cache, where they would
+// take the room of the bitmaps of the tablets which are read.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsScansLeaveNothingInTheAggCache) {
+    const size_t before = scratch_agg_cache_entries();
+    for (unsigned seed : {31U, 32U, 33U, 34U}) {
+        auto c = make_mow_chain(seed, 12);
+        auto chain = c.chain();
+        auto dec = decompose(c.schema, chain, UNIQUE_KEYS, true, c.bitmap, 2);
+        // the rows which die at a version were scanned
+        ASSERT_FALSE(dec.marks.empty()) << "seed " << seed;
+        expect_compose_equals_direct(c.schema, chain, UNIQUE_KEYS, true, c.bitmap, dec,
+                                     "seed " + std::to_string(seed));
+    }
+    EXPECT_EQ(before, scratch_agg_cache_entries());
+}
+
 // A DELETE condition among the rowsets ends the support of the tablet, for the whole chain and for
 // the prefixes which contain it; the prefixes before it are supported.
 TEST_F(RestoreDigestPrefixTest, MergeOnWriteWithDeleteConditionIsNotSupported) {
@@ -3863,67 +4046,80 @@ protected:
 };
 
 TEST_F(RestoreDigestMorPrefixTest, WholeDigestsAtTheRecentBoundariesEqualDirect) {
-    for (bool has_seq : {true, false}) {
-        for (bool deletes : {false, true}) {
-            for (unsigned seed : {201U, 202U, 203U, 204U}) {
-                auto c = make_mor_chain(seed, 9, has_seq, deletes);
-                const std::string what = std::string(has_seq ? "seq " : "noseq ") +
-                                         (deletes ? "deletes " : "") + "seed " +
-                                         std::to_string(seed);
-                auto dec = decompose_mor(c);
-                expect_mor_compose(c, dec, 3, what);
-                // the worker threads do not change a byte
-                EXPECT_EQ(dec.serialize(), decompose_mor(c, 4).serialize()) << what;
-                // another number of boundaries
-                for (int32_t k : {1, 2, 20}) {
-                    const int32_t saved = config::restore_digest_mor_prefix_boundaries;
-                    config::restore_digest_mor_prefix_boundaries = k;
-                    auto other = decompose_mor(c);
-                    config::restore_digest_mor_prefix_boundaries = saved;
-                    expect_mor_compose(c, other, static_cast<size_t>(k),
-                                       what + " k " + std::to_string(k));
-                    EXPECT_EQ(dec.root, other.root);
-                }
+    for (bool deletes : {false, true}) {
+        for (unsigned seed : {201U, 202U, 203U, 204U}) {
+            auto c = make_mor_chain(seed, 9, /*has_seq=*/false, deletes);
+            const std::string what =
+                    std::string(deletes ? "deletes " : "") + "seed " + std::to_string(seed);
+            auto dec = decompose_mor(c);
+            expect_mor_compose(c, dec, 3, what);
+            // the worker threads do not change a byte
+            EXPECT_EQ(dec.serialize(), decompose_mor(c, 4).serialize()) << what;
+            // another number of boundaries
+            for (int32_t k : {1, 2, 20}) {
+                const int32_t saved = config::restore_digest_mor_prefix_boundaries;
+                config::restore_digest_mor_prefix_boundaries = k;
+                auto other = decompose_mor(c);
+                config::restore_digest_mor_prefix_boundaries = saved;
+                expect_mor_compose(c, other, static_cast<size_t>(k),
+                                   what + " k " + std::to_string(k));
+                EXPECT_EQ(dec.root, other.root);
             }
         }
     }
 }
 
 TEST_F(RestoreDigestMorPrefixTest, StaysComposableAfterCompaction) {
-    for (bool has_seq : {true, false}) {
-        for (unsigned seed : {211U, 212U, 213U}) {
-            auto c = make_mor_chain(seed, 9, has_seq, /*deletes=*/false);
-            auto before = decompose_mor(c);
-            // the digest of the last version is the same after any compaction, and the versions which
-            // are still among the last boundaries keep their digests
-            std::map<int64_t, RestoreDigest> expect;
-            for (const auto& w : before.wholes) {
-                RestoreDigest d;
-                ASSERT_TRUE(before.compose(w.version, &d).ok());
-                expect[w.version] = d;
-            }
-            auto merged = compact(c.schema, c.tablet, {c.chain[2], c.chain[3], c.chain[4]},
-                                  Version(c.chain[2]->start_version(), c.chain[4]->end_version()),
-                                  ReaderType::READER_CUMULATIVE_COMPACTION);
-            ASSERT_NE(nullptr, merged);
-            std::vector<RowsetSharedPtr> chain(c.chain.begin(), c.chain.begin() + 2);
-            chain.push_back(merged);
-            chain.insert(chain.end(), c.chain.begin() + 5, c.chain.end());
-            auto dec = decompose_mor(c, 1, &chain);
-            const std::string what =
-                    std::string(has_seq ? "seq " : "noseq ") + "seed " + std::to_string(seed);
-            expect_mor_compose(c, dec, 3, what, &chain);
-            EXPECT_EQ(before.root, dec.root) << what;
-            for (const auto& w : dec.wholes) {
-                auto it = expect.find(w.version);
-                if (it == expect.end()) {
-                    continue;
-                }
-                RestoreDigest d;
-                ASSERT_TRUE(dec.compose(w.version, &d).ok());
-                EXPECT_TRUE(same_digest(it->second, d)) << what << " version " << w.version;
-            }
+    for (unsigned seed : {211U, 212U, 213U}) {
+        auto c = make_mor_chain(seed, 9, /*has_seq=*/false, /*deletes=*/false);
+        auto before = decompose_mor(c);
+        // the digest of the last version is the same after any compaction, and the versions which
+        // are still among the last boundaries keep their digests
+        std::map<int64_t, RestoreDigest> expect;
+        for (const auto& w : before.wholes) {
+            RestoreDigest d;
+            ASSERT_TRUE(before.compose(w.version, &d).ok());
+            expect[w.version] = d;
         }
+        auto merged = compact(c.schema, c.tablet, {c.chain[2], c.chain[3], c.chain[4]},
+                              Version(c.chain[2]->start_version(), c.chain[4]->end_version()),
+                              ReaderType::READER_CUMULATIVE_COMPACTION);
+        ASSERT_NE(nullptr, merged);
+        std::vector<RowsetSharedPtr> chain(c.chain.begin(), c.chain.begin() + 2);
+        chain.push_back(merged);
+        chain.insert(chain.end(), c.chain.begin() + 5, c.chain.end());
+        auto dec = decompose_mor(c, 1, &chain);
+        const std::string what = "seed " + std::to_string(seed);
+        expect_mor_compose(c, dec, 3, what, &chain);
+        EXPECT_EQ(before.root, dec.root) << what;
+        for (const auto& w : dec.wholes) {
+            auto it = expect.find(w.version);
+            if (it == expect.end()) {
+                continue;
+            }
+            RestoreDigest d;
+            ASSERT_TRUE(dec.compose(w.version, &d).ok());
+            EXPECT_TRUE(same_digest(it->second, d)) << what << " version " << w.version;
+        }
+    }
+}
+
+// The decomposed digest of a unique MoR table with a sequence column is not supported either, see
+// RestoreDigestMorTest.SequenceColumnIsNotSupported for the reason.
+TEST_F(RestoreDigestMorPrefixTest, SequenceColumnIsNotSupported) {
+    for (unsigned seed : {211U, 212U}) {
+        auto c = make_mor_chain(seed, 9, /*has_seq=*/true, /*deletes=*/false);
+        RestoreDigestInput in;
+        in.rowsets = c.chain;
+        in.schema = c.schema;
+        in.keys_type = UNIQUE_KEYS;
+        in.enable_mow = false;
+        in.version = in.rowsets.back()->end_version();
+        in.tablet = c.tablet;
+        RestoreDigestDecomposed dec;
+        Status st = decompose_restore_digest(in, kPrefixTabletId, &dec);
+        EXPECT_TRUE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find("sequence")) << st;
     }
 }
 
@@ -3956,7 +4152,7 @@ TEST_F(RestoreDigestMorPrefixTest, OldFilesStillParse) {
     EXPECT_TRUE(RestoreDigestDecomposed::parse(bad, sha(bad), kPrefixTabletId, &out)
                         .is<ErrorCode::RESTORE_MANIFEST_MISMATCH>());
     // a MoR file damaged in the whole digest section
-    auto c = make_mor_chain(252, 5, true, false);
+    auto c = make_mor_chain(211, 9, false, false);
     auto dec = decompose_mor(c);
     content = dec.serialize();
     EXPECT_TRUE(
@@ -5089,6 +5285,555 @@ TEST(RestoreDigestCacheTest, DecomposedBytesAreLimitedByTheirOwnLru) {
     EXPECT_EQ(one, small.decomposed_bytes());
     small.clear();
     EXPECT_EQ(0, small.decomposed_bytes());
+}
+
+namespace {
+// Makes `tracker` the one the memory of the current thread is billed to (Doris Allocator, explicit
+// consumes), as the task of a RESTORE_DIGEST / snapshot request does (SCOPED_ATTACH_TASK), until
+// the object is destroyed.
+class ScopedTaskTracker {
+public:
+    explicit ScopedTaskTracker(const std::shared_ptr<MemTrackerLimiter>& tracker)
+            : _previous(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr()) {
+        thread_context()->thread_mem_tracker_mgr->attach_limiter_tracker(tracker);
+    }
+    ~ScopedTaskTracker() {
+        thread_context()->thread_mem_tracker_mgr->detach_limiter_tracker(_previous);
+    }
+    ScopedTaskTracker(const ScopedTaskTracker&) = delete;
+    ScopedTaskTracker& operator=(const ScopedTaskTracker&) = delete;
+
+    // Puts what the thread has consumed so far (it is batched) on the tracker.
+    static void flush() { thread_context()->thread_mem_tracker_mgr->flush_untracked_mem(); }
+
+private:
+    std::shared_ptr<MemTrackerLimiter> _previous;
+};
+
+LogicalDigestResult digest_value(const std::string& root) {
+    LogicalDigestResult v;
+    v.schema_sig = "schema";
+    v.root = root;
+    v.rows = 1;
+    return v;
+}
+
+// What the cache accounts for its entries and for their decomposed digests, summed from the
+// entries themselves (not from the counters of the cache).
+void sum_of_entries(RestoreDigestCache& cache, int64_t* accounted, int64_t* decomposed_bytes,
+                    size_t* decomposed_count) {
+    std::lock_guard lock(cache._mtx);
+    *accounted = 0;
+    *decomposed_bytes = 0;
+    *decomposed_count = 0;
+    for (const auto& entry : cache._lru) {
+        *accounted += entry.entry_bytes + entry.decomposed_bytes;
+        *decomposed_bytes += entry.decomposed_bytes;
+        *decomposed_count += entry.decomposed != nullptr ? 1 : 0;
+    }
+}
+
+// The tracker, the counter of the cache and the entries agree about what the cache holds.
+::testing::AssertionResult accounting_is_consistent(RestoreDigestCache& cache) {
+    int64_t accounted = 0;
+    int64_t decomposed_bytes = 0;
+    size_t decomposed_count = 0;
+    sum_of_entries(cache, &accounted, &decomposed_bytes, &decomposed_count);
+    const int64_t on_tracker = cache.mem_tracker()->consumption();
+    const int64_t tracked = cache.tracked_bytes();
+    if (on_tracker == tracked && tracked == accounted &&
+        decomposed_bytes == cache.decomposed_bytes() &&
+        decomposed_count == cache.decomposed_count()) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "on the tracker " << on_tracker << ", tracked " << tracked << ", by the entries "
+           << accounted << "; decomposed bytes " << cache.decomposed_bytes() << " (entries "
+           << decomposed_bytes << "), count " << cache.decomposed_count() << " (entries "
+           << decomposed_count << ")";
+}
+} // namespace
+
+// The cache is a CachePolicy with a long-lived tracker of its own (type CACHE): what it holds is
+// consumed there when it is stored and released when it is dropped, and none of it is billed to the
+// tracker of the task which fills it (a task tracker is gone with the task).
+TEST(RestoreDigestCacheTest, MemoryIsTrackedOnTheTrackerOfTheCache) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    RestoreDigestCache cache(/*capacity=*/3);
+    std::shared_ptr<MemTrackerLimiter> tracker = cache.mem_tracker();
+    ASSERT_NE(nullptr, tracker);
+    EXPECT_TRUE(MemTrackerLimiter::Type::CACHE == tracker->type());
+    EXPECT_EQ("RestoreDigestCache", tracker->label());
+    EXPECT_TRUE(CachePolicy::CacheType::RESTORE_DIGEST_CACHE == cache.type());
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_EQ(0, cache.tracked_bytes());
+
+    const int parts = 16;
+    const int64_t decomposed = RestoreDigestCache::estimate_bytes(*fake_decomposed(parts));
+    const int64_t decomposed_twice =
+            RestoreDigestCache::estimate_bytes(*fake_decomposed(2 * parts));
+    ASSERT_GT(decomposed, 0);
+    ASSERT_GT(decomposed_twice, decomposed);
+    RestoreDigestCache::DecomposedGuard guard;
+    LogicalDigestResult out;
+    RestoreDigestCache::Hit hit;
+    // strings of 20 chars: the copy of one which the entry holds has a capacity of its own, and the
+    // estimate of the entry must not depend on it
+    const std::string sig(20, 's');
+    const auto key1 = cache_key(1, 5, sig);
+    const auto key2 = cache_key(2, 5, sig);
+    const auto key3 = cache_key(3, 5, sig);
+    const auto key4 = cache_key(4, 5, sig);
+    const LogicalDigestResult v1 = digest_value(std::string(20, '1'));
+    const LogicalDigestResult v2 = digest_value(std::string(20, '2'));
+    const LogicalDigestResult v3 = digest_value(std::string(20, '3'));
+    const LogicalDigestResult v4 = digest_value(std::string(20, '4'));
+    const LogicalDigestResult big = digest_value(std::string(300, 'x'));
+    const int64_t e1 = RestoreDigestCache::estimate_entry_bytes(key1, v1);
+    const int64_t e2 = RestoreDigestCache::estimate_entry_bytes(key2, v2);
+    const int64_t e3 = RestoreDigestCache::estimate_entry_bytes(key3, v3);
+    const int64_t e4 = RestoreDigestCache::estimate_entry_bytes(key4, v4);
+    const int64_t e2_big = RestoreDigestCache::estimate_entry_bytes(key2, big);
+    ASSERT_GT(e1, 0);
+    ASSERT_GT(e2_big, e2);
+
+    auto task = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                 "RestoreDigest#tabletId=1");
+    {
+        ScopedTaskTracker attached(task);
+
+        cache.insert(key1, v1);
+        EXPECT_EQ(e1, tracker->consumption());
+        EXPECT_EQ(e1, cache.tracked_bytes());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+
+        // the decomposed digest is accounted with its entry
+        cache.insert(key2, v2, fake_decomposed(parts), guard);
+        EXPECT_EQ(e1 + e2 + decomposed, tracker->consumption());
+        EXPECT_EQ(decomposed, cache.decomposed_bytes());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+
+        // a lookup moves entries in the LRUs, it does not change what is held
+        ASSERT_TRUE(cache.lookup(key1, &out, &hit));
+        ASSERT_TRUE(cache.lookup(key2, &out, &hit));
+        EXPECT_NE(nullptr, hit.decomposed);
+        EXPECT_EQ(e1 + e2 + decomposed, tracker->consumption());
+
+        // the same key with a bigger value and another root: the difference is consumed, and the
+        // decomposed digest, which was of the other root, is released
+        cache.insert(key2, big);
+        EXPECT_EQ(e1 + e2_big, tracker->consumption());
+        EXPECT_EQ(0, cache.decomposed_bytes());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+        // and the smaller one again: released
+        cache.insert(key2, v2);
+        EXPECT_EQ(e1 + e2, tracker->consumption());
+
+        // a decomposed digest replaced by a bigger one: the difference only
+        cache.insert(key2, v2, fake_decomposed(parts), guard);
+        EXPECT_EQ(e1 + e2 + decomposed, tracker->consumption());
+        cache.insert(key2, v2, fake_decomposed(2 * parts), guard);
+        EXPECT_EQ(e1 + e2 + decomposed_twice, tracker->consumption());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+
+        // the capacity is 3: the fourth entry evicts the least recently used one (key1), with
+        // whatever it holds
+        cache.insert(key3, v3);
+        EXPECT_EQ(e1 + e2 + e3 + decomposed_twice, tracker->consumption());
+        cache.insert(key4, v4);
+        EXPECT_EQ(3U, cache.size());
+        EXPECT_FALSE(cache.lookup(key1, &out, &hit));
+        EXPECT_EQ(e2 + e3 + e4 + decomposed_twice, tracker->consumption());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+
+        // an entry is released with its decomposed digest
+        cache.erase(key2);
+        EXPECT_EQ(e3 + e4, tracker->consumption());
+        EXPECT_EQ(0, cache.decomposed_bytes());
+        EXPECT_TRUE(accounting_is_consistent(cache));
+
+        ScopedTaskTracker::flush();
+    }
+    // nothing of it was billed to the task which filled the cache
+    EXPECT_EQ(0, task->consumption());
+    EXPECT_EQ(e3 + e4, tracker->consumption());
+
+    cache.clear();
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_EQ(0, cache.tracked_bytes());
+}
+
+// The tracker is handed out (mem_tracker()) and the cache goes first: nothing is left on it.
+TEST(RestoreDigestCacheTest, TheTrackerIsLeftAtZeroWhenTheCacheIsDestroyed) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    std::shared_ptr<MemTrackerLimiter> tracker;
+    {
+        RestoreDigestCache cache(/*capacity=*/4);
+        tracker = cache.mem_tracker();
+        RestoreDigestCache::DecomposedGuard guard;
+        cache.insert(cache_key(1, 5, "a"), digest_value("r1"), fake_decomposed(8), guard);
+        cache.insert(cache_key(2, 5, "a"), digest_value("r2"));
+        EXPECT_GT(tracker->consumption(), 0);
+    }
+    EXPECT_EQ(0, tracker->consumption());
+}
+
+// prune_all is what the clear_cache API and the memory GC (out of memory) call.
+TEST(RestoreDigestCacheTest, PruneAllReleasesTheTrackedMemory) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    RestoreDigestCache cache(/*capacity=*/16);
+    std::shared_ptr<MemTrackerLimiter> tracker = cache.mem_tracker();
+    RestoreDigestCache::DecomposedGuard guard;
+    const int64_t decomposed = RestoreDigestCache::estimate_bytes(*fake_decomposed(8));
+    int64_t held = 0;
+    for (int64_t id = 1; id <= 5; ++id) {
+        const auto key = cache_key(id, 5, "a");
+        const LogicalDigestResult value = digest_value("r" + std::to_string(id));
+        held += RestoreDigestCache::estimate_entry_bytes(key, value);
+        if (id % 2 == 0) {
+            cache.insert(key, value, fake_decomposed(8), guard);
+            held += decomposed;
+        } else {
+            cache.insert(key, value);
+        }
+    }
+    ASSERT_GT(held, 0);
+    ASSERT_LT(held, CACHE_MIN_PRUNE_SIZE);
+    EXPECT_EQ(held, tracker->consumption());
+    EXPECT_EQ(2U, cache.decomposed_count());
+
+    // not forced, and less than CACHE_MIN_PRUNE_SIZE held: kept, like every other cache
+    cache.prune_all(false);
+    EXPECT_EQ(5U, cache.size());
+    EXPECT_EQ(held, tracker->consumption());
+    EXPECT_EQ(0, cache.profile()->get_counter("FreedMemory")->value());
+    EXPECT_EQ(0, cache.profile()->get_counter("FreedEntrys")->value());
+
+    // nothing ages: a digest of a given set of rowsets is as good tomorrow
+    cache.prune_stale();
+    EXPECT_EQ(5U, cache.size());
+    EXPECT_EQ(held, tracker->consumption());
+
+    // forced (the clear_cache API, the memory GC out of memory): all of it goes, and is counted
+    cache.prune_all(true);
+    EXPECT_EQ(0U, cache.size());
+    EXPECT_EQ(0U, cache.decomposed_count());
+    EXPECT_EQ(0, cache.decomposed_bytes());
+    EXPECT_EQ(0, cache.tracked_bytes());
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_EQ(held, cache.profile()->get_counter("FreedMemory")->value());
+    EXPECT_EQ(5, cache.profile()->get_counter("FreedEntrys")->value());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+
+    // an empty cache frees nothing, and the cache is usable after a prune
+    cache.prune_all(true);
+    EXPECT_EQ(0, cache.profile()->get_counter("FreedMemory")->value());
+    cache.insert(cache_key(1, 5, "a"), digest_value("again"));
+    LogicalDigestResult out;
+    ASSERT_TRUE(cache.lookup(cache_key(1, 5, "a"), &out));
+    EXPECT_EQ("again", out.root);
+    EXPECT_GT(tracker->consumption(), 0);
+    EXPECT_TRUE(accounting_is_consistent(cache));
+}
+
+// The CacheManager (the clear_cache API, the memory GC) holds one cache per type: that is the
+// cache of the process, which registers itself when it is created (at startup, by the ExecEnv).
+TEST(RestoreDigestCacheTest, CacheManagerReachesTheCacheOfTheProcess) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    RestoreDigestCache* cache = RestoreDigestCache::instance();
+    // The caches which the other tests make register themselves too, and the unit tests never
+    // unregister (CacheManager::unregister_cache): register the cache of the process again, which
+    // also leaves no dangling cache behind.
+    CacheManager::instance()->register_cache(cache);
+    cache->clear();
+
+    RestoreDigestCache::DecomposedGuard guard;
+    const int64_t decomposed = RestoreDigestCache::estimate_bytes(*fake_decomposed(8));
+    int64_t held = 0;
+    for (int64_t id = 1; id <= 4; ++id) {
+        const auto key = cache_key(id, 5, "a");
+        const LogicalDigestResult value = digest_value("r" + std::to_string(id));
+        cache->insert(key, value, fake_decomposed(8), guard);
+        held += RestoreDigestCache::estimate_entry_bytes(key, value) + decomposed;
+    }
+    ASSERT_EQ(4U, cache->size());
+    EXPECT_EQ(held, cache->mem_tracker()->consumption());
+
+    // /api/clear_cache/RestoreDigestCache
+    const CachePolicy::CacheType type = CachePolicy::string_to_type("RestoreDigestCache");
+    ASSERT_TRUE(CachePolicy::CacheType::RESTORE_DIGEST_CACHE == type);
+    EXPECT_EQ(held, CacheManager::instance()->cache_prune_all(type, true));
+    EXPECT_EQ(0U, cache->size());
+    EXPECT_EQ(0, cache->mem_tracker()->consumption());
+}
+
+// The memory GC calls adjust_capacity_weighted with a weight (0..1) which it lowers when the
+// process is short of memory, and brings back to 1 when it is not.
+TEST(RestoreDigestCacheTest, MemoryGcShrinksTheCacheAndGivesItBack) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    RestoreDigestCache cache(/*capacity=*/10);
+    std::shared_ptr<MemTrackerLimiter> tracker = cache.mem_tracker();
+    RestoreDigestCache::DecomposedGuard guard;
+    LogicalDigestResult out;
+    const int64_t decomposed = RestoreDigestCache::estimate_bytes(*fake_decomposed(4));
+    // what the entries of tablets [from, to] hold
+    auto held = [&](int64_t from, int64_t to) {
+        int64_t bytes = 0;
+        for (int64_t id = from; id <= to; ++id) {
+            bytes += RestoreDigestCache::estimate_entry_bytes(
+                             cache_key(id, 5, "a"), digest_value("r" + std::to_string(id))) +
+                     decomposed;
+        }
+        return bytes;
+    };
+    auto insert = [&](int64_t id) {
+        cache.insert(cache_key(id, 5, "a"), digest_value("r" + std::to_string(id)),
+                     fake_decomposed(4), guard);
+    };
+    EXPECT_EQ(10U, cache.get_capacity());
+    EXPECT_EQ(10U, cache.initial_capacity());
+    for (int64_t id = 1; id <= 10; ++id) {
+        insert(id);
+    }
+    ASSERT_EQ(10U, cache.size());
+    ASSERT_EQ(held(1, 10), tracker->consumption());
+
+    // half: the least recently used go (tablets 1..5), with their bytes
+    EXPECT_EQ(5, cache.adjust_capacity_weighted(0.5));
+    EXPECT_EQ(5U, cache.size());
+    EXPECT_EQ(5U, cache.get_capacity());
+    EXPECT_EQ(5U, cache.decomposed_count());
+    EXPECT_EQ(held(6, 10), tracker->consumption());
+    EXPECT_EQ(held(1, 5), cache.profile()->get_counter("FreedMemory")->value());
+    EXPECT_EQ(5, cache.profile()->get_counter("FreedEntrys")->value());
+    EXPECT_FALSE(cache.lookup(cache_key(5, 5, "a"), &out));
+    ASSERT_TRUE(cache.lookup(cache_key(6, 5, "a"), &out));
+    EXPECT_TRUE(accounting_is_consistent(cache));
+
+    // the weight stays in force for the inserts which follow: one more entry, one less
+    insert(11);
+    EXPECT_EQ(5U, cache.size());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+    // asking for the same weight again frees nothing
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(0.5));
+    EXPECT_EQ(0, cache.profile()->get_counter("FreedMemory")->value());
+
+    // no memory at all: nothing is kept, and what is inserted is not kept either
+    EXPECT_EQ(5, cache.adjust_capacity_weighted(0.0));
+    EXPECT_EQ(0U, cache.size());
+    EXPECT_EQ(0U, cache.get_capacity());
+    EXPECT_EQ(0, tracker->consumption());
+    insert(12);
+    EXPECT_EQ(0U, cache.size());
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+
+    // memory is back: so is the capacity (entries dropped meanwhile do not come back)
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(1.0));
+    EXPECT_EQ(10U, cache.get_capacity());
+    for (int64_t id = 1; id <= 12; ++id) {
+        insert(id);
+    }
+    EXPECT_EQ(10U, cache.size());
+    EXPECT_EQ(held(3, 12), tracker->consumption());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+
+    // a weight out of 0..1 is clamped
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(7.0));
+    EXPECT_EQ(10U, cache.get_capacity());
+    EXPECT_EQ(10, cache.adjust_capacity_weighted(-1.0));
+    EXPECT_EQ(0U, cache.get_capacity());
+    EXPECT_EQ(0, tracker->consumption());
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(1.0));
+
+    // a cache which takes its capacity from the config follows it, and the weight scales it
+    RestoreDigestCache by_config;
+    EXPECT_EQ(static_cast<size_t>(config::restore_digest_cache_capacity), by_config.get_capacity());
+    by_config.adjust_capacity_weighted(0.5);
+    EXPECT_EQ(static_cast<size_t>(config::restore_digest_cache_capacity) / 2,
+              by_config.get_capacity());
+    // the capacity of the CachePolicy is not changed by the weight (it is the initial one)
+    EXPECT_EQ(static_cast<size_t>(config::restore_digest_cache_capacity),
+              by_config.initial_capacity());
+    // the configured memory does not depend on the physical memory: nothing to reset
+    EXPECT_EQ(0, by_config.reset_initial_capacity(0.5));
+}
+
+// The weight scales the bytes of the decomposed digests too: the least recently used lose their
+// decomposed digest (their whole digests stay).
+TEST(RestoreDigestCacheTest, MemoryGcScalesTheDecomposedBytesToo) {
+    ConfigRestore restore;
+    RestoreDigestCache cache(/*capacity=*/16);
+    std::shared_ptr<MemTrackerLimiter> tracker = cache.mem_tracker();
+    const int parts = 160; // 160 * 8 KB = 1.25 MB
+    const int64_t one = RestoreDigestCache::estimate_bytes(*fake_decomposed(parts));
+    ASSERT_GT(one, 1 << 20);
+    ASSERT_LT(one, 2 << 20);
+    config::restore_digest_cache_decomposed_mb = 4; // room for three
+    RestoreDigestCache::DecomposedGuard guard;
+    int64_t entries = 0;
+    for (int64_t id = 1; id <= 3; ++id) {
+        const auto key = cache_key(id, 5, "a");
+        const LogicalDigestResult value = digest_value("r" + std::to_string(id));
+        cache.insert(key, value, fake_decomposed(parts), guard);
+        entries += RestoreDigestCache::estimate_entry_bytes(key, value);
+    }
+    ASSERT_EQ(3U, cache.decomposed_count());
+    ASSERT_EQ(entries + 3 * one, tracker->consumption());
+
+    // half: 2 MB, room for one decomposed digest; the capacity of 8 entries still holds the three
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(0.5));
+    EXPECT_EQ(3U, cache.size());
+    EXPECT_EQ(1U, cache.decomposed_count());
+    EXPECT_EQ(one, cache.decomposed_bytes());
+    EXPECT_EQ(entries + one, tracker->consumption());
+    EXPECT_EQ(2 * one, cache.profile()->get_counter("FreedMemory")->value());
+    EXPECT_EQ(0, cache.profile()->get_counter("FreedEntrys")->value());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+    // it is the most recently used one which kept its digest
+    LogicalDigestResult out;
+    RestoreDigestCache::Hit hit;
+    ASSERT_TRUE(cache.lookup(cache_key(3, 5, "a"), &out, &hit));
+    EXPECT_NE(nullptr, hit.decomposed);
+    ASSERT_TRUE(cache.lookup(cache_key(1, 5, "a"), &out, &hit));
+    EXPECT_EQ(nullptr, hit.decomposed);
+
+    // and a new digest still has to fit the scaled limit
+    cache.insert(cache_key(4, 5, "a"), digest_value("r4"), fake_decomposed(parts), guard);
+    EXPECT_EQ(1U, cache.decomposed_count());
+    EXPECT_EQ(one, cache.decomposed_bytes());
+
+    // memory is back: the limit is 4 MB again (the digests dropped do not come back)
+    EXPECT_EQ(0, cache.adjust_capacity_weighted(1.0));
+    EXPECT_EQ(1U, cache.decomposed_count());
+    cache.insert(cache_key(5, 5, "a"), digest_value("r5"), fake_decomposed(parts), guard);
+    cache.insert(cache_key(6, 5, "a"), digest_value("r6"), fake_decomposed(parts), guard);
+    EXPECT_EQ(3U, cache.decomposed_count());
+    EXPECT_EQ(3 * one, cache.decomposed_bytes());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+}
+
+// A long random sequence of what the tasks and the memory GC do to the cache: the tracker, the
+// counter and the entries agree after every step, and an empty cache holds nothing.
+TEST(RestoreDigestCacheTest, AccountingMatchesTheEntriesAfterRandomOperations) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 1;
+    RestoreDigestCache cache(/*capacity=*/6);
+    std::mt19937 rng(20260210);
+    RestoreDigestCache::DecomposedGuard guard;
+    LogicalDigestResult out;
+    RestoreDigestCache::Hit hit;
+    auto random_key = [&rng]() {
+        auto key = cache_key(1 + static_cast<int64_t>(rng() % 5),
+                             5 + static_cast<int64_t>(rng() % 2), "a");
+        // the data identity changes now and then: older generations of the same tablet and version
+        key.rowsets_sig = std::string(1 + rng() % 40, static_cast<char>('a' + rng() % 3));
+        return key;
+    };
+    auto random_value = [&rng]() {
+        return digest_value(std::string(1 + rng() % 70, static_cast<char>('0' + rng() % 3)));
+    };
+    for (int step = 0; step < 4000; ++step) {
+        const uint32_t op = rng() % 9;
+        if (op <= 2) {
+            cache.insert(random_key(), random_value());
+        } else if (op <= 4) {
+            cache.insert(random_key(), random_value(),
+                         fake_decomposed(1 + static_cast<int>(rng() % 150)), guard);
+        } else if (op == 5) {
+            cache.lookup(random_key(), &out, &hit);
+        } else if (op == 6) {
+            cache.erase(random_key());
+        } else if (op == 7) {
+            if (rng() % 4 == 0) {
+                cache.adjust_capacity_weighted(static_cast<double>(rng() % 11) / 10.0);
+            } else if (rng() % 8 == 0) {
+                cache.prune_all(true);
+            }
+        } else {
+            // the limit of the decomposed digests moves too (0 caches none)
+            config::restore_digest_cache_decomposed_mb = static_cast<int64_t>(rng() % 3);
+        }
+        ASSERT_TRUE(accounting_is_consistent(cache)) << "after step " << step << ", op " << op;
+        ASSERT_LE(cache.size(), 6U) << "after step " << step;
+        // the limit is never above 2 MB
+        ASSERT_LE(cache.decomposed_bytes(), 2 << 20) << "after step " << step;
+    }
+    cache.adjust_capacity_weighted(1.0);
+    cache.clear();
+    EXPECT_EQ(0, cache.mem_tracker()->consumption());
+    EXPECT_EQ(0, cache.tracked_bytes());
+    EXPECT_TRUE(accounting_is_consistent(cache));
+}
+
+// Inserts, lookups and erases of several threads against a pruner / the memory GC: no entry is
+// accounted twice or lost, and a decomposed digest handed out by a lookup stays valid whatever
+// the cache drops meanwhile.
+TEST(RestoreDigestCacheTest, ConcurrentPruneAdjustInsertAndLookupKeepTheAccounting) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 1;
+    RestoreDigestCache cache(/*capacity=*/8);
+    constexpr int kWorkers = 4;
+    constexpr int kOpsPerWorker = 3000;
+    std::atomic<bool> workers_done {false};
+    std::atomic<uint64_t> parts_seen {0};
+    std::vector<std::thread> workers;
+    for (int w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&cache, &parts_seen, w] {
+            std::mt19937 rng(static_cast<uint32_t>(w + 1));
+            RestoreDigestCache::DecomposedGuard guard;
+            LogicalDigestResult out;
+            RestoreDigestCache::Hit hit;
+            for (int i = 0; i < kOpsPerWorker; ++i) {
+                auto key = cache_key(1 + static_cast<int64_t>(rng() % 12), 5, "a");
+                key.rowsets_sig = std::string(1 + rng() % 3, static_cast<char>('a' + rng() % 2));
+                const uint32_t op = rng() % 4;
+                if (op == 0) {
+                    cache.insert(key, digest_value("r"));
+                } else if (op == 1) {
+                    cache.insert(key, digest_value("r"),
+                                 fake_decomposed(1 + static_cast<int>(rng() % 20)), guard);
+                } else if (op == 2) {
+                    if (cache.lookup(key, &out, &hit) && hit.decomposed != nullptr) {
+                        // the digest is the caller's now, however the cache is pruned
+                        parts_seen += hit.decomposed->rowsets.size();
+                    }
+                } else {
+                    cache.erase(key);
+                }
+            }
+        });
+    }
+    std::thread gc([&cache, &workers_done] {
+        std::mt19937 rng(99);
+        while (!workers_done) {
+            if (rng() % 2 == 0) {
+                cache.prune_all(true);
+            } else {
+                cache.adjust_capacity_weighted(static_cast<double>(rng() % 11) / 10.0);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    workers_done = true;
+    gc.join();
+
+    EXPECT_TRUE(accounting_is_consistent(cache));
+    EXPECT_LE(cache.size(), 8U);
+    // the digests which the lookups handed out were intact (the workers insert 20 parts at most)
+    EXPECT_LE(parts_seen.load(), static_cast<uint64_t>(kWorkers) * kOpsPerWorker * 20);
+    cache.adjust_capacity_weighted(1.0);
+    cache.clear();
+    EXPECT_EQ(0, cache.mem_tracker()->consumption());
+    EXPECT_TRUE(accounting_is_consistent(cache));
 }
 
 TEST_F(RestoreDigestTabletTest, ZeroDecomposedLimitCachesTheWholeDigestOnly) {
@@ -7033,61 +7778,217 @@ TEST_F(RestoreKeptLoadTest, MergeOnWriteKeptLoadThenCompactionThenConfirmEqualsS
                               tablet_digest(p.target->tablet_id(), 3)));
 }
 
-// The debug HTTP API /api/_restore_digest reads a whole tablet and is not authenticated by default: it is off unless
-// the BE config is set (RestoreDigestAction answers 403 then).
+// The debug HTTP API /api/_restore_digest reads a whole tablet: it is off unless the BE config is set
+// (RestoreDigestAction answers 403 then).
 TEST(RestoreDigestHttpApiTest, OffByDefault) {
     EXPECT_FALSE(config::enable_restore_digest_http_api);
 }
 
-// Goes through RestoreDigestAction::handle() over a real EvHttpServer (HttpChannel cannot be mocked): the switch is read
-// per request, so flipping the config at runtime changes the answer without registering the handler again.
-TEST(RestoreDigestHttpApiTest, SwitchIsReadPerRequest) {
-    const bool saved = config::enable_restore_digest_http_api;
-    Defer restore_config {[&]() { config::enable_restore_digest_http_api = saved; }};
+// A RestoreDigestAction served by a real EvHttpServer (HttpChannel cannot be mocked) on an ephemeral port.
+class RestoreDigestHttpServer {
+public:
+    RestoreDigestHttpServer() : _server(0) {
+        // The handler only needs an engine reference; the requests of the tests never reach it.
+        auto engine = std::make_unique<StorageEngine>(EngineOptions {});
+        _engine = engine.get();
+        ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
+        _action = std::make_unique<RestoreDigestAction>(
+                ExecEnv::GetInstance(), *_engine, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
+        _server.register_handler(HttpMethod::GET, "/api/_restore_digest", _action.get());
+        _server.start();
+    }
 
-    // The handler only needs an engine reference; the paths below never reach it.
-    auto engine = std::make_unique<StorageEngine>(EngineOptions {});
-    StorageEngine* engine_ptr = engine.get();
-    ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
-    Defer reset_engine {[&]() { ExecEnv::GetInstance()->set_storage_engine(nullptr); }};
+    ~RestoreDigestHttpServer() {
+        _server.stop();
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+    }
 
-    RestoreDigestAction action(ExecEnv::GetInstance(), *engine_ptr, TPrivilegeHier::GLOBAL,
-                               TPrivilegeType::ADMIN);
-    EvHttpServer server(0);
-    server.register_handler(HttpMethod::GET, "/api/_restore_digest", &action);
-    server.start();
-    Defer stop_server {[&]() { server.stop(); }};
-    ASSERT_NE(0, server.get_real_port());
-    const std::string url =
-            "http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/api/_restore_digest";
+    RestoreDigestAction& action() { return *_action; }
 
-    // returns the HTTP status of one GET and the body
-    auto get = [&](const std::string& query, std::string* body) -> long {
+    // The credentials of a request.
+    enum class Auth { NONE, ROOT, WRONG_USER, WRONG_PASSWORD };
+
+    // The HTTP status of one GET, and the body.
+    long get(const std::string& query, Auth auth, std::string* body) {
+        EXPECT_NE(0, _server.get_real_port());
         HttpClient client;
-        EXPECT_TRUE(client.init(url + query, /*set_fail_on_error=*/false).ok());
+        EXPECT_TRUE(client.init("http://127.0.0.1:" + std::to_string(_server.get_real_port()) +
+                                        "/api/_restore_digest" + query,
+                                /*set_fail_on_error=*/false)
+                            .ok());
         client.set_method(GET);
+        // the user root without a password is the one that the auth check of a BE_TEST build accepts
+        switch (auth) {
+        case Auth::NONE:
+            break;
+        case Auth::ROOT:
+            client.set_basic_auth("root", "");
+            break;
+        case Auth::WRONG_USER:
+            client.set_basic_auth("nobody", "");
+            break;
+        case Auth::WRONG_PASSWORD:
+            client.set_basic_auth("root", "wrong");
+            break;
+        }
         body->clear();
         Status st = client.execute(body);
         EXPECT_TRUE(st.ok()) << st;
         return client.get_http_status();
-    };
+    }
+
+private:
+    StorageEngine* _engine = nullptr;
+    std::unique_ptr<RestoreDigestAction> _action;
+    EvHttpServer _server;
+};
+
+// Goes through RestoreDigestAction::handle() over a real EvHttpServer: the switch is read per request, so flipping
+// the config at runtime changes the answer without registering the handler again.
+TEST(RestoreDigestHttpApiTest, SwitchIsReadPerRequest) {
+    const bool saved = config::enable_restore_digest_http_api;
+    Defer restore_config {[&]() { config::enable_restore_digest_http_api = saved; }};
+    RestoreDigestHttpServer server;
+    using Auth = RestoreDigestHttpServer::Auth;
 
     std::string body;
     config::enable_restore_digest_http_api = false;
     // off: 403 even for a well-formed request, and the message names the switch
-    EXPECT_EQ(403, get("?tablet_id=1&version=1", &body));
+    EXPECT_EQ(403, server.get("?tablet_id=1&version=1", Auth::ROOT, &body));
     EXPECT_NE(std::string::npos, body.find("enable_restore_digest_http_api")) << body;
-    EXPECT_EQ(403, get("", &body));
+    EXPECT_EQ(403, server.get("", Auth::ROOT, &body));
 
     // flipped at runtime on the same server: now the request is processed; missing parameters are a 400, not a 403
     config::enable_restore_digest_http_api = true;
-    EXPECT_EQ(400, get("", &body));
+    EXPECT_EQ(400, server.get("", Auth::ROOT, &body));
     EXPECT_NE(std::string::npos, body.find("tablet_id")) << body;
-    EXPECT_EQ(400, get("?tablet_id=abc&version=1", &body));
+    EXPECT_EQ(400, server.get("?tablet_id=abc&version=1", Auth::ROOT, &body));
 
     // and back off again
     config::enable_restore_digest_http_api = false;
-    EXPECT_EQ(403, get("?tablet_id=1&version=1", &body));
+    EXPECT_EQ(403, server.get("?tablet_id=1&version=1", Auth::ROOT, &body));
+}
+
+// While the API is on, every request authenticates as an admin: the debug API reads whole tablets (and local files),
+// so it is not left open because the other http APIs are, which is what enable_all_http_auth = false (the default)
+// means. While it is off nothing changes: the request is answered with the 403 which says why, or checked as any
+// other request if enable_all_http_auth is set.
+TEST(RestoreDigestHttpApiTest, RequestsAreAuthenticatedWhileTheApiIsOn) {
+    const bool saved_api = config::enable_restore_digest_http_api;
+    const bool saved_auth = config::enable_all_http_auth;
+    Defer restore_config {[&]() {
+        config::enable_restore_digest_http_api = saved_api;
+        config::enable_all_http_auth = saved_auth;
+    }};
+    RestoreDigestHttpServer server;
+    using Auth = RestoreDigestHttpServer::Auth;
+    std::string body;
+
+    config::enable_all_http_auth = false;
+    config::enable_restore_digest_http_api = true;
+    EXPECT_EQ(401, server.get("?tablet_id=abc&version=1", Auth::NONE, &body));
+    EXPECT_EQ(403, server.get("?tablet_id=abc&version=1", Auth::WRONG_USER, &body));
+    EXPECT_EQ(403, server.get("?tablet_id=abc&version=1", Auth::WRONG_PASSWORD, &body));
+    // an admin gets to the handler: the bad parameters are a 400
+    EXPECT_EQ(400, server.get("?tablet_id=abc&version=1", Auth::ROOT, &body));
+    EXPECT_NE(std::string::npos, body.find("tablet_id")) << body;
+    // the prefix_file request is as protected, nothing of it is read without the check
+    const std::string prefix_file = "?tablet_id=1&version=-1&prefix_file=/etc/passwd";
+    EXPECT_EQ(401, server.get(prefix_file, Auth::NONE, &body));
+    EXPECT_EQ(403, server.get(prefix_file, Auth::WRONG_USER, &body));
+    // an admin gets to the check of the file, which refuses a file outside the snapshot dir of the stores
+    EXPECT_EQ(400, server.get(prefix_file, Auth::ROOT, &body));
+    EXPECT_NE(std::string::npos, body.find("BAD_PREFIX_FILE")) << body;
+
+    // the same with enable_all_http_auth set
+    config::enable_all_http_auth = true;
+    EXPECT_EQ(401, server.get("?tablet_id=abc&version=1", Auth::NONE, &body));
+    EXPECT_EQ(403, server.get("?tablet_id=abc&version=1", Auth::WRONG_USER, &body));
+    EXPECT_EQ(400, server.get("?tablet_id=abc&version=1", Auth::ROOT, &body));
+
+    // off, and enable_all_http_auth is not set: no check, the answer says why it is off
+    config::enable_all_http_auth = false;
+    config::enable_restore_digest_http_api = false;
+    EXPECT_EQ(403, server.get("?tablet_id=1&version=1", Auth::NONE, &body));
+    EXPECT_NE(std::string::npos, body.find("enable_restore_digest_http_api")) << body;
+    // off, and enable_all_http_auth is set: checked like any other request, the credential first
+    config::enable_all_http_auth = true;
+    EXPECT_EQ(401, server.get("?tablet_id=1&version=1", Auth::NONE, &body));
+    EXPECT_EQ(403, server.get("?tablet_id=1&version=1", Auth::WRONG_USER, &body));
+    EXPECT_EQ(403, server.get("?tablet_id=1&version=1", Auth::ROOT, &body));
+    EXPECT_NE(std::string::npos, body.find("enable_restore_digest_http_api")) << body;
+}
+
+TEST(RestoreDigestHttpApiTest, AuthRequiredTruthTable) {
+    const bool saved_api = config::enable_restore_digest_http_api;
+    const bool saved_auth = config::enable_all_http_auth;
+    Defer restore_config {[&]() {
+        config::enable_restore_digest_http_api = saved_api;
+        config::enable_all_http_auth = saved_auth;
+    }};
+    RestoreDigestHttpServer server;
+    for (bool api : {false, true}) {
+        for (bool all : {false, true}) {
+            config::enable_restore_digest_http_api = api;
+            config::enable_all_http_auth = all;
+            EXPECT_EQ(api || all, server.action().auth_required()) << api << " " << all;
+        }
+    }
+}
+
+// The threads of a request are at least 1 and at most restore_digest_threads, the number a digest task of the BE gets.
+TEST(RestoreDigestActionTest, ThreadsAreCappedByTheConfig) {
+    const int32_t saved = config::restore_digest_threads;
+    Defer restore_config {[&]() { config::restore_digest_threads = saved; }};
+
+    config::restore_digest_threads = 4;
+    EXPECT_EQ(1, RestoreDigestAction::clamp_threads(-3));
+    EXPECT_EQ(1, RestoreDigestAction::clamp_threads(0));
+    EXPECT_EQ(1, RestoreDigestAction::clamp_threads(1));
+    EXPECT_EQ(3, RestoreDigestAction::clamp_threads(3));
+    EXPECT_EQ(4, RestoreDigestAction::clamp_threads(4));
+    EXPECT_EQ(4, RestoreDigestAction::clamp_threads(5));
+    EXPECT_EQ(4, RestoreDigestAction::clamp_threads(64));
+    EXPECT_EQ(4, RestoreDigestAction::clamp_threads(std::numeric_limits<int>::max()));
+    // the config is read per request: raised, the cap goes up with it
+    config::restore_digest_threads = 16;
+    EXPECT_EQ(16, RestoreDigestAction::clamp_threads(64));
+    EXPECT_EQ(7, RestoreDigestAction::clamp_threads(7));
+    // a config below 1 still runs the request with one thread
+    config::restore_digest_threads = 0;
+    EXPECT_EQ(1, RestoreDigestAction::clamp_threads(8));
+    config::restore_digest_threads = -5;
+    EXPECT_EQ(1, RestoreDigestAction::clamp_threads(8));
+}
+
+// The prefix_file request reads the file into memory whole: the limit is more than the file of a tablet with the most
+// versions and marks the defaults allow (a dense part is the worst case: all the 256 buckets are not empty), and
+// not more than the memory of a few such tablets. A restore reads the file the same way, from a
+// repository or from another BE, with the limit of config::restore_meta_file_max_bytes.
+TEST(RestoreDigestActionTest, PrefixFileLimitFitsTheLargestFileOfTheDefaults) {
+    RestoreDigestDecomposed one_part;
+    one_part.tablet_id = 1;
+    one_part.base_version = 2;
+    RestoreDigestRowsetPart part;
+    part.start_version = 2;
+    part.end_version = 2;
+    part.rowset_id = std::string(33, 'a');
+    for (auto& bucket : part.buckets) {
+        bucket.sum = (static_cast<unsigned __int128>(1) << 100) + 12345;
+        bucket.count = 1000000;
+    }
+    one_part.rowsets.push_back(part);
+    const int64_t empty_size = RestoreDigestDecomposed {}.serialize().size();
+    const int64_t part_size = static_cast<int64_t>(one_part.serialize().size()) - empty_size;
+    ASSERT_GT(part_size, 0);
+    EXPECT_LT(part_size, 8 << 10);
+
+    // the tablet with the most rowsets (max_tablet_version_num) and marks (restore_digest_prefix_max_scans)
+    const int64_t largest = (2000 + 4096) * part_size;
+    EXPECT_LT(largest * 2, RestoreDigestAction::kMaxPrefixFileBytes);
+    EXPECT_LE(RestoreDigestAction::kMaxPrefixFileBytes, 64LL << 20);
+    EXPECT_LT(largest * 2, config::restore_meta_file_max_bytes);
+    EXPECT_LE(config::restore_meta_file_max_bytes, 64LL << 20);
 }
 
 TEST(RestoreDigestActionTest, ErrorJsonEscapesTheMessage) {

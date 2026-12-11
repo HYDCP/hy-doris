@@ -44,6 +44,7 @@
 #include "common/status.h"
 #include "olap/delete_handler.h"
 #include "olap/olap_common.h"
+#include "olap/rowset/beta_rowset.h"
 #include "olap/rowset/rowset.h"
 #include "olap/rowset/rowset_reader.h"
 #include "olap/rowset/rowset_reader_context.h"
@@ -54,6 +55,7 @@
 #include "olap/tablet_meta.h"
 #include "olap/tablet_reader.h"
 #include "olap/utils.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "util/debug_points.h"
@@ -236,7 +238,7 @@ Status build_plan(const TabletSchema& schema, KeysType keys_type, bool enable_mo
     if (keys_type == DUP_KEYS) {
         // supported
     } else if (keys_type == UNIQUE_KEYS) {
-        // MoW and MoR are both supported
+        // MoW and MoR are both supported, but not with a sequence column (see below)
     } else {
         return Status::NotSupported("restore digest: keys type {} is not supported",
                                     static_cast<int>(keys_type));
@@ -246,13 +248,22 @@ Status build_plan(const TabletSchema& schema, KeysType keys_type, bool enable_mo
     }
 
     plan->algo_version = RestoreDigest::algo_version_for(keys_type, enable_mow);
-    if (plan->algo_version >= RestoreDigest::kAlgoVersionMow &&
+    if (keys_type == UNIQUE_KEYS &&
         (schema.has_sequence_col() || schema.field_index(SEQUENCE_COL) >= 0)) {
-        // A row the delete bitmap marks still decides the result of a later write when it has a
-        // larger sequence value than the new row (the segment lookup returns KEY_ALREADY_EXISTS
-        // before the bitmap is looked at), and that row is not in the digest.
+        // With a sequence column the version of a row does not decide the merge any more: a row
+        // which is not in the digest can win against a row which is written later. Without one
+        // the newer version wins.
+        //   MoW: a row the delete bitmap marks still decides the result of a later write when it
+        //        has a larger sequence value than the new row (the segment lookup returns
+        //        KEY_ALREADY_EXISTS before the bitmap is looked at).
+        //   MoR: the merge keeps the row of the largest sequence value. A base compaction drops
+        //        the delete sign rows with the rows below them, and the increment of an
+        //        incremental restore is appended to the local base, which may be compacted in
+        //        another way than the base of the backup. A row of the increment with a smaller
+        //        sequence value then wins where it loses in the backup: a deleted key comes back.
         return Status::NotSupported(
-                "restore digest: unique merge on write with a sequence column is not supported");
+                "restore digest: unique merge on {} with a sequence column is not supported",
+                enable_mow ? "write" : "read");
     }
 
     SHA256Digest sig;
@@ -680,8 +691,9 @@ Status run_direct_task(const RestoreDigestInput& input, const ColumnPlan& plan,
 }
 
 // Unique MoR: the rows of all rowsets are merged by key with the reader the checksum task uses
-// (highest version wins, sequence column first, delete sign rows dropped after the merge, delete
-// conditions applied), then hashed. Single threaded: the merge needs all rowsets at once.
+// (highest version wins, delete sign rows dropped after the merge, delete conditions applied),
+// then hashed. Single threaded: the merge needs all rowsets at once. A table with a sequence
+// column does not get here, build_plan() does not support it.
 Status run_mor(const RestoreDigestInput& input, const ColumnPlan& plan, RestoreDigest* acc) {
     if (input.tablet == nullptr) {
         return Status::InvalidArgument("restore digest: unique MoR needs the tablet");
@@ -990,8 +1002,6 @@ namespace {
 using restore_digest_detail::ScanView;
 
 // The part of a decomposed digest which is a scan: a part of one rowset seen at a version.
-int64_t next_scratch_bitmap_tablet_id();
-
 struct PrefixScanJob {
     size_t rowset_idx = 0;
     ScanView view;
@@ -1006,24 +1016,6 @@ struct PrefixScanJob {
     int64_t dying_seg_lo = 0;
     int64_t dying_seg_hi = 0;
 };
-
-// The scan skips the rows of its delete bitmap, so the bitmap to read only `job.dying` is the
-// complement of it. A segment has at most as many rows as its rowset, which bounds the complement.
-DeleteBitmapPtr make_dying_only_bitmap(const PrefixScanJob& job, const RowsetSharedPtr& rowset) {
-    constexpr uint64_t kMaxSegmentRows = 0xFFFFFFF0ULL;
-    const uint64_t upper = std::min<uint64_t>(kMaxSegmentRows, rowset->num_rows());
-    auto bitmap = std::make_shared<DeleteBitmap>(next_scratch_bitmap_tablet_id());
-    for (int64_t seg = job.dying_seg_lo; seg <= job.dying_seg_hi; ++seg) {
-        roaring::Roaring complement;
-        complement.addRange(0, upper);
-        auto it = job.dying.find(static_cast<uint32_t>(seg));
-        if (it != job.dying.end()) {
-            complement -= it->second;
-        }
-        bitmap->set({rowset->rowset_id(), static_cast<uint32_t>(seg), 1}, complement);
-    }
-    return bitmap;
-}
 
 void add_buckets(DigestBuckets* dst, const DigestBuckets& src) {
     for (size_t i = 0; i < dst->size(); ++i) {
@@ -1060,13 +1052,43 @@ std::vector<std::pair<int64_t, int64_t>> segment_runs(int64_t num_segments, int 
 
 // The scans which read a subset of the rows through a bitmap of their own have to stay out of the
 // delete bitmap aggregation cache entries of the real tablet, whose key is (tablet id, rowset,
-// segment, version). Every such bitmap gets a tablet id of its own.
+// segment, version). Every such bitmap gets a tablet id of its own, and does not use the cache
+// at all (DeleteBitmap::disable_agg_cache), so nothing of it can be taken for an entry of the
+// tablet, and none takes the room of one.
 int64_t next_scratch_bitmap_tablet_id() {
     static std::atomic<int64_t> next {-1};
     return next.fetch_sub(1);
 }
 
 } // namespace
+
+Status make_read_only_rows_delete_bitmap(const RowsetSharedPtr& rowset,
+                                         const std::map<uint32_t, roaring::Roaring>& read_rows,
+                                         int64_t seg_lo, int64_t seg_hi, DeleteBitmapPtr* bitmap) {
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    RETURN_IF_ERROR(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(seg_lo, seg_hi + 1,
+                                                                                &segments));
+    auto scratch = std::make_shared<DeleteBitmap>(next_scratch_bitmap_tablet_id());
+    scratch->disable_agg_cache();
+    for (int64_t seg = seg_lo; seg <= seg_hi; ++seg) {
+        // all the rows of the segment but the ones to read
+        roaring::Roaring skipped;
+        skipped.addRange(0, segments[static_cast<size_t>(seg - seg_lo)]->num_rows());
+        if (auto it = read_rows.find(static_cast<uint32_t>(seg)); it != read_rows.end()) {
+            skipped -= it->second;
+        }
+        if (skipped.isEmpty()) {
+            continue;
+        }
+        // The range alone is a few run containers, but what is taken out of it turns every
+        // container it touches which keeps more than 4096 ids into an 8 KB bitmap one: run-length
+        // encode it again, the bitmap is held until the scan is done.
+        skipped.runOptimize();
+        scratch->set({rowset->rowset_id(), static_cast<uint32_t>(seg), 1}, skipped);
+    }
+    *bitmap = std::move(scratch);
+    return Status::OK();
+}
 
 namespace {
 
@@ -1336,8 +1358,9 @@ Status decompose_restore_digest(const RestoreDigestInput& input, int64_t tablet_
                     RestoreDigest part;
                     ScanView view = job.view;
                     if (job.read_only_dying) {
-                        view.delete_bitmap =
-                                make_dying_only_bitmap(job, input.rowsets[job.rowset_idx]);
+                        RETURN_IF_ERROR(make_read_only_rows_delete_bitmap(
+                                input.rowsets[job.rowset_idx], job.dying, job.dying_seg_lo,
+                                job.dying_seg_hi, &view.delete_bitmap));
                     }
                     RETURN_IF_ERROR(run_scan(input.rowsets[job.rowset_idx], input.schema,
                                              input.batch_size, input.enable_mow, plan, view,
@@ -1512,13 +1535,35 @@ size_t RestoreDigestCache::KeyHash::operator()(const Key& k) const {
     return h;
 }
 
+RestoreDigestCache::RestoreDigestCache(int64_t capacity)
+        : CachePolicy(CachePolicy::CacheType::RESTORE_DIGEST_CACHE,
+                      static_cast<size_t>(std::max<int64_t>(
+                              0, capacity > 0 ? capacity : config::restore_digest_cache_capacity)),
+                      /*stale_sweep_time_s=*/0, /*enable_prune=*/true),
+          _capacity(capacity) {
+    _mem_tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE, type_string(_type));
+    CacheManager::instance()->register_cache(this);
+}
+
+RestoreDigestCache::~RestoreDigestCache() {
+    // the tracker may outlive the cache (mem_tracker() hands it out): leave it at zero
+    clear();
+}
+
 RestoreDigestCache* RestoreDigestCache::instance() {
-    static RestoreDigestCache cache;
-    return &cache;
+    static RestoreDigestCache* cache = new RestoreDigestCache();
+    return cache;
 }
 
 int64_t RestoreDigestCache::capacity() const {
-    return _capacity > 0 ? _capacity : config::restore_digest_cache_capacity;
+    const int64_t base = _capacity > 0 ? _capacity : config::restore_digest_cache_capacity;
+    return _weight >= 1.0 ? base : static_cast<int64_t>(static_cast<double>(base) * _weight);
+}
+
+int64_t RestoreDigestCache::decomposed_limit() const {
+    const int64_t base = std::max<int64_t>(0, config::restore_digest_cache_decomposed_mb) << 20;
+    return _weight >= 1.0 ? base : static_cast<int64_t>(static_cast<double>(base) * _weight);
 }
 
 int64_t RestoreDigestCache::estimate_bytes(const RestoreDigestDecomposed& d) {
@@ -1533,11 +1578,42 @@ int64_t RestoreDigestCache::estimate_bytes(const RestoreDigestDecomposed& d) {
     return bytes;
 }
 
+int64_t RestoreDigestCache::estimate_entry_bytes(const Key& key, const LogicalDigestResult& value) {
+    // the links of the list node, the link, cached hash and iterator of the node of _map, and a slot
+    // of _by_tablet_version (its node and the vector of one iterator)
+    constexpr int64_t kNodeBytes = 16 + 24 + 64;
+    // the key is in the entry and, once more, in _map
+    int64_t bytes = kNodeBytes + static_cast<int64_t>(sizeof(Entry) + sizeof(Key));
+    // The strings by their sizes, not their capacities: the entry holds copies of what insert() is
+    // given and a copy has a capacity of its own, so the estimate of the same key and value would
+    // differ from one copy to the next.
+    bytes += 2 * static_cast<int64_t>(key.schema_sig.size() + key.rowsets_sig.size());
+    bytes += static_cast<int64_t>(value.schema_sig.size() + value.root.size() +
+                                  value.rowsets_sig.size());
+    return bytes;
+}
+
+int64_t RestoreDigestCache::tracked_bytes() const {
+    std::lock_guard lock(_mtx);
+    return _tracked_bytes;
+}
+
+void RestoreDigestCache::track(int64_t delta) {
+    if (delta > 0) {
+        _mem_tracker->consume(delta);
+    } else if (delta < 0) {
+        _mem_tracker->release(-delta);
+    }
+    _tracked_bytes += delta;
+    DCHECK_GE(_tracked_bytes, 0);
+}
+
 void RestoreDigestCache::drop_decomposed(EntryList::iterator it) {
     if (it->decomposed == nullptr) {
         return;
     }
     _decomposed_bytes -= it->decomposed_bytes;
+    track(-it->decomposed_bytes);
     _decomposed_lru.erase(it->decomposed_pos);
     it->decomposed.reset();
     it->decomposed_bytes = 0;
@@ -1546,6 +1622,7 @@ void RestoreDigestCache::drop_decomposed(EntryList::iterator it) {
 
 void RestoreDigestCache::erase_entry(EntryList::iterator it) {
     drop_decomposed(it);
+    track(-it->entry_bytes);
     auto idx = _by_tablet_version.find({it->key.tablet_id, it->key.version});
     if (idx != _by_tablet_version.end()) {
         auto& entries = idx->second;
@@ -1593,17 +1670,21 @@ void RestoreDigestCache::insert(const Key& key, const LogicalDigestResult& value
 void RestoreDigestCache::insert(const Key& key, const LogicalDigestResult& value,
                                 std::shared_ptr<const RestoreDigestDecomposed> decomposed,
                                 const DecomposedGuard& guard) {
-    const int64_t cap = capacity();
-    const int64_t limit = std::max<int64_t>(0, config::restore_digest_cache_decomposed_mb) << 20;
     const int64_t bytes = decomposed != nullptr ? estimate_bytes(*decomposed) : 0;
     std::lock_guard lock(_mtx);
+    const int64_t cap = capacity();
+    const int64_t limit = decomposed_limit();
     auto it = _map.find(key);
     if (it != _map.end()) {
+        Entry& existing = *it->second;
         // keep the existing decomposed digest only when none is given and the root did not change
-        if (decomposed != nullptr || it->second->value.root != value.root) {
+        if (decomposed != nullptr || existing.value.root != value.root) {
             drop_decomposed(it->second);
         }
-        it->second->value = value;
+        existing.value = value;
+        const int64_t entry_bytes = estimate_entry_bytes(existing.key, value);
+        track(entry_bytes - existing.entry_bytes);
+        existing.entry_bytes = entry_bytes;
         _lru.splice(_lru.begin(), _lru, it->second);
     } else if (cap > 0) {
         // older generations of the same data can never hit again: drop them (and the bytes of their
@@ -1624,6 +1705,8 @@ void RestoreDigestCache::insert(const Key& key, const LogicalDigestResult& value
         _lru.emplace_front();
         _lru.front().key = key;
         _lru.front().value = value;
+        _lru.front().entry_bytes = estimate_entry_bytes(key, value);
+        track(_lru.front().entry_bytes);
         _map[key] = _lru.begin();
         _by_tablet_version[std::make_pair(key.tablet_id, key.version)].push_back(_lru.begin());
         it = _map.find(key);
@@ -1639,11 +1722,16 @@ void RestoreDigestCache::insert(const Key& key, const LogicalDigestResult& value
         _decomposed_lru.push_front(it->second);
         entry.decomposed_pos = _decomposed_lru.begin();
         _decomposed_bytes += bytes;
+        track(bytes);
     }
-    while (!_lru.empty() && static_cast<int64_t>(_lru.size()) > std::max<int64_t>(cap, 0)) {
+    trim(cap, limit);
+}
+
+void RestoreDigestCache::trim(int64_t max_entries, int64_t max_decomposed_bytes) {
+    while (!_lru.empty() && static_cast<int64_t>(_lru.size()) > std::max<int64_t>(max_entries, 0)) {
         erase_entry(std::prev(_lru.end()));
     }
-    enforce_decomposed_limit(limit);
+    enforce_decomposed_limit(max_decomposed_bytes);
 }
 
 void RestoreDigestCache::erase(const Key& key) {
@@ -1669,13 +1757,98 @@ int64_t RestoreDigestCache::decomposed_bytes() const {
     return _decomposed_bytes;
 }
 
+std::pair<int64_t, int64_t> RestoreDigestCache::drop_all() {
+    EntryList dropped;
+    std::pair<int64_t, int64_t> freed;
+    {
+        std::lock_guard lock(_mtx);
+        freed = {static_cast<int64_t>(_lru.size()), _tracked_bytes};
+        dropped.swap(_lru);
+        _decomposed_lru.clear();
+        _decomposed_bytes = 0;
+        _map.clear();
+        _by_tablet_version.clear();
+        track(-_tracked_bytes);
+    }
+    // `dropped` goes here, with the lock released
+    return freed;
+}
+
 void RestoreDigestCache::clear() {
+    drop_all();
+}
+
+void RestoreDigestCache::prune_stale() {
+    COUNTER_SET(_freed_entrys_counter, (int64_t)0);
+    COUNTER_SET(_freed_memory_counter, (int64_t)0);
+}
+
+void RestoreDigestCache::prune_all(bool force) {
+    COUNTER_SET(_freed_entrys_counter, (int64_t)0);
+    COUNTER_SET(_freed_memory_counter, (int64_t)0);
+    const int64_t consumption = tracked_bytes();
+    if (force ? consumption == 0 : consumption <= CACHE_MIN_PRUNE_SIZE) {
+        return;
+    }
+    COUNTER_SET(_cost_timer, (int64_t)0);
+    LOG(INFO) << fmt::format("[MemoryGC] {} prune all start, consumption {}, usage {}",
+                             type_string(_type), consumption, size());
+    std::pair<int64_t, int64_t> freed;
+    {
+        SCOPED_TIMER(_cost_timer);
+        freed = drop_all();
+    }
+    COUNTER_SET(_freed_entrys_counter, freed.first);
+    COUNTER_SET(_freed_memory_counter, freed.second);
+    COUNTER_UPDATE(_prune_all_number_counter, 1);
+    LOG(INFO) << fmt::format(
+            "[MemoryGC] {} prune all {} entries, {} bytes, cost {}, {} times prune, is force: {}",
+            type_string(_type), _freed_entrys_counter->value(), _freed_memory_counter->value(),
+            _cost_timer->value(), _prune_all_number_counter->value(), force);
+}
+
+int64_t RestoreDigestCache::adjust_capacity_weighted(double adjust_weighted) {
+    COUNTER_SET(_freed_entrys_counter, (int64_t)0);
+    COUNTER_SET(_freed_memory_counter, (int64_t)0);
+    COUNTER_SET(_cost_timer, (int64_t)0);
+    int64_t old_capacity = 0;
+    int64_t new_capacity = 0;
+    int64_t old_bytes = 0;
+    int64_t new_bytes = 0;
+    int64_t old_entries = 0;
+    int64_t new_entries = 0;
+    {
+        SCOPED_TIMER(_cost_timer);
+        std::lock_guard lock(_mtx);
+        old_capacity = capacity();
+        old_bytes = _tracked_bytes;
+        old_entries = static_cast<int64_t>(_lru.size());
+        _weight = std::clamp(adjust_weighted, 0.0, 1.0);
+        new_capacity = capacity();
+        trim(new_capacity, decomposed_limit());
+        new_bytes = _tracked_bytes;
+        new_entries = static_cast<int64_t>(_lru.size());
+    }
+    COUNTER_SET(_freed_entrys_counter, old_entries - new_entries);
+    COUNTER_SET(_freed_memory_counter, old_bytes - new_bytes);
+    COUNTER_UPDATE(_adjust_capacity_weighted_number_counter, 1);
+    LOG(INFO) << fmt::format(
+            "[MemoryGC] {} update capacity, old <capacity {}, consumption {}, usage {}>, "
+            "adjust_weighted {}, new <capacity {}, consumption {}, usage {}>, prune {} entries, "
+            "{} bytes, cost {}, {} times prune",
+            type_string(_type), old_capacity, old_bytes, old_entries, adjust_weighted, new_capacity,
+            new_bytes, new_entries, _freed_entrys_counter->value(), _freed_memory_counter->value(),
+            _cost_timer->value(), _adjust_capacity_weighted_number_counter->value());
+    return _freed_entrys_counter->value();
+}
+
+size_t RestoreDigestCache::get_capacity() {
     std::lock_guard lock(_mtx);
-    _decomposed_lru.clear();
-    _decomposed_bytes = 0;
-    _lru.clear();
-    _map.clear();
-    _by_tablet_version.clear();
+    return static_cast<size_t>(std::max<int64_t>(capacity(), 0));
+}
+
+int64_t RestoreDigestCache::reset_initial_capacity(double adjust_weighted) {
+    return 0;
 }
 
 Status compute_tablet_restore_digest_decomposed(StorageEngine& engine, int64_t tablet_id,

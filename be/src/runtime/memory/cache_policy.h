@@ -55,6 +55,7 @@ public:
         QUERY_CACHE = 20,
         TABLET_COLUMN_OBJECT_POOL = 21,
         SCHEMA_CLOUD_DICTIONARY_CACHE = 22,
+        RESTORE_DIGEST_CACHE = 23,
     };
 
     static std::string type_string(CacheType type) {
@@ -103,6 +104,8 @@ public:
             return "TabletColumnObjectPool";
         case CacheType::SCHEMA_CLOUD_DICTIONARY_CACHE:
             return "SchemaCloudDictionaryCache";
+        case CacheType::RESTORE_DIGEST_CACHE:
+            return "RestoreDigestCache";
         default:
             LOG(FATAL) << "not match type of cache policy :" << static_cast<int>(type);
         }
@@ -133,6 +136,7 @@ public:
             {"QueryCache", CacheType::QUERY_CACHE},
             {"TabletColumnObjectPool", CacheType::TABLET_COLUMN_OBJECT_POOL},
             {"SchemaCloudDictionaryCache", CacheType::SCHEMA_CLOUD_DICTIONARY_CACHE},
+            {"RestoreDigestCache", CacheType::RESTORE_DIGEST_CACHE},
     };
 
     static CacheType string_to_type(std::string type) {

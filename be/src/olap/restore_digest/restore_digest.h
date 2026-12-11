@@ -21,8 +21,10 @@
 #include <atomic>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <roaring/roaring.hh>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,9 +36,11 @@
 #include "olap/rowset/rowset_fwd.h"
 #include "olap/tablet_fwd.h"
 #include "olap/tablet_schema.h"
+#include "runtime/memory/cache_policy.h"
 
 namespace doris {
 
+class MemTrackerLimiter;
 class StorageEngine;
 
 // Order-independent logical digest of a tablet at a fixed version (0, V].
@@ -71,8 +75,14 @@ class StorageEngine;
 //     column. Two digests are comparable only if algo_version and schema_sig are equal.
 //
 // Hidden columns: the delete sign is only used to filter rows (MoR, and every model at algo_version
-// 1), the sequence column takes part in the digest, version / commit TSO / skip bitmap / row store
-// columns are excluded.
+// 1), version / commit TSO / skip bitmap / row store columns are excluded.
+//
+// A unique table with a sequence column is not supported, MoW and MoR alike: the version of a row
+// does not decide the merge there, so a row which is not in the digest can still win against a row
+// which is written later. MoW: the rows the delete bitmap marks decide the result of a later write.
+// MoR: the delete sign rows and the overwritten rows decide the result of an appended increment,
+// and a base compaction drops the delete sign rows, so the local base and the base of the backup
+// can differ in them.
 //
 // algo_version = 2 (Unique MoW without a sequence column only, see algo_version_for()): the digest
 // is the set of the physical rows the delete bitmap snapshot at V leaves, delete sign rows included,
@@ -93,9 +103,8 @@ class StorageEngine;
 //     delete-sign rows, minus delete predicates. No merge is needed.
 //   * Unique MoW (algo_version 2): the rows the delete bitmap snapshot at V leaves, delete-sign rows
 //     included. No merge is needed.
-//   * Unique MoR: rows are merged across rowsets by key (highest version wins, sequence column
-//     first when the table has one) by the same BlockReader the checksum task uses, then
-//     delete-sign rows are dropped.
+//   * Unique MoR: rows are merged across rowsets by key (highest version wins) by the same
+//     BlockReader the checksum task uses, then delete-sign rows are dropped.
 struct RestoreDigest {
     // Duplicate and unique MoR (and the default of the structs below).
     static constexpr uint32_t kAlgoVersion = 1;
@@ -205,7 +214,19 @@ struct RestoreDigestDecomposed;
 // The decomposed digests are limited in bytes (config::restore_digest_cache_decomposed_mb, checked at
 // every insert) by a second LRU: when over the limit only the decomposed digest of the least recently
 // used entries is dropped, their whole digests stay.
-class RestoreDigestCache {
+//
+// Memory. The cache lives as long as the process, while the thread which fills it (a RESTORE_DIGEST /
+// snapshot task, with a tracker of its own which is gone with the task) and the one which evicts an
+// entry are unrelated. So the cache is a CachePolicy (registered with the CacheManager, so the memory
+// GC shrinks it through adjust_capacity_weighted and the clear_cache API empties it through
+// prune_all) with a tracker of its own, mem_tracker(), a long-lived one of type CACHE. Everything the
+// cache holds (the entries, and the decomposed digests, both estimated, see estimate_entry_bytes()
+// and estimate_bytes()) is consumed on that tracker when it is stored and released when it is
+// dropped, whatever thread does it: mem_tracker()->consumption() == tracked_bytes() at all times.
+// The memory hook of this branch only counts the Doris Allocator and the explicit consumes, not the
+// std containers and strings which make the entries, so nothing of the cache is billed to the tracker
+// of the thread which fills it: the bytes are counted here, and only here.
+class RestoreDigestCache : public CachePolicy {
 public:
     struct Key {
         int64_t tablet_id = 0;
@@ -245,8 +266,14 @@ public:
     };
 
     // capacity <= 0 means "use config::restore_digest_cache_capacity (checked at every insert)".
-    explicit RestoreDigestCache(int64_t capacity = 0) : _capacity(capacity) {}
+    // The cache registers itself with the CacheManager (which exists once per process, and holds one
+    // cache of a type): there is one in the process, see instance().
+    explicit RestoreDigestCache(int64_t capacity = 0);
+    ~RestoreDigestCache() override;
 
+    // Never destroyed: a CachePolicy unregisters itself from the CacheManager of the ExecEnv when it
+    // is destroyed, which a static destroyed at exit would do after the ExecEnv is gone. Created at
+    // startup (ExecEnv::_init_mem_env), so the clear_cache API finds it before the first digest task.
     static RestoreDigestCache* instance();
 
     // `hit` may be null; when it is not, the decomposed digest of the entry (if any) is returned too and
@@ -280,10 +307,38 @@ public:
     uint64_t decomposed_hits() const { return _decomposed_hits; }
     uint64_t decomposed_misses() const { return _decomposed_misses; }
     void note_decomposed(bool hit) { ++(hit ? _decomposed_hits : _decomposed_misses); }
+    // Drops every entry. The bytes they held are released on mem_tracker().
     void clear();
+
+    // The tracker of everything the cache holds (type CACHE, as long-lived as the cache), and the
+    // bytes consumed on it by the entries and the decomposed digests now.
+    std::shared_ptr<MemTrackerLimiter> mem_tracker() const { return _mem_tracker; }
+    int64_t tracked_bytes() const;
 
     // Approximate memory of a decomposed digest.
     static int64_t estimate_bytes(const RestoreDigestDecomposed& d);
+    // Approximate memory of an entry without its decomposed digest: the entry, its key twice (it is
+    // the key of the hash map too), the nodes of the list and of the maps, and the strings.
+    static int64_t estimate_entry_bytes(const Key& key, const LogicalDigestResult& value);
+
+    // CachePolicy, called by the CacheManager (the memory GC and the clear_cache API).
+    //
+    // The entries do not age (a digest of a given set of rowsets never goes stale, and the cache is
+    // bounded by its capacity and by its decomposed bytes), so there is nothing to sweep.
+    void prune_stale() override;
+    // Drops everything if `force` (the clear_cache API), else only if the cache holds more than
+    // CACHE_MIN_PRUNE_SIZE, like the other caches.
+    void prune_all(bool force) override;
+    // Scales the capacity (the entries and the bytes of the decomposed digests, both as the configs
+    // give them) by `adjust_weighted` (0..1, the memory GC lowers it when the process is short of
+    // memory and brings it back to 1), and evicts the least recently used entries over the new
+    // capacity. The scale stays in force for the inserts which follow. Returns the evicted entries.
+    int64_t adjust_capacity_weighted(double adjust_weighted) override;
+    // The entries the cache may hold now (the capacity scaled by the last adjust_capacity_weighted).
+    size_t get_capacity() override;
+    // The capacity is configured in entries and bytes, it does not depend on the physical memory:
+    // nothing to reset.
+    int64_t reset_initial_capacity(double adjust_weighted) override;
 
 private:
     struct KeyHash {
@@ -304,16 +359,34 @@ private:
         DecomposedGuard guard;
         int64_t decomposed_bytes = 0;
         DecomposedList::iterator decomposed_pos; // valid iff decomposed != null
+        // what the entry (without its decomposed digest) is accounted with, to give back the same
+        int64_t entry_bytes = 0;
     };
 
+    // The entries and the decomposed bytes the cache may hold now: the configs (or the capacity the
+    // cache was made with), scaled by the weight of the last adjust_capacity_weighted. _mtx held.
     int64_t capacity() const;
+    int64_t decomposed_limit() const;
     // all with _mtx held
     void drop_decomposed(EntryList::iterator it);
     void erase_entry(EntryList::iterator it);
     void enforce_decomposed_limit(int64_t limit);
+    // Evicts the least recently used entries over `max_entries`, then the decomposed digests (of the
+    // least recently used ones) over `max_decomposed_bytes`.
+    void trim(int64_t max_entries, int64_t max_decomposed_bytes);
+    // Consumes (or, if negative, releases) the bytes on _mem_tracker, and keeps _tracked_bytes.
+    void track(int64_t delta);
+    // Drops everything: returns the number of entries and the bytes which were tracked. The entries
+    // are destroyed after _mtx is released: the decomposed digests may be large.
+    std::pair<int64_t, int64_t> drop_all();
 
     int64_t _capacity;
+    std::shared_ptr<MemTrackerLimiter> _mem_tracker;
     mutable std::mutex _mtx;
+    // scale of the capacity, set by adjust_capacity_weighted, 1 until then
+    double _weight = 1.0;
+    // the bytes consumed on _mem_tracker, which are all of its consumption
+    int64_t _tracked_bytes = 0;
     EntryList _lru; // front = most recently used
     std::unordered_map<Key, EntryList::iterator, KeyHash> _map;
     // (tablet_id, version) -> the entries of that tablet and version, to find the older generations
@@ -438,6 +511,17 @@ struct RestoreDigestDecomposed {
 // unsupported cases return NotSupported with the reason.
 Status decompose_restore_digest(const RestoreDigestInput& input, int64_t tablet_id,
                                 RestoreDigestDecomposed* out);
+
+// Unique MoW: the delete bitmap with which a scan of `rowset` reads only the rows `read_rows`
+// (segment id -> row ids) of the segments [seg_lo, seg_hi]. A scan skips the rows its delete bitmap
+// marks, so every segment of the range is marked with all the rows it has but those, at version 1
+// (read it at a version >= 1). The rows of a segment bound the marks of it: the segments of the
+// range are opened for their row counts. A segment which has no row to skip (no rows, or all of
+// them are read) has no entry. The bitmap is a scratch one, its get_agg() does not use the delete
+// bitmap aggregation cache. Exposed for the unit tests.
+Status make_read_only_rows_delete_bitmap(const RowsetSharedPtr& rowset,
+                                         const std::map<uint32_t, roaring::Roaring>& read_rows,
+                                         int64_t seg_lo, int64_t seg_hi, DeleteBitmapPtr* bitmap);
 
 // Decomposed digest of tablet `tablet_id` at (0, version].
 Status compute_tablet_restore_digest_decomposed(StorageEngine& engine, int64_t tablet_id,
