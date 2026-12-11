@@ -182,6 +182,10 @@ public final class RestoreReuseJudge {
         // RestoreJob#findReplicaBackendReject), null if every replica is on one that can. Not set for a restore in
         // place: a partition kept there needs nothing of the backends.
         public String replicaBackendReject;
+        // The local partition has an inverted index job (BUILD INDEX, DROP INDEX) that is not done: its tasks change
+        // the index files of the replicas in place, one after the other, see checkIndexChangeJob. Set by the caller
+        // that selects the candidates (RestoreJob#selectReuseCandidates), not by buildReuseInput.
+        public boolean indexChangeJobUnfinished;
         public boolean allowLoad;
         public boolean cloudMode;
         // The first node which does not report the capability that a reuse proved by the digest needs
@@ -396,7 +400,8 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkDigestPresent,
             RestoreReuseJudge::checkSize,
             RestoreReuseJudge::checkReplicas,
-            RestoreReuseJudge::checkReplicaBackends);
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition is not a candidate, null if it is. */
     public static String firstReject(Input in) {
@@ -420,7 +425,8 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkTabletMeta,
             RestoreReuseJudge::checkSize,
             RestoreReuseJudge::checkReplicas,
-            RestoreReuseJudge::checkReplicaBackends);
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition can not be kept by its state token, null if it can. */
     public static String firstRejectByToken(Input in) {
@@ -963,6 +969,29 @@ public final class RestoreReuseJudge {
         return in.replicaBackendReject;
     }
 
+    /** The reason of checkIndexChangeJob, also the one that is counted in the result of the job. */
+    public static final String INDEX_CHANGE_JOB_UNFINISHED = "INDEX_CHANGE_JOB_UNFINISHED";
+
+    // 8. the partition has an inverted index job (BUILD INDEX, DROP INDEX) that is not done: its tasks write or delete
+    // the index files of the replicas in place, one after the other, and a new master sends them again, so the files
+    // may differ between the replicas and still change after the restore, whatever the state token or the digest (of
+    // the data, not of the index files) says. The partition is downloaded, not kept and not appended to. A job does
+    // not taint its partition, see PartitionStateToken. No job is created for the table once the restore holds it
+    // (OlapTable#checkNormalStateForAlter), and a job that is done changes nothing any more.
+    static String checkIndexChangeJob(Input in) {
+        return in.indexChangeJobUnfinished ? INDEX_CHANGE_JOB_UNFINISHED : null;
+    }
+
+    /**
+     * Whether the partition is one of those that have an inverted index job that is not done, as
+     * SchemaChangeHandler#getPartitionIdsOfUnfinishedIndexChangeJobs returns them, by the id of the table. Also asked
+     * when the decisions of a job are fixed (RestoreJob#findChangeOfCandidate), for the jobs as they are then.
+     */
+    public static boolean hasUnfinishedIndexChangeJob(Map<Long, Set<Long>> partitionIdsOfJobs, long tableId,
+            long partitionId) {
+        return partitionIdsOfJobs.getOrDefault(tableId, Collections.emptySet()).contains(partitionId);
+    }
+
     // A tablet without a replica proves nothing, so it counts as unhealthy. Also asked when the decisions of a job are
     // fixed (RestoreJob#findChangeOfCandidate), for the replicas as they are then.
     static String replicasUnhealthyAt(Partition localPartition, long version) {
@@ -1002,7 +1031,8 @@ public final class RestoreReuseJudge {
             RestoreReuseJudge::checkIncrementalSources,
             RestoreReuseJudge::checkSize,
             RestoreReuseJudge::checkReplicasAtLocalVersion,
-            RestoreReuseJudge::checkReplicaBackends);
+            RestoreReuseJudge::checkReplicaBackends,
+            RestoreReuseJudge::checkIndexChangeJob);
 
     /** Returns the reason that the partition is not a candidate of the incremental append, null if it is. */
     public static String firstRejectIncremental(Input in) {

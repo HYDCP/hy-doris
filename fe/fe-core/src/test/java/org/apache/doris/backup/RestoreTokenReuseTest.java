@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.IndexDef.IndexType;
@@ -134,6 +135,8 @@ public class RestoreTokenReuseTest {
     private final Env env = Mockito.mock(Env.class);
     private final InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
     private final EditLog editLog = Mockito.mock(EditLog.class);
+    // tells the inverted index jobs that are not done: none, see unfinishedIndexJobOn
+    private final SchemaChangeHandler schemaChangeHandler = Mockito.mock(SchemaChangeHandler.class);
     private final SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
     private MockedStatic<Env> mockedEnvStatic;
     private MockedStatic<AgentTaskExecutor> mockedExecutor;
@@ -185,6 +188,7 @@ public class RestoreTokenReuseTest {
         mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(schemaChangeHandler);
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
         Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(db);
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
@@ -1492,6 +1496,119 @@ public class RestoreTokenReuseTest {
         Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
                 .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
         // only the staging partition of p2 is protected and loaded from the local source
+        Set<Long> stagingP2 = stagingPartitionIds(job, p2());
+        Assertions.assertEquals(stagingP2, job.getLocalSourceStagingPartitions());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(stagingP2.contains(task.getPartitionId()), task.isRestoreLocalSource());
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // the inverted index jobs of the local partitions
+    // ---------------------------------------------------------------------------------------------
+
+    // The tasks of an inverted index job (BUILD INDEX, DROP INDEX) change the index files of the replicas of its
+    // partition in place, whatever its token says, and the job does not taint the partition. A partition that has a
+    // job which is not done is downloaded, not kept by its token: when it is judged, and again when the decisions are
+    // fixed.
+
+    // the partitions of test_tbl2 that have an inverted index job that is not done, as the schema change handler tells
+    private void unfinishedIndexJobOn(Partition... partitions) {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        for (Partition partition : partitions) {
+            partitionIds.computeIfAbsent(tbl2.getId(), id -> Sets.newHashSet()).add(partition.getId());
+        }
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+    }
+
+    @Test
+    public void testIndexChangeJobIsAConditionOfTheTokenChain() {
+        RestoreReuseJudge.Input in = tokenInput();
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        in.indexChangeJobUnfinished = true;
+        Assertions.assertEquals(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED,
+                RestoreReuseJudge.firstRejectByToken(in));
+        // an earlier condition is the reason of the partition that fails more than one
+        in.backupStateToken = null;
+        Assertions.assertEquals("TOKEN_ABSENT_BACKUP", RestoreReuseJudge.firstRejectByToken(in));
+    }
+
+    // both partitions have the token of the backup, and p1 has a job that is not done: it is not a candidate
+    @Test
+    public void testPartitionWithAnIndexChangeJobIsNotKeptByItsToken() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = toSnapshoting(tokenBackupJobInfo());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getDecisions().size());
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+        // p1 is restored as it is without the reuse
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(p1()), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertEquals(p1().getId(), task.getPartitionId());
+            Assertions.assertFalse(task.isRestoreLocalSource());
+        }
+    }
+
+    // the job of the other partition of the table, and the job of the partition with that id of another table, are
+    // not the job of the partition
+    @Test
+    public void testPartitionIsKeptByItsTokenWhenTheIndexChangeJobsAreOfOtherPartitions() {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        partitionIds.put(tbl2.getId() + 1, Sets.newHashSet(p1().getId(), p2().getId()));
+        partitionIds.put(tbl2.getId(), Sets.newHashSet(p1().getId() + 1000, p2().getId() + 1000));
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+        RestoreJob job = toSnapshoting(tokenBackupJobInfo());
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertTrue(versionInfo(job).isEmpty());
+    }
+
+    // the table is held in the RESTORE state by then, which no job can be created for: this is a guard, asked again as
+    // the replicas are
+    @Test
+    public void testKeepByTokenIsDownloadedWhenAnIndexChangeJobIsNotDoneWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        unfinishedIndexJobOn(p1());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    @Test
+    public void testAtomicPartitionWithAnIndexChangeJobIsNotKeptByItsToken() {
+        Config.enable_restore_atomic_reuse = true;
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getDecisions().size());
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        // only the staging partition of p2 is protected and loaded from the local source
+        Set<Long> stagingP2 = stagingPartitionIds(job, p2());
+        Assertions.assertEquals(stagingP2, job.getLocalSourceStagingPartitions());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(stagingP2.contains(task.getPartitionId()), task.isRestoreLocalSource());
+        }
+    }
+
+    @Test
+    public void testAtomicKeepByTokenIsDownloadedWhenAnIndexChangeJobIsNotDoneWhenTheDecisionsAreFixed() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        unfinishedIndexJobOn(p1());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
         Set<Long> stagingP2 = stagingPartitionIds(job, p2());
         Assertions.assertEquals(stagingP2, job.getLocalSourceStagingPartitions());
         for (SnapshotTask task : snapshotTasks(submitted)) {

@@ -194,6 +194,10 @@ public class IndexChangeJob implements Writable {
         return tableName;
     }
 
+    public long getPartitionId() {
+        return partitionId;
+    }
+
     public String getPartitionName() {
         return partitionName;
     }
@@ -459,30 +463,30 @@ public class IndexChangeJob implements Writable {
     }
 
     /**
-     * The tasks of the job write or delete the inverted index files of the replicas of the partition in place, one
-     * replica after the other, while the version stays the same and the table stays NORMAL, so a backup may run
-     * meanwhile. It may take the files of some replicas as they were and of others as they are, and still carry the
-     * token that named the partition before the job: a cluster that has the same token keeps its own files when the
-     * backup is restored there, which are not the files of the backup. So the partition is tainted when the job is
-     * created, before any task can be sent (they are sent when WAITING_TXN passes to RUNNING, which is not logged,
-     * and a new master sends them again), and a backup that copied the token records none
-     * (BackupJob#omitStateTokenOfTaintedPartitions). The taint stays when the job finishes: the partition has no name
-     * until a restore downloads it, see PartitionStateToken. The caller holds the write lock of the table, on the
-     * master (SchemaChangeHandler#buildOrDeleteTableInvertedIndices, which logs the job next) and on replay.
+     * Whether the tasks of the job may change the inverted index files of the replicas of its partition at or after
+     * the time. They write or delete the files in place, one replica after the other, while the version stays the
+     * same and the table stays NORMAL, so a snapshot taken meanwhile has the files of some replicas as they were and
+     * of others as they are, and the state token of the partition does not name them. That is so while the job is not
+     * done (the tasks are sent when WAITING_TXN passes to RUNNING, which is not logged, and a new master sends them
+     * again), and for a job that ended (finished or cancelled) at or after the time: the tasks of a job that
+     * finished are all done by then. The job does not taint the partition for that, see PartitionStateToken: a backup
+     * that began at the time records no token of the partition (BackupJob#omitStateTokenOfTaintedPartitions) and a
+     * restore does not keep the partition while the job is not done (RestoreReuseJudge#checkIndexChangeJob). The times
+     * are those of the clock of the master that set them, see BackupJob#omitStateTokenOfTaintedPartitions.
+     *
+     * <p>Takes no lock (a caller must not take the lock of the job, which is held while it takes the lock of the
+     * table): a state that is not seen yet is the one of a job that is not done, and the state is set before the end
+     * time (runRunningJob, cancelImpl), so a job that is done without an end time yet ended just now.
      */
-    void onCreated(OlapTable tbl) {
-        // the job is created for a partition of the table, and no drop of it is logged before the job
-        Partition partition = tbl.getPartition(partitionId);
-        Preconditions.checkNotNull(partition, "partition %s of the inverted index job %s", partitionId, jobId);
-        PartitionStateToken.taint(partition);
+    public boolean mayChangeIndexFilesSince(long timeMs) {
+        return !isDone() || finishedTimeMs < 0 || finishedTimeMs >= timeMs;
     }
 
     /**
      * The tasks wrote or deleted the inverted index files of the rowsets of the partition on every replica and the
-     * version stays the same: the state token no longer names the files, see PartitionStateToken. The partition is
-     * tainted when the job is created (onCreated) and an invalidation keeps a taint, so this changes a partition of a
-     * job that was created before that was done. The caller holds the write lock of the table, on the master and on
-     * replay. The partition may have been dropped after the tasks finished; RECOVER PARTITION taints it.
+     * version stays the same: the state token no longer names the files, see PartitionStateToken. The caller holds
+     * the write lock of the table, on the master and on replay. The partition may have been dropped after the tasks
+     * finished; RECOVER PARTITION taints it.
      */
     private void onFinished(OlapTable tbl) {
         Partition partition = tbl.getPartition(partitionId);
@@ -495,10 +499,8 @@ public class IndexChangeJob implements Writable {
      * Tasks that ran changed the inverted index files of the replicas they reached, and the cancel does not undo
      * them: the replicas of the partition may differ, so the partition is tainted, see PartitionStateToken. Tainted
      * in any state: the tasks are sent when WAITING_TXN passes to RUNNING, which is not logged, and a new master
-     * sends the tasks of a job again, so neither a follower nor a new master can tell whether some ran. It is
-     * tainted when the job is created already (onCreated), so this changes a partition of a job that was created
-     * before that was done. The caller holds the write lock of the table, on the master and on replay. The
-     * partition may have been dropped.
+     * sends the tasks of a job again, so neither a follower nor a new master can tell whether some ran. The caller
+     * holds the write lock of the table, on the master and on replay. The partition may have been dropped.
      */
     private void onCancelled(OlapTable tbl) {
         Partition partition = tbl.getPartition(partitionId);
@@ -529,11 +531,10 @@ public class IndexChangeJob implements Writable {
     }
 
     private void replayCreateJob(IndexChangeJob replayedJob) throws MetaNotFoundException {
-        // The tasks are not logged: they are sent again when the job runs on the master. The partition is tainted as
-        // on the master, which taints it before it logs the job.
+        // do nothing, resend inverted index task to be. The state token of the partition is not changed until the job
+        // finishes (invalidated) or is cancelled (tainted), see mayChangeIndexFilesSince.
         this.watershedTxnId = replayedJob.watershedTxnId;
         this.jobState = JobState.WAITING_TXN;
-        changeStateTokenOnReplay(this::onCreated);
         LOG.info("replay waiting_txn inverted index job: {}, table id: {}", jobId, tableId);
     }
 

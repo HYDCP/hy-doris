@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.IndexDef.IndexType;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
@@ -136,6 +137,8 @@ public class RestoreReuseTest {
     private final Env env = Mockito.mock(Env.class);
     private final InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
     private final EditLog editLog = Mockito.mock(EditLog.class);
+    // tells the inverted index jobs that are not done: none, see unfinishedIndexJobOn
+    private final SchemaChangeHandler schemaChangeHandler = Mockito.mock(SchemaChangeHandler.class);
     private final SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
     private MockedStatic<Env> mockedEnvStatic;
     private MockedStatic<AgentTaskExecutor> mockedExecutor;
@@ -192,6 +195,7 @@ public class RestoreReuseTest {
         mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(schemaChangeHandler);
         Mockito.when(env.getClusterId()).thenReturn((int) LOCAL_CLUSTER);
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
         Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(db);
@@ -1095,8 +1099,8 @@ public class RestoreReuseTest {
         Assertions.assertEquals(Lists.newArrayList("a", "b", "c"), RestoreReuseJudge.L0_CHECKS.stream()
                 .map(c -> c.name).collect(Collectors.toList()));
         // the mode, L0, supported, the tablet meta, the digest capability, the digest, the size, the replicas, the
-        // backends of the replicas
-        Assertions.assertEquals(9, RestoreReuseJudge.CONDITIONS.size());
+        // backends of the replicas, the inverted index jobs
+        Assertions.assertEquals(10, RestoreReuseJudge.CONDITIONS.size());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2197,7 +2201,8 @@ public class RestoreReuseTest {
 
     // why the candidate of the partition does not stand when the decisions are fixed, null if it stands
     private String changeOf(RestoreJob job, Partition part) {
-        return Deencapsulation.invoke(job, "findChangeOfCandidate", db, candidateOf(job, part));
+        return Deencapsulation.invoke(job, "findChangeOfCandidate", db, candidateOf(job, part),
+                schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs());
     }
 
     // A tablet without a replica proves nothing, whatever the digests said of the replicas it had.
@@ -6200,5 +6205,217 @@ public class RestoreReuseTest {
             Assertions.assertTrue(PartitionStateToken.isTainted(p1()), state.name());
             Assertions.assertTrue(PartitionStateToken.isTainted(p2()), state.name());
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // the inverted index jobs of the local partitions
+    // ---------------------------------------------------------------------------------------------
+
+    // The tasks of an inverted index job (BUILD INDEX, DROP INDEX) change the index files of the replicas of its
+    // partition in place, one after the other, whatever the digest of the data or the state token says. A partition
+    // that has a job which is not done is downloaded, not kept and not appended to: when it is judged, and again when
+    // the decisions are fixed.
+
+    // the partitions of test_tbl2 that have an inverted index job that is not done, as the schema change handler tells
+    private void unfinishedIndexJobOn(Partition... partitions) {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        for (Partition partition : partitions) {
+            partitionIds.computeIfAbsent(tbl2.getId(), id -> Sets.newHashSet()).add(partition.getId());
+        }
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+    }
+
+    @Test
+    public void testIndexChangeJobIsAConditionOfTheChains() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in.indexChangeJobUnfinished = true;
+        Assertions.assertEquals(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED, RestoreReuseJudge.firstReject(in));
+        // the conditions before it give the reason of a partition that fails more than one
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstReject(in));
+
+        in = incrementalInput(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectIncremental(in));
+        in.indexChangeJobUnfinished = true;
+        Assertions.assertEquals(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED,
+                RestoreReuseJudge.firstRejectIncremental(in));
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstRejectIncremental(in));
+    }
+
+    @Test
+    public void testHasUnfinishedIndexChangeJob() {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 2L));
+        partitionIds.put(1L, Sets.newHashSet(2L, 3L));
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 2L));
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 3L));
+        // another partition of the table, or the partition with that id of another table
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 4L));
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 2L, 2L));
+    }
+
+    @Test
+    public void testPartitionWithAnIndexChangeJobIsDownloaded() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareJob("full");
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1L,
+                (long) result.getRejected().get(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // only p2 is a candidate: the digest of p1 is not asked for
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+        // p1 is restored as it is without the reuse
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(p1()), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertEquals(p1().getId(), task.getPartitionId());
+        }
+    }
+
+    // the job of the other partition of the table, and the job of the partition with that id of another table, are
+    // not the job of the partition
+    @Test
+    public void testPartitionIsKeptWhenTheIndexChangeJobsAreOfOtherPartitions() {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        partitionIds.put(tbl2.getId() + 1, Sets.newHashSet(p1().getId(), p2().getId()));
+        partitionIds.put(tbl2.getId(), Sets.newHashSet(p1().getId() + 1000, p2().getId() + 1000));
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+        RestoreJob job = prepareJob("full");
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertTrue(versionInfo(job).isEmpty());
+    }
+
+    // the job ends after the partition was judged: it was downloaded, as the decision was made
+    @Test
+    public void testPartitionIsStillDownloadedWhenTheIndexChangeJobEndsWhileVerifying() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        unfinishedIndexJobOn();
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(1, job.getReuseResult().getKeptPartitions());
+        Assertions.assertFalse(job.getReuseResult().isKept(tbl2.getId(), p1().getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    // the job is created after the partition was judged: the table is held in the RESTORE state, which no job can be
+    // created for, so this is a guard that is asked again as the replicas are
+    @Test
+    public void testIndexChangeJobWhileVerifyingChangesTheCandidate() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Assertions.assertNull(changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+        unfinishedIndexJobOn(p1());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    @Test
+    public void testPartitionWithAnIndexChangeJobIsNotAppendedTo() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareIncrementalJob("full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // only p2 is a candidate of the append
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getIncrementalPartitions());
+        Assertions.assertNotNull(result.getIncremental(tbl2.getId(), p2().getId()));
+        Assertions.assertNull(result.getIncremental(tbl2.getId(), p1().getId()));
+        // p1 is restored whole: its snapshot is not the empty directory for an increment
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(task.getPartitionId() == p2().getId(), task.isRestoreIncremental());
+        }
+    }
+
+    @Test
+    public void testIncrementalAppendIsDownloadedWhenAnIndexChangeJobIsNotDoneWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareIncrementalJob("full");
+        toVerifying(job);
+        reportPrefix(job, newDigestTasks(), Maps.newHashMap());
+        unfinishedIndexJobOn(p1());
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getIncrementalPartitions());
+        Assertions.assertNotNull(result.getIncremental(tbl2.getId(), p2().getId()));
+        Assertions.assertNull(result.getIncremental(tbl2.getId(), p1().getId()));
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+    }
+
+    @Test
+    public void testAtomicPartitionWithAnIndexChangeJobIsDownloaded() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1L,
+                (long) result.getRejected().get(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        // only the staging partition of p2 is protected and loaded from the local source
+        Partition stagingP2 = staging(job).getPartition(p2().getName());
+        Assertions.assertEquals(Sets.newHashSet(stagingP2.getId()), job.getLocalSourceStagingPartitions());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(task.getPartitionId() == stagingP2.getId(), task.isRestoreLocalSource());
+        }
+    }
+
+    @Test
+    public void testAtomicIndexChangeJobWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        unfinishedIndexJobOn(p1());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
     }
 }

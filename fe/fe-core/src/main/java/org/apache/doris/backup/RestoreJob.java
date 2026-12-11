@@ -3641,6 +3641,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         try {
             RestoreReuseResult result = new RestoreReuseResult();
             List<ReuseCandidate> candidates = Lists.newArrayList();
+            // The partitions that have an inverted index job that is not done, by table, asked once for all the
+            // partitions. The tables are held in the RESTORE state or in an atomic restore by now, for which no job
+            // is created any more (OlapTable#checkNormalStateForAlter), so a job that is done stays done.
+            Map<Long, Set<Long>> indexJobPartitions = env.getSchemaChangeHandler()
+                    .getPartitionIdsOfUnfinishedIndexChangeJobs();
             for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
                 BackupOlapTableInfo tblInfo = tblEntry.getValue();
                 Table localTbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tblEntry.getKey()));
@@ -3674,6 +3679,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                         RestoreReuseJudge.Input in = buildReuseInput(tblEntry.getKey(), tblInfo,
                                 partEntry.getKey(), partEntry.getValue(), localOlapTbl, localPart, level);
                         in.atomicReject = atomicReject;
+                        in.indexChangeJobUnfinished = RestoreReuseJudge.hasUnfinishedIndexChangeJob(
+                                indexJobPartitions, localOlapTbl.getId(), localPart.getId());
                         boolean tokenEqual = RestoreReuseJudge.tokenEqual(in);
                         boolean keptByToken = false;
                         if (Config.restore_reuse_trust_state_token) {
@@ -4196,9 +4203,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     void finishVerifying(Database db) {
         RestoreReuseResult result = reuseResult != null ? reuseResult : new RestoreReuseResult();
         Set<Pair<Long, Long>> kept = Sets.newHashSet();
+        // asked once for all the candidates, as the selection does
+        Map<Long, Set<Long>> indexJobPartitions = env.getSchemaChangeHandler()
+                .getPartitionIdsOfUnfinishedIndexChangeJobs();
         for (ReuseCandidate candidate : reuseCandidates) {
             if (candidate.kept || candidate.incremental) {
-                String changed = findChangeOfCandidate(db, candidate);
+                String changed = findChangeOfCandidate(db, candidate, indexJobPartitions);
                 if (changed != null) {
                     candidate.decide(false, changed);
                 }
@@ -4274,7 +4284,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * (DOWNLOAD_CHANGED, and what changed is logged): the partition is gone, or not at the version it was verified at
      * (a load that is committed and not published yet counts, as it does when an atomic restore replaces the table,
      * see checkAtomicLocalVersions), or a tablet has no replica or a replica is not healthy at the version, or the
-     * state token that keeps the partition (KEPT_STATE_TOKEN) is not the one of the backup any more. Atomic restore:
+     * state token that keeps the partition (KEPT_STATE_TOKEN) is not the one of the backup any more, or an inverted
+     * index job of it is not done (indexJobPartitions, see RestoreReuseJudge#checkIndexChangeJob: the selection asked
+     * already, and no job is created for a table that is held in the RESTORE state or in an atomic restore, so this
+     * is asked again as the replicas are). Atomic restore:
      * the staging replicas are not bound to the replicas of the partition as they were (checkAtomicBinding): the
      * snapshot task of a staging replica reads the local tablet on its backend, which a replica that was deleted,
      * moved or added since the candidates were selected does not leave to it, and its failure would cancel the job.
@@ -4287,9 +4300,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * load is committed into: no replica is added, repaired or moved, and the loss of one leaves the others as they
      * were proved. For what is not asked again of a partition kept by the digest see checkKeptPartitions.
      *
+     * @param indexJobPartitions the partitions that have an inverted index job that is not done, by table
      * @return the reason to download the partition, null if the candidate stands
      */
-    private String findChangeOfCandidate(Database db, ReuseCandidate candidate) {
+    private String findChangeOfCandidate(Database db, ReuseCandidate candidate,
+            Map<Long, Set<Long>> indexJobPartitions) {
         OlapTable tbl = (OlapTable) db.getTableNullable(candidate.tableId);
         if (tbl == null) {
             return RestoreReuseResult.DOWNLOAD_CHANGED;
@@ -4297,7 +4312,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         tbl.readLock();
         try {
             Partition part = tbl.getPartition(candidate.partitionId);
-            String change = part == null ? "the partition is dropped" : findChangeOfPartition(db, tbl, part, candidate);
+            String change = part == null ? "the partition is dropped"
+                    : findChangeOfPartition(db, tbl, part, candidate, indexJobPartitions);
             if (change != null) {
                 LOG.info("restore reuse: partition {}.{} changed since it was judged ({}), download it. job: {}",
                         candidate.tableName, candidate.partitionName, change, jobId);
@@ -4322,7 +4338,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * What of the partition is not as the candidate was judged, see findChangeOfCandidate, null if all is. The caller
      * holds the read lock of the table (the table being replaced, if the restore is atomic).
      */
-    private String findChangeOfPartition(Database db, OlapTable tbl, Partition part, ReuseCandidate candidate) {
+    private String findChangeOfPartition(Database db, OlapTable tbl, Partition part, ReuseCandidate candidate,
+            Map<Long, Set<Long>> indexJobPartitions) {
         long version = candidate.digestVersion;
         if (part.getVisibleVersion() != version || part.getNextVersion() != version + 1) {
             return "it is at version " + part.getVisibleVersion() + " (next version " + part.getNextVersion()
@@ -4330,6 +4347,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
         if (RestoreReuseJudge.replicasUnhealthyAt(part, version) != null) {
             return "a tablet has no replica, or a replica is not healthy at version " + version;
+        }
+        if (RestoreReuseJudge.hasUnfinishedIndexChangeJob(indexJobPartitions, tbl.getId(), part.getId())) {
+            return "an inverted index job of it is not done";
         }
         if (candidate.kept && RestoreReuseResult.KEPT_STATE_TOKEN.equals(candidate.reason)
                 && !hasStateToken(part, candidate.backupPartition.stateToken)) {
