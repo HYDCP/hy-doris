@@ -56,6 +56,7 @@
 #include "io/fs/local_file_system.h"
 #include "olap/data_dir.h"
 #include "olap/delete_handler.h"
+#include "olap/lru_cache.h"
 #include "olap/merger.h"
 #include "olap/olap_common.h"
 #include "olap/options.h"
@@ -3120,6 +3121,18 @@ std::atomic<int64_t> g_prefix_bitmap_tablet_id {5000000};
 int64_t next_bitmap_tablet_id() {
     return g_prefix_bitmap_tablet_id.fetch_add(1);
 }
+// The entries of the delete bitmap aggregation cache of a tablet id below zero, the ids the scratch
+// bitmaps of the digest scans get (the tablets of the tests have ids above zero).
+size_t scratch_agg_cache_entries() {
+    size_t entries = 0;
+    DeleteBitmapAggCache::instance()->for_each_entry([&](const LRUHandle* handle) {
+        const std::string key = handle->key().to_string();
+        int64_t tablet_id = 0;
+        std::memcpy(&tablet_id, key.data(), sizeof(tablet_id));
+        entries += tablet_id < 0 ? 1 : 0;
+    });
+    return entries;
+}
 constexpr int64_t kPrefixTabletId = 777;
 constexpr int64_t kNever = INT64_MAX;
 
@@ -3702,6 +3715,134 @@ TEST_F(RestoreDigestPrefixTest, MergeOnWriteStaysComposableAfterCompaction) {
             }
         }
     }
+}
+
+// ---- the bitmap which makes a scan read only the rows which die at one version
+
+// A scan skips the rows its delete bitmap marks, so the bitmap which makes it read only some rows
+// marks all the other rows: the ones the segment has, not the ones the whole rowset has.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapIsBoundedBySegmentRows) {
+    auto schema = make_schema(UNIQUE_KEYS, mow_cols());
+    // 10 rows, 3 to a segment: segments of 3, 3, 3 and 1 rows
+    std::vector<Row> rows;
+    for (int k = 0; k < 10; ++k) {
+        rows.push_back(mow_row({k, k, 2, 0}));
+    }
+    auto rs = write_rowset(schema, rows, 2, 3, false);
+    ASSERT_EQ(4, rs->num_segments());
+    ASSERT_EQ(10, rs->num_rows());
+
+    std::map<uint32_t, roaring::Roaring> read_rows;
+    read_rows[1].add(0);
+    read_rows[1].add(2);
+    read_rows[3].add(0); // the only row of the last segment
+    DeleteBitmapPtr bitmap;
+    ASSERT_TRUE(make_read_only_rows_delete_bitmap(rs, read_rows, 1, 3, &bitmap).ok());
+    const RowsetId& id = rs->rowset_id();
+    // a segment out of the range is not marked
+    EXPECT_EQ(nullptr, bitmap->get({id, 0, 1}));
+    // rows 0 and 2 are read, row 1 is skipped
+    const roaring::Roaring* seg1 = bitmap->get({id, 1, 1});
+    ASSERT_NE(nullptr, seg1);
+    EXPECT_EQ(1U, seg1->cardinality());
+    EXPECT_TRUE(seg1->contains(1));
+    // in the range and no row of it to read: its 3 rows are skipped, and not one more
+    const roaring::Roaring* seg2 = bitmap->get({id, 2, 1});
+    ASSERT_NE(nullptr, seg2);
+    EXPECT_EQ(3U, seg2->cardinality());
+    EXPECT_FALSE(seg2->contains(3));
+    // its only row is read: nothing to skip
+    EXPECT_EQ(nullptr, bitmap->get({id, 3, 1}));
+}
+
+// What is left of the marks of a segment is all its rows but a few: the bitmap has to be as small
+// as the few rows are, not 8 KB for every 64K rows.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapIsCompact) {
+    auto schema = make_schema(UNIQUE_KEYS, mow_cols());
+    // one segment of two containers of the bitmap, both keep more than 4096 ids
+    std::vector<Row> rows;
+    for (int k = 0; k < 70000; ++k) {
+        rows.push_back(mow_row({k, k % 1000, 2, 0}));
+    }
+    auto rs = write_rowset(schema, rows, 2, 70000, false);
+    ASSERT_EQ(1, rs->num_segments());
+
+    std::map<uint32_t, roaring::Roaring> read_rows;
+    for (uint32_t row : {5U, 40000U, 69999U}) {
+        read_rows[0].add(row);
+    }
+    DeleteBitmapPtr bitmap;
+    ASSERT_TRUE(make_read_only_rows_delete_bitmap(rs, read_rows, 0, 0, &bitmap).ok());
+    const roaring::Roaring* marks = bitmap->get({rs->rowset_id(), 0, 1});
+    ASSERT_NE(nullptr, marks);
+    EXPECT_EQ(69997U, marks->cardinality());
+    for (uint32_t row : {5U, 40000U, 69999U}) {
+        EXPECT_FALSE(marks->contains(row));
+    }
+    for (uint32_t row : {0U, 4U, 6U, 39999U, 40001U, 69998U}) {
+        EXPECT_TRUE(marks->contains(row));
+    }
+    EXPECT_FALSE(marks->contains(70000));
+    // run containers: tens of bytes, where a range minus 3 rows kept as it comes is 16 KB
+    EXPECT_LT(marks->getSizeInBytes(), 1024U);
+}
+
+// The bitmap only decides which rows a scan reads. Bounded by the rows of the segments or by the
+// rows of the whole rowset (as it was), it makes the scan read the same rows: the same digest.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsBitmapScansLikeTheRowsetWideOne) {
+    for (unsigned seed : {71U, 72U, 73U, 74U}) {
+        auto c = make_mow_chain(seed, 8);
+        for (const auto& b : c.batches) {
+            if (b.rs->num_rows() == 0) {
+                continue;
+            }
+            // every other row of the rowset is read
+            std::map<uint32_t, roaring::Roaring> read_rows;
+            uint64_t read = 0;
+            for (size_t i = 0; i < b.rows.size(); i += 2) {
+                read_rows[static_cast<uint32_t>(b.loc[i].first)].add(
+                        static_cast<uint32_t>(b.loc[i].second));
+                ++read;
+            }
+            const int64_t last = b.rs->num_segments() - 1;
+            DeleteBitmapPtr bounded;
+            ASSERT_TRUE(make_read_only_rows_delete_bitmap(b.rs, read_rows, 0, last, &bounded).ok());
+            auto rowset_wide = std::make_shared<DeleteBitmap>(next_bitmap_tablet_id());
+            for (int64_t seg = 0; seg <= last; ++seg) {
+                roaring::Roaring marks;
+                marks.addRange(0, static_cast<uint64_t>(b.rs->num_rows()));
+                if (auto it = read_rows.find(static_cast<uint32_t>(seg)); it != read_rows.end()) {
+                    marks -= it->second;
+                }
+                rowset_wide->set({b.rs->rowset_id(), static_cast<uint32_t>(seg), 1}, marks);
+            }
+            const std::string what =
+                    "seed " + std::to_string(seed) + " version " + std::to_string(b.version);
+            RestoreDigest narrow =
+                    digest_of(c.schema, {b.rs}, UNIQUE_KEYS, true, bounded, b.version);
+            RestoreDigest wide =
+                    digest_of(c.schema, {b.rs}, UNIQUE_KEYS, true, rowset_wide, b.version);
+            EXPECT_EQ(read, narrow.rows) << what;
+            EXPECT_TRUE(same_digest(wide, narrow)) << what;
+        }
+    }
+}
+
+// The bitmaps of the scans which read only the rows which die at one version are thrown away with
+// the scan: none of their entries may stay in the delete bitmap aggregation cache, where they would
+// take the room of the bitmaps of the tablets which are read.
+TEST_F(RestoreDigestPrefixTest, ReadOnlyRowsScansLeaveNothingInTheAggCache) {
+    const size_t before = scratch_agg_cache_entries();
+    for (unsigned seed : {31U, 32U, 33U, 34U}) {
+        auto c = make_mow_chain(seed, 12);
+        auto chain = c.chain();
+        auto dec = decompose(c.schema, chain, UNIQUE_KEYS, true, c.bitmap, 2);
+        // the rows which die at a version were scanned
+        ASSERT_FALSE(dec.marks.empty()) << "seed " << seed;
+        expect_compose_equals_direct(c.schema, chain, UNIQUE_KEYS, true, c.bitmap, dec,
+                                     "seed " + std::to_string(seed));
+    }
+    EXPECT_EQ(before, scratch_agg_cache_entries());
 }
 
 // A DELETE condition among the rowsets ends the support of the tablet, for the whole chain and for

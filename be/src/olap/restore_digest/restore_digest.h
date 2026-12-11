@@ -21,8 +21,10 @@
 #include <atomic>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <roaring/roaring.hh>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -504,6 +506,17 @@ struct RestoreDigestDecomposed {
 // unsupported cases return NotSupported with the reason.
 Status decompose_restore_digest(const RestoreDigestInput& input, int64_t tablet_id,
                                 RestoreDigestDecomposed* out);
+
+// Unique MoW: the delete bitmap with which a scan of `rowset` reads only the rows `read_rows`
+// (segment id -> row ids) of the segments [seg_lo, seg_hi]. A scan skips the rows its delete bitmap
+// marks, so every segment of the range is marked with all the rows it has but those, at version 1
+// (read it at a version >= 1). The rows of a segment bound the marks of it: the segments of the
+// range are opened for their row counts. A segment which has no row to skip (no rows, or all of
+// them are read) has no entry. The bitmap is a scratch one, its get_agg() does not use the delete
+// bitmap aggregation cache. Exposed for the unit tests.
+Status make_read_only_rows_delete_bitmap(const RowsetSharedPtr& rowset,
+                                         const std::map<uint32_t, roaring::Roaring>& read_rows,
+                                         int64_t seg_lo, int64_t seg_hi, DeleteBitmapPtr* bitmap);
 
 // Decomposed digest of tablet `tablet_id` at (0, version].
 Status compute_tablet_restore_digest_decomposed(StorageEngine& engine, int64_t tablet_id,

@@ -44,6 +44,7 @@
 #include "common/status.h"
 #include "olap/delete_handler.h"
 #include "olap/olap_common.h"
+#include "olap/rowset/beta_rowset.h"
 #include "olap/rowset/rowset.h"
 #include "olap/rowset/rowset_reader.h"
 #include "olap/rowset/rowset_reader_context.h"
@@ -991,8 +992,6 @@ namespace {
 using restore_digest_detail::ScanView;
 
 // The part of a decomposed digest which is a scan: a part of one rowset seen at a version.
-int64_t next_scratch_bitmap_tablet_id();
-
 struct PrefixScanJob {
     size_t rowset_idx = 0;
     ScanView view;
@@ -1007,24 +1006,6 @@ struct PrefixScanJob {
     int64_t dying_seg_lo = 0;
     int64_t dying_seg_hi = 0;
 };
-
-// The scan skips the rows of its delete bitmap, so the bitmap to read only `job.dying` is the
-// complement of it. A segment has at most as many rows as its rowset, which bounds the complement.
-DeleteBitmapPtr make_dying_only_bitmap(const PrefixScanJob& job, const RowsetSharedPtr& rowset) {
-    constexpr uint64_t kMaxSegmentRows = 0xFFFFFFF0ULL;
-    const uint64_t upper = std::min<uint64_t>(kMaxSegmentRows, rowset->num_rows());
-    auto bitmap = std::make_shared<DeleteBitmap>(next_scratch_bitmap_tablet_id());
-    for (int64_t seg = job.dying_seg_lo; seg <= job.dying_seg_hi; ++seg) {
-        roaring::Roaring complement;
-        complement.addRange(0, upper);
-        auto it = job.dying.find(static_cast<uint32_t>(seg));
-        if (it != job.dying.end()) {
-            complement -= it->second;
-        }
-        bitmap->set({rowset->rowset_id(), static_cast<uint32_t>(seg), 1}, complement);
-    }
-    return bitmap;
-}
 
 void add_buckets(DigestBuckets* dst, const DigestBuckets& src) {
     for (size_t i = 0; i < dst->size(); ++i) {
@@ -1061,13 +1042,43 @@ std::vector<std::pair<int64_t, int64_t>> segment_runs(int64_t num_segments, int 
 
 // The scans which read a subset of the rows through a bitmap of their own have to stay out of the
 // delete bitmap aggregation cache entries of the real tablet, whose key is (tablet id, rowset,
-// segment, version). Every such bitmap gets a tablet id of its own.
+// segment, version). Every such bitmap gets a tablet id of its own, and does not use the cache
+// at all (DeleteBitmap::disable_agg_cache), so nothing of it can be taken for an entry of the
+// tablet, and none takes the room of one.
 int64_t next_scratch_bitmap_tablet_id() {
     static std::atomic<int64_t> next {-1};
     return next.fetch_sub(1);
 }
 
 } // namespace
+
+Status make_read_only_rows_delete_bitmap(const RowsetSharedPtr& rowset,
+                                         const std::map<uint32_t, roaring::Roaring>& read_rows,
+                                         int64_t seg_lo, int64_t seg_hi, DeleteBitmapPtr* bitmap) {
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    RETURN_IF_ERROR(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(seg_lo, seg_hi + 1,
+                                                                                &segments));
+    auto scratch = std::make_shared<DeleteBitmap>(next_scratch_bitmap_tablet_id());
+    scratch->disable_agg_cache();
+    for (int64_t seg = seg_lo; seg <= seg_hi; ++seg) {
+        // all the rows of the segment but the ones to read
+        roaring::Roaring skipped;
+        skipped.addRange(0, segments[static_cast<size_t>(seg - seg_lo)]->num_rows());
+        if (auto it = read_rows.find(static_cast<uint32_t>(seg)); it != read_rows.end()) {
+            skipped -= it->second;
+        }
+        if (skipped.isEmpty()) {
+            continue;
+        }
+        // The range alone is a few run containers, but what is taken out of it turns every
+        // container it touches which keeps more than 4096 ids into an 8 KB bitmap one: run-length
+        // encode it again, the bitmap is held until the scan is done.
+        skipped.runOptimize();
+        scratch->set({rowset->rowset_id(), static_cast<uint32_t>(seg), 1}, skipped);
+    }
+    *bitmap = std::move(scratch);
+    return Status::OK();
+}
 
 namespace {
 
@@ -1337,8 +1348,9 @@ Status decompose_restore_digest(const RestoreDigestInput& input, int64_t tablet_
                     RestoreDigest part;
                     ScanView view = job.view;
                     if (job.read_only_dying) {
-                        view.delete_bitmap =
-                                make_dying_only_bitmap(job, input.rowsets[job.rowset_idx]);
+                        RETURN_IF_ERROR(make_read_only_rows_delete_bitmap(
+                                input.rowsets[job.rowset_idx], job.dying, job.dying_seg_lo,
+                                job.dying_seg_hi, &view.delete_bitmap));
                     }
                     RETURN_IF_ERROR(run_scan(input.rowsets[job.rowset_idx], input.schema,
                                              input.batch_size, input.enable_mow, plan, view,
