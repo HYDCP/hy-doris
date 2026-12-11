@@ -3971,8 +3971,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 source.setRootIsManifest(true);
             }
             if (isFromLocalSnapshot()) {
-                TRemoteTabletSnapshot remote = buildRemoteTabletSnapshot(backupTablet.id, candidate.backupTableId,
-                        candidate.backupPartition.id, backupIdx.id);
+                TRemoteTabletSnapshot remote = buildRemoteTabletSnapshot(backupTablet.id,
+                        candidate.backupPartition.id, backupIdx);
                 if (remote == null) {
                     return null;
                 }
@@ -4006,14 +4006,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     /**
      * The remote tablet snapshot of a tablet of a backup kept on a backend (the fields of the local side are not
-     * set), null if the job info does not tell where it is.
+     * set), null if the job info does not tell where it is. The caller has the index of the backup, which has the
+     * schema hash: it is not looked up in the job info (a scan of all its tables and partitions) for each replica.
      */
-    private TRemoteTabletSnapshot buildRemoteTabletSnapshot(long remoteTabletId, long remoteTblId,
-            long remotePartId, long remoteIdxId) {
+    private TRemoteTabletSnapshot buildRemoteTabletSnapshot(long remoteTabletId, long remotePartId,
+            BackupIndexInfo remoteIdx) {
         Long remoteBeId = jobInfo.getBeId(remoteTabletId);
         String remoteSnapshotPath = jobInfo.getTabletSnapshotPath(remoteTabletId);
-        Long schemaHash = jobInfo.getSchemaHash(remoteTblId, remotePartId, remoteIdxId);
-        if (remoteBeId == null || remoteSnapshotPath == null || schemaHash == null) {
+        if (remoteBeId == null || remoteSnapshotPath == null) {
             return null;
         }
         TNetworkAddress remoteBeAddr = jobInfo.getBeAddr(remoteBeId);
@@ -4024,9 +4024,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         remote.setRemoteTabletId(remoteTabletId);
         remote.setRemoteBeId(remoteBeId);
         remote.setRemoteBeAddr(remoteBeAddr);
-        remote.setRemoteSnapshotPath(String.format("%s/%d/%d", remoteSnapshotPath, remoteTabletId, schemaHash));
+        remote.setRemoteSnapshotPath(String.format("%s/%d/%d", remoteSnapshotPath, remoteTabletId,
+                remoteIdx.schemaHash));
         remote.setRemoteToken(jobInfo.getToken());
-        String manifestRoot = getExpectedManifestRoot(remotePartId, remoteIdxId, remoteTabletId);
+        String manifestRoot = getExpectedManifestRoot(remotePartId, remoteIdx.id, remoteTabletId);
         if (manifestRoot != null) {
             remote.setManifestRoot(manifestRoot);
         }

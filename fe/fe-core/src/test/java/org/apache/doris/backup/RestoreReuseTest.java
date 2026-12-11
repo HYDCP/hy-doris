@@ -2692,6 +2692,32 @@ public class RestoreReuseTest {
     }
 
     @Test
+    public void testRemoteSnapshotOfThePrefixSourceHasTheSchemaHashOfTheBackupIndex() throws Exception {
+        // the path of the snapshot of a tablet of the backup, on the backend that keeps it, has the schema hash of the
+        // index of the backup, whatever the local one is
+        Config.enable_restore_incremental_append = true;
+        BackupJobInfo info = incrementalJobInfo();
+        for (BackupOlapTableInfo tblInfo : info.backupOlapTableObjects.values()) {
+            for (BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
+                for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                    idxInfo.schemaHash = 424242;
+                }
+            }
+        }
+        RestoreJob job = newJob(info, "full");
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        Assertions.assertEquals(replicasOf(p1()) + replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertNotEquals(424242, task.getSchemaHash());
+            Assertions.assertEquals(String.format("/snapshot/ss/%d/424242", task.getTabletId()),
+                    task.getPrefixSource().getRemoteTabletSnapshot().getRemoteSnapshotPath());
+        }
+    }
+
+    @Test
     public void testIncrementalFlowToCommit() throws Exception {
         RestoreJob job = prepareIncrementalJob("full");
         toVerifying(job);
