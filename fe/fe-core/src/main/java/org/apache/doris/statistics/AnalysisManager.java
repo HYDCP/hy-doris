@@ -150,6 +150,7 @@ public class AnalysisManager implements Writable {
         }
 
         void checkCurrent() {
+            // A DROP of any column or partition invalidates the captured baseline for the whole table.
             if (dropGeneration != lock.dropGeneration) {
                 throw new IllegalStateException("Statistics were dropped during ANALYZE. Retry the analysis.");
             }
@@ -816,7 +817,7 @@ public class AnalysisManager implements Writable {
     }
 
     private void dropStatisticsOnMaster(long catalogId, long dbId, long tableId, Set<String> columns,
-            PartitionNames partitionNames, boolean async) throws DdlException {
+            PartitionNames partitionNames, boolean backgroundCleanup) throws DdlException {
         Set<String> partitions = partitionNames == null || partitionNames.isStar()
                 || partitionNames.getPartitionNames() == null
                 ? null : new HashSet<>(partitionNames.getPartitionNames());
@@ -827,13 +828,13 @@ public class AnalysisManager implements Writable {
         try {
             // A failed or interrupted DROP may leave stored rows even if the table metadata is absent.
             result = StatisticsRepository.dropStatistics(catalogId, dbId, tableId, columns, partitions);
-            if (result.tableStatsDeleted() || result.partitionStatsDeleted()) {
+            if (result.anyDeleteSucceeded()) {
                 try {
-                    // Clear metadata only after both deletes succeed. For partial success, invalidate the
-                    // requested scope so both new and old FEs can reload any surviving partition statistics.
+                    // Invalidate the requested scope after any successful delete. Background DDL cleanup keeps
+                    // TableStatsMeta and its update counters; an explicit whole-table DROP removes it on success.
                     invalidateLocalStats(catalogId, dbId, tableId, columns, findTableStatsStatus(tableId),
                             partitionNames);
-                    if (!async && columns == null && partitions == null && result.failure() == null) {
+                    if (!backgroundCleanup && columns == null && partitions == null && result.failure() == null) {
                         removeTableStats(tableId);
                     }
                     TableStatsMeta tableStats = findTableStatsStatus(tableId);
@@ -851,7 +852,7 @@ public class AnalysisManager implements Writable {
         } finally {
             publishLock.unlock();
             if (followerUpdate != null) {
-                if (async) {
+                if (backgroundCleanup) {
                     followerUpdate.dispatch();
                 } else {
                     followerUpdate.run();
@@ -878,17 +879,15 @@ public class AnalysisManager implements Writable {
         private final long catalogId;
         private final long dbId;
         private final long tableId;
-        private final Set<String> columns;
         private final TableStatsMeta tableStats;
         private final PartitionNames partitionNames;
         private final boolean isMaster;
 
-        public DropStatsTask(long catalogId, long dbId, long tableId, Set<String> columns,
+        public DropStatsTask(long catalogId, long dbId, long tableId,
                              TableStatsMeta tableStats, PartitionNames partitionNames, boolean isMaster) {
             this.catalogId = catalogId;
             this.dbId = dbId;
             this.tableId = tableId;
-            this.columns = columns;
             this.tableStats = tableStats;
             this.partitionNames = partitionNames;
             this.isMaster = isMaster;
@@ -898,12 +897,12 @@ public class AnalysisManager implements Writable {
         public void run() {
             try {
                 if (isMaster) {
-                    dropStatisticsOnMaster(catalogId, dbId, tableId, columns, partitionNames, true);
+                    dropStatisticsOnMaster(catalogId, dbId, tableId, null, partitionNames, true);
                 } else {
                     Lock publishLock = getStatisticsPublishLock(tableId);
                     publishLock.lock();
                     try {
-                        invalidateLocalStats(catalogId, dbId, tableId, columns, tableStats, partitionNames);
+                        invalidateLocalStats(catalogId, dbId, tableId, null, tableStats, partitionNames);
                     } finally {
                         publishLock.unlock();
                     }
@@ -918,7 +917,7 @@ public class AnalysisManager implements Writable {
     public void submitAsyncDropStatsTask(long catalogId, long dbId, long tableId,
             PartitionNames partitionNames, boolean isMaster) {
         try {
-            dropStatsExecutors.submit(new DropStatsTask(catalogId, dbId, tableId, null,
+            dropStatsExecutors.submit(new DropStatsTask(catalogId, dbId, tableId,
                     findTableStatsStatus(tableId), partitionNames, isMaster));
         } catch (Throwable t) {
             LOG.warn("Failed to submit async drop stats for table {}.{}.{}, reason: {}",

@@ -217,22 +217,16 @@ public class StatisticsRepository {
     }
 
     static final class DropStatisticsResult {
-        private final boolean tableStatsDeleted;
-        private final boolean partitionStatsDeleted;
+        private final boolean anyDeleteSucceeded;
         private final DdlException failure;
 
-        DropStatisticsResult(boolean tableStatsDeleted, boolean partitionStatsDeleted, DdlException failure) {
-            this.tableStatsDeleted = tableStatsDeleted;
-            this.partitionStatsDeleted = partitionStatsDeleted;
+        DropStatisticsResult(boolean anyDeleteSucceeded, DdlException failure) {
+            this.anyDeleteSucceeded = anyDeleteSucceeded;
             this.failure = failure;
         }
 
-        boolean tableStatsDeleted() {
-            return tableStatsDeleted;
-        }
-
-        boolean partitionStatsDeleted() {
-            return partitionStatsDeleted;
+        boolean anyDeleteSucceeded() {
+            return anyDeleteSucceeded;
         }
 
         DdlException failure() {
@@ -278,17 +272,17 @@ public class StatisticsRepository {
         params.put("columnCondition", columnCondition);
         params.put("partitionCondition", partitionCondition);
         StringSubstitutor substitutor = new StringSubstitutor(params);
-        boolean tableStatsDeleted = false;
+        boolean anyDeleteSucceeded = false;
         try {
             if (partNames == null) {
                 StatisticsUtil.execUpdate(substitutor.replace(DELETE_TABLE_STATISTICS_BY_COLUMN_TEMPLATE));
-                tableStatsDeleted = true;
+                anyDeleteSucceeded = true;
             }
             StatisticsUtil.execUpdate(substitutor.replace(DELETE_PARTITION_STATISTICS_TEMPLATE));
-            return new DropStatisticsResult(tableStatsDeleted, true, null);
+            return new DropStatisticsResult(true, null);
         } catch (Exception e) {
             // The first statement can have completed even if the second one fails.
-            return new DropStatisticsResult(tableStatsDeleted, false, new DdlException(e.getMessage(), e));
+            return new DropStatisticsResult(anyDeleteSucceeded, new DdlException(e.getMessage(), e));
         }
     }
 
