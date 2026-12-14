@@ -361,6 +361,19 @@ public class AnalysisInfo implements Writable {
         return analysisInfo;
     }
 
+    // Column tasks share the job's column and partition sets until scanning and publication are done.
+    void clearAnalysisInputs() {
+        if (jobColumns != null) {
+            jobColumns.clear();
+        }
+        if (partitionNames != null) {
+            partitionNames.clear();
+        }
+        partitionUpdateRows.clear();
+        sampleRepairSources = null;
+        sampleRepairUnchangedColumns = null;
+    }
+
     public void markStartTime(long startTime) {
         this.startTime = startTime;
     }

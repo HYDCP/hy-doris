@@ -571,8 +571,9 @@ public class AnalysisManager implements Writable {
         Set<Pair<String, String>> jobColumns = jobInfo.jobColumns;
         TableIf table = jobInfo.getTable();
         for (Pair<String, String> pair : jobColumns) {
-            AnalysisInfoBuilder colTaskInfoBuilder = new AnalysisInfoBuilder(jobInfo);
-            colTaskInfoBuilder.setAnalysisType(AnalysisType.FUNDAMENTALS);
+            // Only the job needs the partition baseline and the list of all task IDs.
+            AnalysisInfoBuilder colTaskInfoBuilder = new AnalysisInfoBuilder(jobInfo)
+                    .setPartitionUpdateRows(null).setTaskIds(null).setAnalysisType(AnalysisType.FUNDAMENTALS);
             long taskId = Env.getCurrentEnv().getNextId();
             long indexId = -1;
             if (table instanceof OlapTable) {
@@ -658,14 +659,13 @@ public class AnalysisManager implements Writable {
             if (hasFailure) {
                 job.markFailed();
             } else {
-                job.markFinished();
                 try {
-                    updateTableStats(job);
+                    finishAnalysisJob(job);
                 } catch (Throwable e) {
+                    // The column batches are committed, but the job did not publish its table metadata.
+                    job.message = "Failed to publish table statistics: " + Util.getRootCauseMessage(e);
+                    job.markFailed();
                     LOG.warn("Failed to update table statistics in job {}", job.jobId, e);
-                } finally {
-                    job.sampleRepairSources = null;
-                    job.sampleRepairUnchangedColumns = null;
                 }
             }
             if (analysisJobInfoMap.get(job.jobId) == job) {
@@ -679,6 +679,12 @@ public class AnalysisManager implements Writable {
         return state == AnalysisState.FINISHED || state == AnalysisState.FAILED;
     }
 
+    private void finishAnalysisJob(AnalysisInfo job) {
+        updateTableStats(job);
+        job.clearAnalysisInputs();
+        job.markFinished();
+    }
+
     @VisibleForTesting
     public void updateTableStats(AnalysisInfo jobInfo) {
         TableIf tbl = StatisticsUtil.findTable(jobInfo.catalogId, jobInfo.dbId, jobInfo.tblId);
@@ -689,16 +695,6 @@ public class AnalysisManager implements Writable {
             tableStats.update(jobInfo, tbl);
             logCreateTableStats(tableStats);
         }
-        if (jobInfo.jobColumns != null) {
-            jobInfo.jobColumns.clear();
-        }
-        if (jobInfo.partitionNames != null) {
-            jobInfo.partitionNames.clear();
-        }
-        if (jobInfo.partitionUpdateRows != null) {
-            jobInfo.partitionUpdateRows.clear();
-        }
-        jobInfo.sampleRepairUnchangedColumns = null;
     }
 
     @VisibleForTesting
@@ -1308,11 +1304,8 @@ public class AnalysisManager implements Writable {
         }
 
         private void publish(AnalysisJob job) throws InterruptedException {
-            boolean published = job.statisticsPublication.publish(() -> cancelled, () -> {
-                AnalysisInfo jobInfo = job.getJobInfo();
-                jobInfo.state = AnalysisState.FINISHED;
-                updateTableStats(jobInfo);
-            });
+            boolean published = job.statisticsPublication.publish(() -> cancelled,
+                    () -> finishAnalysisJob(job.getJobInfo()));
             if (!published) {
                 checkCancelled();
             }

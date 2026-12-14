@@ -115,6 +115,7 @@ public class AnalysisTaskExecutorTest extends TestWithFeService {
             }
         };
         AnalysisJob job = createJob(reader, failing);
+        job.getJobInfo().partitionUpdateRows.put(1L, 17L);
         job.analysisManager = Mockito.mock(AnalysisManager.class);
         AnalysisTaskExecutor executor = new AnalysisTaskExecutor(2);
         Future<?> first = executor.submitTask(reader);
@@ -124,11 +125,13 @@ public class AnalysisTaskExecutorTest extends TestWithFeService {
             Assertions.assertTrue(job.killed);
             Assertions.assertTrue(reader.killed);
             Assertions.assertEquals(Collections.singleton("p1"), reader.info.partitionNames);
+            Assertions.assertEquals(Collections.singletonMap(1L, 17L), job.getJobInfo().partitionUpdateRows);
         } finally {
             resume.countDown();
             first.get(10, TimeUnit.SECONDS);
         }
         Assertions.assertTrue(reader.info.partitionNames.isEmpty());
+        Assertions.assertTrue(job.getJobInfo().partitionUpdateRows.isEmpty());
         for (OlapAnalysisTask task : Arrays.asList(reader, failing)) {
             Mockito.verify(job.analysisManager).updateTaskStatus(Mockito.same(task.info),
                     Mockito.eq(AnalysisState.FAILED), Mockito.contains("scan failed"), Mockito.anyLong());

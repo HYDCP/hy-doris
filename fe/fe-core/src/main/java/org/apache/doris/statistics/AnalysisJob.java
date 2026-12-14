@@ -476,25 +476,17 @@ public class AnalysisJob {
     }
 
     void clearTaskMetadata() {
-        List<BaseAnalysisTask> tasks;
         synchronized (taskStateLock) {
             if (activeWorkers != 0) {
                 cleanupPending = true;
                 return;
             }
-            jobInfo.sampleRepairSources = null;
-            // A synchronous ANALYZE publishes its metadata after the tasks finish.
             if (killed) {
                 clearBuffer();
-                jobInfo.sampleRepairUnchangedColumns = null;
             }
-            tasks = new ArrayList<>(queryingTask);
-            tasks.addAll(queryFinished);
-        }
-        for (BaseAnalysisTask task : tasks) {
-            task.info.jobColumns.clear();
-            if (task.info.partitionNames != null) {
-                task.info.partitionNames.clear();
+            // Successful synchronous jobs still need these inputs after the workers finish.
+            if (killed || jobInfo.state == AnalysisState.FAILED) {
+                jobInfo.clearAnalysisInputs();
             }
         }
     }

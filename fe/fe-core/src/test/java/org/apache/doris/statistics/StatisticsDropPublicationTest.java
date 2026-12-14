@@ -59,6 +59,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -454,6 +459,93 @@ class StatisticsDropPublicationTest {
         Assertions.assertEquals(expected, fixture.columnsSentToFollowers);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void asyncJobFinishesOnlyAfterTableMetadataIsPublished(boolean failLookup) throws Exception {
+        AsyncAnalysis analysis = new AsyncAnalysis(false, 200);
+        Fixture fixture = analysis.fixture;
+        analysis.info.partitionUpdateRows.put(1L, 17L);
+        List<AnalysisState> duringPublication = new ArrayList<>();
+        analysis.beforeInsert = () -> fixture.beforeFindTable = () -> {
+            duringPublication.add(analysis.info.state);
+            if (failLookup) {
+                throw new IllegalStateException("catalog unavailable");
+            }
+        };
+
+        analysis.tasks.get(2L).execute();
+
+        Assertions.assertEquals(Collections.singletonList(AnalysisState.RUNNING), duringPublication);
+        Assertions.assertEquals(failLookup ? AnalysisState.FAILED : AnalysisState.FINISHED, analysis.info.state);
+        Mockito.verify(fixture.editLog).logCreateAnalysisJob(analysis.info);
+        AnalysisInfo restored = roundTrip(fixture.manager).findJobInfo(analysis.info.jobId);
+        Assertions.assertEquals(analysis.info.state, restored.state);
+        Assertions.assertEquals(analysis.info.message, restored.message);
+        Assertions.assertFalse(fixture.manager.analysisJobIdToTaskMap.containsKey(analysis.info.jobId));
+        Assertions.assertTrue(analysis.info.jobColumns.isEmpty());
+        Assertions.assertTrue(analysis.info.partitionUpdateRows.isEmpty());
+        if (failLookup) {
+            Assertions.assertTrue(analysis.info.message.contains("catalog unavailable"), analysis.info.message);
+            Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+            Assertions.assertTrue(fixture.journaledColumns.isEmpty());
+        } else {
+            Assertions.assertEquals(Collections.singletonList(ANALYZE_COLUMNS), fixture.journaledColumns);
+        }
+        // The column INSERT has already committed even when publishing the table metadata fails.
+        for (BaseAnalysisTask task : analysis.tasks.values()) {
+            Assertions.assertEquals(AnalysisState.FINISHED, task.info.state);
+        }
+        Assertions.assertEquals(ImmutableList.of("c1", "c2"), fixture.localColumnUpdates);
+        Assertions.assertEquals(fixture.localColumnUpdates, fixture.columnsSentToFollowers);
+    }
+
+    @Test
+    void columnTaskHistoryDoesNotRetainJobSnapshots() throws Exception {
+        Fixture fixture = new Fixture(true);
+        AnalysisManager manager = new AnalysisManager();
+        Mockito.when(fixture.analyze.getScheduleType()).thenReturn(AnalysisInfo.ScheduleType.ONCE);
+        AnalysisInfo job = manager.buildAnalysisJobInfo(fixture.analyze);
+        job.partitionUpdateRows.put(1L, 17L);
+        Mockito.when(Env.getCurrentEnv().getNextId()).thenReturn(41L, 42L);
+        Mockito.when(fixture.table.createAnalysisTask(Mockito.any(AnalysisInfo.class))).thenAnswer(invocation -> {
+            OlapAnalysisTask task = new OlapAnalysisTask();
+            task.info = invocation.getArgument(0);
+            return task;
+        });
+        Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
+        manager.createTaskForEachColumns(job, tasks, false);
+        manager.recordAnalysisJob(job);
+
+        Assertions.assertEquals(ImmutableList.of(41L, 42L), job.taskIds);
+        Assertions.assertEquals(Collections.singletonMap(1L, 17L), job.partitionUpdateRows);
+        List<AnalysisInfo> history = manager.findTasksByTaskIds(job.jobId);
+        Assertions.assertEquals(2, history.size());
+        for (AnalysisInfo task : history) {
+            Assertions.assertSame(tasks.get(task.taskId).info, task);
+            Assertions.assertTrue(task.partitionUpdateRows.isEmpty());
+            Assertions.assertNull(task.taskIds);
+            task.markFinished();
+        }
+        job.markFinished();
+        AnalysisManager restored = roundTrip(manager);
+        List<AnalysisInfo> restoredTasks = restored.findTasksByTaskIds(job.jobId);
+        Assertions.assertEquals(2, restoredTasks.size());
+        for (int i = 0; i < restoredTasks.size(); i++) {
+            Assertions.assertEquals(history.get(i).taskId, restoredTasks.get(i).taskId);
+            Assertions.assertNull(restoredTasks.get(i).taskIds);
+        }
+    }
+
+    private static AnalysisManager roundTrip(AnalysisManager manager) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            manager.write(out);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            return AnalysisManager.readFields(in);
+        }
+    }
+
     @Test
     void timeoutOfPublishedBatchDoesNotFailRemainingTasks() throws Exception {
         AsyncAnalysis analysis = new AsyncAnalysis(false, 1);
@@ -795,6 +887,7 @@ class StatisticsDropPublicationTest {
         private int cacheScans;
         private int localInvalidations;
         private int followerInvalidations;
+        private Runnable beforeFindTable = () -> { };
         private Runnable beforeSyncPublication = () -> { };
         private Runnable duringFirstDelete = () -> { };
         private final AnalysisManager manager = new AnalysisManager() {
@@ -915,6 +1008,7 @@ class StatisticsDropPublicationTest {
 
                 @Mock
                 public TableIf findTable(long catalogId, long dbId, long tableId) {
+                    beforeFindTable.run();
                     return table;
                 }
 

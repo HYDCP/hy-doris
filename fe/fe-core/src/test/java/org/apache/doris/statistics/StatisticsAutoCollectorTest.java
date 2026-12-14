@@ -425,6 +425,52 @@ public class StatisticsAutoCollectorTest {
     }
 
     @Test
+    public void testRepairRetriesAfterMetadataPublicationFailure() {
+        OlapTable table = mockRepairTable(17);
+        SampleRepairQueue queue = new SampleRepairQueue(() -> true, () -> 1L);
+        mockCurrentSampleRepairs();
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enableAutoAnalyzeSampleRepair() {
+                return true;
+            }
+
+            @Mock
+            public TableIf findTable(long catalog, long db, long id) {
+                return table;
+            }
+        };
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public void updateTableStats(AnalysisInfo jobInfo) {
+                throw new IllegalStateException("catalog unavailable");
+            }
+
+            @Override
+            public void logCreateAnalysisJob(AnalysisInfo jobInfo) {
+                replayCreateAnalysisJob(jobInfo);
+            }
+        };
+        StatisticsAutoCollector collector = new StatisticsAutoCollector() {
+            @Override
+            protected void executeSystemAnalysisJob(AnalysisInfo jobInfo) {
+                OlapAnalysisTask task = new OlapAnalysisTask();
+                task.info = new AnalysisInfoBuilder(jobInfo).setTaskId(1L).setColName("c1").build();
+                new AnalysisJob(jobInfo, Collections.singleton(task));
+                manager.registerSysJob(jobInfo, Collections.singletonMap(1L, task));
+                manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", System.currentTimeMillis());
+                Assertions.assertEquals(AnalysisState.FAILED, jobInfo.state);
+            }
+        };
+        queue.register(queue.stage(Collections.singletonList(repairFor("c1", 17, 0))));
+        Assertions.assertTrue(collector.tryRunSampleRepair(manager, queue, queue.peekReady()));
+        SampleRepairRecord retry = queue.peekReady();
+        Assertions.assertNotNull(retry);
+        Assertions.assertEquals(SampleRepairRecord.State.RETRY_WAIT, retry.state);
+        Assertions.assertEquals(1, retry.attempts);
+    }
+
+    @Test
     public void testRepairRetainsWideTableBacklogAndRetriesTransientFailure() {
         long tableId = 17;
         OlapTable table = mockRepairTable(tableId);
