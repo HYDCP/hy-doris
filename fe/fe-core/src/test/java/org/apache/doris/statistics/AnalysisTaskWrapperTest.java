@@ -34,7 +34,6 @@ public class AnalysisTaskWrapperTest {
         AnalysisInfo analysisInfo = new AnalysisInfoBuilder().setJobId(1).setTaskId(2)
                 .setScheduleType(ScheduleType.ONCE).build();
         AnalysisJob mockJob = Mockito.mock(AnalysisJob.class);
-        Mockito.when(mockJob.startWorker()).thenReturn(true);
 
         BaseAnalysisTask task = new BaseAnalysisTask() {
             @Override
@@ -76,8 +75,6 @@ public class AnalysisTaskWrapperTest {
         ArgumentCaptor<String> msgCaptor = ArgumentCaptor.forClass(String.class);
         Mockito.verify(mockJob).taskFailed(Mockito.eq(task), msgCaptor.capture());
         String errorMsg = msgCaptor.getValue();
-        Mockito.verify(mockJob).startWorker();
-        Mockito.verify(mockJob).finishWorker();
         Mockito.verifyNoMoreInteractions(mockJob);
         Assertions.assertTrue(errorMsg.contains("can `set exec_mem_limit` to change limit"));
         Assertions.assertTrue(

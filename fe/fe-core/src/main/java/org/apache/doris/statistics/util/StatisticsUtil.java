@@ -1165,13 +1165,16 @@ public class StatisticsUtil {
             if (!includeHugePartitions && p.getBaseIndex().getRowCount() > hugePartitionLowerBoundRows) {
                 continue;
             }
-            // DROP STATS can remove a counter while we check it. A missing or previously skipped
-            // partition needs analysis, and only a single read can safely distinguish these cases.
-            Long lastUpdateRows = partitionUpdateRows.get(id);
-            if (lastUpdateRows == null || lastUpdateRows == -1L) {
+            // New partition added.
+            if (!partitionUpdateRows.containsKey(id)) {
+                return true;
+            }
+            // Former skipped large partition is not large anymore. Need to analyze it.
+            if (partitionUpdateRows.get(id) == -1) {
                 return true;
             }
             long currentUpdateRows = tableStatsStatus.partitionUpdateRows.getOrDefault(id, 0L);
+            long lastUpdateRows = partitionUpdateRows.get(id);
             long changedRows = currentUpdateRows - lastUpdateRows;
             if (changedRows > 0) {
                 changedPartitions++;

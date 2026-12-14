@@ -68,31 +68,33 @@ public class HMSAnalysisTask extends ExternalAnalysisTask {
         if (killed) {
             return;
         }
-        if (info.usingSqlForExternalTable || (info.enablePartition && tbl.isPartitionedTable())) {
+        if (info.usingSqlForExternalTable) {
+            // If user specify with sql in analyze statement, using sql to collect stats.
             super.doExecute();
-            return;
-        }
-        String sql;
-        try {
-            sql = isPartitionColumn() ? getPartitionColumnStatsSql() : getHmsColumnStatsSql();
-        } catch (Exception e) {
-            LOG.info("Falling back to SQL for column {} after metadata error: {}", col.getName(), e.getMessage());
-            super.doExecute();
-            return;
-        }
-        try {
-            runQuery(sql);
-        } catch (InvalidColumnStatisticsException e) {
-            // Only invalid metadata can be repaired by scanning. Query and publication failures must propagate.
-            LOG.info("Falling back to SQL for column {} after invalid HMS statistics: {}",
-                    col.getName(), e.getMessage());
-            super.doExecute();
+        } else {
+            // By default, using HMS stats and partition info to collect stats.
+            try {
+                if (StatisticsUtil.enablePartitionAnalyze() && tbl.isPartitionedTable()) {
+                    throw new RuntimeException("HMS doesn't support fetch partition level stats.");
+                }
+                if (isPartitionColumn()) {
+                    getPartitionColumnStats();
+                } else {
+                    getHmsColumnStats();
+                }
+            } catch (Exception e) {
+                LOG.info("Failed to collect stats for {}col {} using metadata, "
+                        + "fallback to normal collection. Because {}",
+                        isPartitionColumn() ? "partition " : "", col.getName(), e.getMessage());
+                /* retry using sql way! */
+                super.doExecute();
+            }
         }
     }
 
     // Collect the partition column stats through HMS metadata.
     // Get all the partition values and calculate the stats based on the values.
-    private String getPartitionColumnStatsSql() {
+    private void getPartitionColumnStats() {
         Set<String> partitionNames = hmsExternalTable.getPartitionNames();
         Set<String> ndvPartValues = Sets.newHashSet();
         long numNulls = 0;
@@ -135,11 +137,13 @@ public class HMSAnalysisTask extends ExternalAnalysisTask {
         params.put("min", StatisticsUtil.quote(min));
         params.put("max", StatisticsUtil.quote(max));
         params.put("data_size", String.valueOf(dataSize));
-        return new StringSubstitutor(params).replace(ANALYZE_PARTITION_COLUMN_TEMPLATE);
+        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
+        String sql = stringSubstitutor.replace(ANALYZE_PARTITION_COLUMN_TEMPLATE);
+        runQuery(sql);
     }
 
     // Collect the spark analyzed column stats through HMS metadata.
-    private String getHmsColumnStatsSql() throws Exception {
+    private void getHmsColumnStats() throws Exception {
         // getRowCount may return 0 if cache is empty, in this case, call fetchRowCount.
         long count = hmsExternalTable.getRowCount();
         if (count == 0) {
@@ -162,7 +166,9 @@ public class HMSAnalysisTask extends ExternalAnalysisTask {
         params.put("row_count", String.valueOf(count));
         params.put("data_size", String.valueOf(dataSize));
 
-        return new StringSubstitutor(params).replace(ANALYZE_PARTITION_COLUMN_TEMPLATE);
+        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
+        String sql = stringSubstitutor.replace(ANALYZE_PARTITION_COLUMN_TEMPLATE);
+        runQuery(sql);
     }
 
     private String updateMinValue(String currentMin, String value) {
@@ -260,7 +266,7 @@ public class HMSAnalysisTask extends ExternalAnalysisTask {
 
     @Override
     protected void doFull() throws Exception {
-        if (info.enablePartition && tbl.isPartitionedTable()) {
+        if (StatisticsUtil.enablePartitionAnalyze() && tbl.isPartitionedTable()) {
             doPartitionTable();
         } else {
             super.doFull();

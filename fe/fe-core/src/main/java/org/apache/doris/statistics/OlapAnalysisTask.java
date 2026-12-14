@@ -116,9 +116,8 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
                 ? minMax.get(1) : null);
 
         Map<String, String> params = buildSqlParams();
-        // Keep SQL NULL distinct from the literal string "NULL".
-        params.put("min", min == null ? "NULL" : StatisticsUtil.quote(min));
-        params.put("max", max == null ? "NULL" : StatisticsUtil.quote(max));
+        params.put("min", StatisticsUtil.quote(min));
+        params.put("max", StatisticsUtil.quote(max));
         long tableRowCount = info.indexId == -1
                 ? tbl.getRowCount()
                 : ((OlapTable) tbl).getRowCountForIndex(info.indexId, false);
@@ -313,7 +312,9 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Will do full collection for column {}", col.getName());
         }
-        if (info.enablePartition && tbl.isPartitionedTable()) {
+        boolean enablePartition = info.requiresFullPartitionCoverage()
+                ? info.enablePartition : StatisticsUtil.enablePartitionAnalyze();
+        if (enablePartition && tbl.isPartitionedTable()) {
             doPartitionTable();
         } else {
             StringSubstitutor stringSubstitutor = new StringSubstitutor(buildSqlParams());

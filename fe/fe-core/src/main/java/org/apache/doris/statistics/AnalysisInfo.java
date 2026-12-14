@@ -106,9 +106,8 @@ public class AnalysisInfo implements Writable {
     @SerializedName("jobType")
     public final JobType jobType;
 
-    // Automatic partition analysis can switch the running job from FULL to SAMPLE.
     @SerializedName("analysisMethod")
-    public volatile AnalysisMethod analysisMethod;
+    public final AnalysisMethod analysisMethod;
 
     @SerializedName("analysisType")
     public final AnalysisType analysisType;
@@ -134,7 +133,7 @@ public class AnalysisInfo implements Writable {
     public long timeCostInMs;
 
     @SerializedName("state")
-    public volatile AnalysisState state;
+    public AnalysisState state;
 
     @SerializedName("scheduleType")
     public final ScheduleType scheduleType;
@@ -171,9 +170,6 @@ public class AnalysisInfo implements Writable {
 
     @SerializedName("createTime")
     public final long createTime = System.currentTimeMillis();
-
-    // Captured before reading the analysis baseline and transferred to the live job.
-    transient AnalysisManager.StatisticsPublication statisticsPublication;
 
     @SerializedName("startTime")
     public long startTime;
@@ -354,29 +350,18 @@ public class AnalysisInfo implements Writable {
         return analysisInfo;
     }
 
-    // Column tasks share the job's column and partition sets until scanning and publication are done.
-    void clearAnalysisInputs() {
-        if (jobColumns != null) {
-            jobColumns.clear();
-        }
-        if (partitionNames != null) {
-            partitionNames.clear();
-        }
-        partitionUpdateRows.clear();
-    }
-
     public void markStartTime(long startTime) {
         this.startTime = startTime;
     }
 
     public void markFinished() {
-        endTime = System.currentTimeMillis();
         state = AnalysisState.FINISHED;
+        endTime = System.currentTimeMillis();
     }
 
     public void markFailed() {
-        endTime = System.currentTimeMillis();
         state = AnalysisState.FAILED;
+        endTime = System.currentTimeMillis();
     }
 
     public TableIf getTable() {

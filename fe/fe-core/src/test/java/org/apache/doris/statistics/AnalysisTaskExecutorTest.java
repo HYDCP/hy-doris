@@ -17,125 +17,159 @@
 
 package org.apache.doris.statistics;
 
-import org.apache.doris.catalog.Env;
-import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.InternalSchemaInitializer;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
+import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
+import org.apache.doris.statistics.AnalysisInfo.JobType;
+import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.Sets;
+import mockit.Mock;
+import mockit.MockUp;
+import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 
-import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AnalysisTaskExecutorTest extends TestWithFeService {
 
-    private AnalysisJob createJob(OlapAnalysisTask... tasks) {
-        AnalysisInfo info = new AnalysisInfoBuilder().setScheduleType(ScheduleType.ONCE)
-                .setJobColumns(new HashSet<>()).setPartitionNames(new HashSet<>(Collections.singleton("p1"))).build();
-        info.statisticsPublication = Env.getCurrentEnv().getAnalysisManager().captureStatisticsPublication(info.tblId);
-        for (int i = 0; i < tasks.length; i++) {
-            tasks[i].info = new AnalysisInfoBuilder(info).setTaskId(i + 1).build();
-        }
-        return new AnalysisJob(info, Arrays.asList(tasks));
-    }
 
-    @Test
-    public void testExpiredJobCancellation() throws Exception {
-        CountDownLatch cancelled = new CountDownLatch(1);
-        OlapAnalysisTask task = new OlapAnalysisTask() {
-            @Override
-            public void cancel() {
-                killed = true;
-                cancelled.countDown();
-            }
-
-            @Override
-            public String toString() {
-                return "expired task";
-            }
-        };
-        AnalysisJob job = createJob(task);
-        AnalysisTaskExecutor executor = new AnalysisTaskExecutor(1);
-        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(executor, task);
-        // The default start time is zero. Only the actual timeout monitor should consume this entry.
-        executor.putJob(wrapper);
-        Assertions.assertTrue(cancelled.await(10, TimeUnit.SECONDS));
-        Assertions.assertTrue(wrapper.isCancelled());
-        Assertions.assertTrue(task.killed);
-        Assertions.assertTrue(job.killed);
-        Assertions.assertTrue(executor.getTaskQueue().isEmpty());
-    }
-
-    @Test
-    public void testTaskExecution() throws Exception {
-        OlapAnalysisTask task = new OlapAnalysisTask() {
-            @Override
-            public void doExecute() {
-                job.taskDoneWithoutData(this);
-            }
-        };
-        AnalysisJob job = createJob(task);
-        job.analysisManager = Mockito.mock(AnalysisManager.class);
-        AnalysisTaskExecutor executor = new AnalysisTaskExecutor(1);
-        executor.submitTask(task).get(10, TimeUnit.SECONDS);
-
-        Assertions.assertFalse(job.killed);
-        Mockito.verify(job.analysisManager).updateTaskStatus(Mockito.same(task.info),
-                Mockito.eq(AnalysisState.FINISHED), Mockito.eq(""), Mockito.anyLong());
-    }
-
-    @Test
-    public void testFailureDefersCleanupUntilLastWorkerExits() throws Exception {
-        CountDownLatch scanning = new CountDownLatch(1);
-        CountDownLatch resume = new CountDownLatch(1);
-        OlapAnalysisTask reader = new OlapAnalysisTask() {
-            @Override
-            public void doExecute() throws Exception {
-                scanning.countDown();
-                if (!resume.await(20, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("scan was not released");
-                }
-                job.taskDoneWithoutData(this);
-            }
-        };
-        OlapAnalysisTask failing = new OlapAnalysisTask() {
-            @Override
-            public void doExecute() {
-                throw new IllegalStateException("scan failed");
-            }
-
-            @Override
-            public String toString() {
-                return "failing scan";
-            }
-        };
-        AnalysisJob job = createJob(reader, failing);
-        job.getJobInfo().partitionUpdateRows.put(1L, 17L);
-        job.analysisManager = Mockito.mock(AnalysisManager.class);
-        AnalysisTaskExecutor executor = new AnalysisTaskExecutor(2);
-        Future<?> first = executor.submitTask(reader);
+    @Override
+    protected void runBeforeAll() throws Exception {
         try {
-            Assertions.assertTrue(scanning.await(10, TimeUnit.SECONDS));
-            executor.submitTask(failing).get(10, TimeUnit.SECONDS);
-            Assertions.assertTrue(job.killed);
-            Assertions.assertTrue(reader.killed);
-            Assertions.assertEquals(Collections.singleton("p1"), reader.info.partitionNames);
-            Assertions.assertEquals(Collections.singletonMap(1L, 17L), job.getJobInfo().partitionUpdateRows);
-        } finally {
-            resume.countDown();
-            first.get(10, TimeUnit.SECONDS);
+            InternalSchemaInitializer.createDb();
+            createDatabase("analysis_job_test");
+            connectContext.setDatabase("analysis_job_test");
+            createTable("CREATE TABLE t1 (col1 int not null, col2 int not null, col3 int not null)\n"
+
+                    + "DISTRIBUTED BY HASH(col3)\n" + "BUCKETS 1\n"
+                    + "PROPERTIES(\n" + "    \"replication_num\"=\"1\"\n"
+                    + ");");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
-        Assertions.assertTrue(reader.info.partitionNames.isEmpty());
-        Assertions.assertTrue(job.getJobInfo().partitionUpdateRows.isEmpty());
-        for (OlapAnalysisTask task : Arrays.asList(reader, failing)) {
-            Mockito.verify(job.analysisManager).updateTaskStatus(Mockito.same(task.info),
-                    Mockito.eq(AnalysisState.FAILED), Mockito.contains("scan failed"), Mockito.anyLong());
-        }
-        Mockito.verifyNoMoreInteractions(job.analysisManager);
+    }
+
+    @Test
+    public void testExpiredJobCancellation(@Mocked InternalCatalog catalog, @Mocked Database database,
+            @Mocked OlapTable olapTable) throws Exception {
+        new MockUp<StatisticsUtil>() {
+
+            @Mock
+            public DBObjects convertIdToObjects(long catalogId, long dbId, long tblId) {
+                return new DBObjects(catalog, database, olapTable);
+            }
+        };
+        new MockUp<OlapTable>() {
+
+            @Mock
+            public Column getColumn(String name) {
+                return new Column("col1", PrimitiveType.INT);
+            }
+        };
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        new MockUp<AnalysisTaskWrapper>() {
+
+            @Mock
+            public boolean cancel(String msg) {
+                cancelled.set(true);
+                return true;
+            }
+        };
+        AnalysisInfo analysisJobInfo = new AnalysisInfoBuilder().setJobId(0).setTaskId(0)
+                .setCatalogId(0)
+                .setDBId(0)
+                .setTblId(0)
+                .setColName("col1").setJobType(JobType.MANUAL)
+                .setAnalysisMethod(AnalysisMethod.FULL)
+                .setAnalysisType(AnalysisType.FUNDAMENTALS)
+                .build();
+        OlapAnalysisTask analysisJob = new OlapAnalysisTask(analysisJobInfo);
+
+        AnalysisTaskExecutor analysisTaskExecutor = new AnalysisTaskExecutor(1);
+        AnalysisTaskWrapper analysisTaskWrapper = new AnalysisTaskWrapper(analysisTaskExecutor, analysisJob);
+        Deencapsulation.setField(analysisTaskWrapper, "startTime", 5);
+        analysisTaskExecutor.putJob(analysisTaskWrapper);
+        analysisTaskExecutor.tryToCancel();
+        Assertions.assertTrue(cancelled.get());
+        Assertions.assertEquals(0, analysisTaskExecutor.getTaskQueue().size());
+    }
+
+    @Test
+    public void testTaskExecution(@Mocked InternalCatalog catalog, @Mocked Database database,
+            @Mocked OlapTable olapTable) throws Exception {
+        new MockUp<StatisticsUtil>() {
+
+            @Mock
+            public DBObjects convertIdToObjects(long catalogId, long dbId, long tblId) {
+                return new DBObjects(catalog, database, olapTable);
+            }
+        };
+        new MockUp<OlapTable>() {
+
+            @Mock
+            public Column getColumn(String name) {
+                return new Column("col1", PrimitiveType.INT);
+            }
+        };
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public List<ResultRow> executeInternalQuery() {
+                return Collections.emptyList();
+            }
+        };
+
+        new MockUp<OlapAnalysisTask>() {
+            @Mock
+            public void execSQLs(List<String> partitionAnalysisSQLs, Map<String, String> params) throws Exception {
+            }
+
+            @Mock
+            protected void executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
+                // DO NOTHING
+            }
+        };
+
+        new MockUp<StatisticsCache>() {
+
+            @Mock
+            public void syncLoadColStats(long tableId, long idxId, String colName) {
+            }
+        };
+
+        AnalysisTaskExecutor analysisTaskExecutor = new AnalysisTaskExecutor(1);
+        Set<Pair<String, String>> columns = Sets.newHashSet();
+        columns.add(Pair.of("col1", "t1"));
+        AnalysisInfo analysisInfo = new AnalysisInfoBuilder().setJobId(0).setTaskId(0)
+                .setCatalogId(0).setDBId(0).setTblId(0)
+                .setColName("col1").setJobType(JobType.MANUAL)
+                .setAnalysisMethod(AnalysisMethod.FULL)
+                .setAnalysisType(AnalysisType.FUNDAMENTALS)
+                .setState(AnalysisState.RUNNING)
+                .setJobColumns(columns)
+                .build();
+        OlapAnalysisTask task = new OlapAnalysisTask(analysisInfo);
+
+        new MockUp<AnalysisManager>() {
+            @Mock
+            public void updateTaskStatus(AnalysisInfo info, AnalysisState jobState, String message, long time) {}
+        };
+
+        Deencapsulation.invoke(analysisTaskExecutor, "submitTask", task);
     }
 }

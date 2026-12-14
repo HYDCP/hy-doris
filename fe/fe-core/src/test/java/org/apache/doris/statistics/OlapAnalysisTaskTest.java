@@ -22,7 +22,6 @@ import org.apache.doris.analysis.TableSample;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DatabaseIf;
-import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -53,12 +52,9 @@ import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -66,41 +62,6 @@ import java.util.Map;
 import java.util.Set;
 
 public class OlapAnalysisTaskTest {
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void defaultFullUsesPartitionSettingCapturedAtCreation(boolean enabledAtCreation) throws Exception {
-        OlapTable table = Mockito.mock(OlapTable.class);
-        Mockito.when(table.isPartitionedTable()).thenReturn(true);
-        List<String> paths = new ArrayList<>();
-        OlapAnalysisTask task = new OlapAnalysisTask() {
-            @Override
-            protected void doPartitionTable() {
-                paths.add("partition");
-            }
-
-            @Override
-            protected Map<String, String> buildSqlParams() {
-                return Maps.newHashMap();
-            }
-
-            @Override
-            protected void runQuery(String sql) {
-                paths.add("table");
-            }
-        };
-        task.tbl = table;
-        task.info = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.FULL)
-                .setEnablePartition(enabledAtCreation).build();
-        new MockUp<StatisticsUtil>() {
-            @Mock
-            public boolean enablePartitionAnalyze() {
-                return !enabledAtCreation;
-            }
-        };
-        task.doFull();
-        Assertions.assertEquals(Collections.singletonList(enabledAtCreation ? "partition" : "table"), paths);
-    }
 
     @Test
     public void testManualFullAnalyzeRebuildsUnverifiedPartitions() throws Exception {
@@ -139,9 +100,8 @@ public class OlapAnalysisTaskTest {
             }
 
             @Override
-            protected boolean runInsert(String sql) {
+            protected void runInsert(String sql) {
                 partitionScans.add(sql);
-                return true;
             }
 
             @Override
@@ -150,8 +110,6 @@ public class OlapAnalysisTaskTest {
         task.info = builder.setJobType(JobType.MANUAL).setAnalysisMethod(AnalysisMethod.FULL).build();
         task.tbl = table;
         task.col = new Column("v", PrimitiveType.INT);
-        task.info.statisticsPublication = Env.getCurrentEnv().getAnalysisManager()
-                .captureStatisticsPublication(task.info.tblId);
         task.job = new AnalysisJob(task.info, Collections.emptyList());
         task.doFull();
         Assertions.assertEquals(1, partitionScans.size());
@@ -287,42 +245,6 @@ public class OlapAnalysisTaskTest {
             }
         };
         olapAnalysisTask.doSample();
-    }
-
-    @Test
-    public void testSampleSqlDistinguishesNullFromStringBound() {
-        List<String> queries = new ArrayList<>();
-        OlapAnalysisTask task = new OlapAnalysisTask() {
-            @Override
-            protected ResultRow collectMinMax() {
-                return new ResultRow(Arrays.asList(null, "NULL"));
-            }
-
-            @Override
-            protected Map<String, String> buildSqlParams() {
-                return Maps.newHashMap();
-            }
-
-            @Override
-            protected void getSampleParams(Map<String, String> params, long tableRowCount) {}
-
-            @Override
-            protected boolean useLinearAnalyzeTemplate() {
-                return true;
-            }
-
-            @Override
-            protected void runQuery(String sql) {
-                queries.add(sql);
-            }
-        };
-        task.info = new AnalysisInfoBuilder().setIndexId(-1L).build();
-        task.tbl = Mockito.mock(OlapTable.class);
-        task.col = new Column("v", PrimitiveType.STRING);
-        task.doSample();
-        Assertions.assertEquals(1, queries.size());
-        Assertions.assertTrue(queries.get(0).contains("SUBSTRING(CAST(NULL AS STRING), 1, 1024) AS `min`"));
-        Assertions.assertTrue(queries.get(0).contains("SUBSTRING(CAST('NULL' AS STRING), 1, 1024) AS `max`"));
     }
 
     @Test

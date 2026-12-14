@@ -156,7 +156,6 @@ public class StatisticsAutoCollector extends MasterDaemon {
         boolean isSampleAnalyze = analysisMethod.equals(AnalysisMethod.SAMPLE);
         OlapTable olapTable = table instanceof OlapTable ? (OlapTable) table : null;
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
-        AnalysisManager.StatisticsPublication publication = manager.captureStatisticsPublication(table.getId());
         TableStatsMeta tableStatsStatus = manager.findTableStatsStatus(table.getId());
         // The sample readiness check may remove statistics from an empty table.
         if (isSampleAnalyze && (!table.autoAnalyzeEnabled()
@@ -181,7 +180,6 @@ public class StatisticsAutoCollector extends MasterDaemon {
         if (analyzeJob == null) {
             return;
         }
-        analyzeJob.statisticsPublication = publication;
         LOG.debug("Auto analyze mode {}, job: {}", mode.toPropertyValue(), analyzeJob);
         try {
             executeSystemAnalysisJob(analyzeJob);
@@ -295,8 +293,8 @@ public class StatisticsAutoCollector extends MasterDaemon {
         Map<Long, BaseAnalysisTask> analysisTasks = new HashMap<>();
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
         analysisManager.createTaskForEachColumns(jobInfo, analysisTasks, false);
-        new AnalysisJob(jobInfo, analysisTasks.values());
-        analysisManager.registerSysJob(jobInfo, analysisTasks);
+        Env.getCurrentEnv().getAnalysisManager().constructJob(jobInfo, analysisTasks.values());
+        Env.getCurrentEnv().getAnalysisManager().registerSysJob(jobInfo, analysisTasks);
         Future<?>[] futures = new Future[analysisTasks.values().size()];
         int i = 0;
         for (BaseAnalysisTask task : analysisTasks.values()) {

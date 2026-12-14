@@ -43,26 +43,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class AnalysisJobTest {
 
-    private static AnalysisInfo withPublication(AnalysisInfo info) {
-        info.statisticsPublication = Env.getCurrentEnv().getAnalysisManager().captureStatisticsPublication(info.tblId);
-        return info;
-    }
-
-    @Test
-    void missingBaselineMustNotCaptureANewerGeneration() {
-        AnalysisInfo info = new AnalysisInfoBuilder().build();
-        Assertions.assertThrows(NullPointerException.class, () -> new AnalysisJob(info, Collections.emptyList()));
-    }
-
     // make user task has been set corresponding job
     @Test
     public void initTest(@Mocked AnalysisInfo jobInfo, @Mocked OlapAnalysisTask task) {
-        AnalysisJob analysisJob = new AnalysisJob(withPublication(jobInfo), Arrays.asList(task));
+        AnalysisJob analysisJob = new AnalysisJob(jobInfo, Arrays.asList(task));
         Assertions.assertSame(task.job, analysisJob);
     }
 
@@ -82,10 +70,10 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void clearTaskMetadata() {
+            public void deregisterJob() {
             }
         };
-        AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
+        AnalysisJob job = new AnalysisJob(analysisInfo, Arrays.asList(olapAnalysisTask));
         job.queryingTask = new HashSet<>();
         job.queryingTask.add(olapAnalysisTask);
         job.queryingTask.add(olapAnalysisTask2);
@@ -100,7 +88,7 @@ public class AnalysisJobTest {
     @Test
     public void testAppendBufTest2(@Mocked AnalysisInfo analysisInfo, @Mocked OlapAnalysisTask olapAnalysisTask) {
         AtomicInteger writeBufInvokeTimes = new AtomicInteger();
-        AtomicInteger cleanupTimes = new AtomicInteger();
+        AtomicInteger deregisterTimes = new AtomicInteger();
 
         new MockUp<AnalysisJob>() {
             @Mock
@@ -113,20 +101,20 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void clearTaskMetadata() {
-                cleanupTimes.getAndIncrement();
+            public void deregisterJob() {
+                deregisterTimes.getAndIncrement();
             }
         };
-        AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
+        AnalysisJob job = new AnalysisJob(analysisInfo, Arrays.asList(olapAnalysisTask));
         job.queryingTask = new HashSet<>();
         job.queryingTask.add(olapAnalysisTask);
         job.queryFinished = new HashSet<>();
         job.buf = new ArrayList<>();
 
         job.appendBuf(olapAnalysisTask, Arrays.asList(new ColStatsData()));
-        // all task finished, should write and clear task metadata
+        // all task finished, should write and deregister this job
         Assertions.assertEquals(1, writeBufInvokeTimes.get());
-        Assertions.assertEquals(1, cleanupTimes.get());
+        Assertions.assertEquals(1, deregisterTimes.get());
     }
 
     @Test
@@ -144,10 +132,10 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void clearTaskMetadata() {
+            public void deregisterJob() {
             }
         };
-        AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
+        AnalysisJob job = new AnalysisJob(analysisInfo, Arrays.asList(olapAnalysisTask));
         job.queryingTask = new HashSet<>();
         job.queryingTask.add(olapAnalysisTask);
         job.queryFinished = new HashSet<>();
@@ -181,7 +169,7 @@ public class AnalysisJobTest {
                 return analysisManager;
             }
         };
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task1));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
         job.updateTaskState(AnalysisState.FAILED, "");
@@ -191,11 +179,14 @@ public class AnalysisJobTest {
     @Test
     public void testWriteBuf1(@Mocked AnalysisInfo info,
             @Mocked OlapAnalysisTask task1, @Mocked OlapAnalysisTask task2) {
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task1));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
-        job.analysisManager = Mockito.mock(AnalysisManager.class);
         new MockUp<AnalysisJob>() {
+            @Mock
+            public void updateTaskState(AnalysisState state, String msg) {
+            }
+
             @Mock
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 return true;
@@ -214,16 +205,19 @@ public class AnalysisJobTest {
             @Mocked OlapAnalysisTask task1, @Mocked OlapAnalysisTask task2) {
         new MockUp<AnalysisJob>() {
             @Mock
+            public void updateTaskState(AnalysisState state, String msg) {
+            }
+
+            @Mock
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 return true;
             }
 
         };
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task1));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.buf.add(new ColStatsData());
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
-        job.analysisManager = Mockito.mock(AnalysisManager.class);
         try (AnalysisJob.BatchPublication publication = new AnalysisJob.BatchPublication()) {
             job.flushBuffer(publication);
         }
@@ -233,11 +227,14 @@ public class AnalysisJobTest {
     @Test
     public void testSetSqlHash(@Mocked AnalysisInfo info,
             @Mocked OlapAnalysisTask task1, @Mocked OlapAnalysisTask task2) {
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task1));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task1));
         job.queryFinished = new HashSet<>();
         job.queryFinished.add(task2);
-        job.analysisManager = Mockito.mock(AnalysisManager.class);
         new MockUp<AnalysisJob>() {
+            @Mock
+            public void updateTaskState(AnalysisState state, String msg) {
+            }
+
             @Mock
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 return true;
@@ -271,7 +268,7 @@ public class AnalysisJobTest {
             public void updateTaskState(AnalysisState state, String message) {}
 
             @Mock
-            public void clearTaskMetadata() {}
+            public void deregisterJob() {}
         };
         new MockUp<StatisticsCache>() {
             @Mock
@@ -281,13 +278,13 @@ public class AnalysisJobTest {
         };
         AnalysisInfo info = new AnalysisInfoBuilder().build();
         ColStatsData stats = new ColStatsData();
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
         job.appendColumnStats(task, stats);
         Assertions.assertEquals(Arrays.asList("insert", "cache"), operations);
 
         operations.clear();
         failInsert.set(true);
-        AnalysisJob failedJob = new AnalysisJob(withPublication(info), Collections.singletonList(task));
+        AnalysisJob failedJob = new AnalysisJob(info, Collections.singletonList(task));
         Assertions.assertThrows(RuntimeException.class, () -> failedJob.appendColumnStats(task, stats));
         Assertions.assertEquals(Collections.singletonList("insert"), operations);
     }
@@ -302,6 +299,22 @@ public class AnalysisJobTest {
     public void testCancelledBatchThatDidNotWriteIsNotPublished(@Mocked OlapAnalysisTask writingTask,
             @Mocked OlapAnalysisTask failingTask) {
         assertPublicationWithSiblingFailure(writingTask, failingTask, false);
+    }
+
+    @Test
+    public void testLastColumnAfterKillDeregistersWithoutPublishing() {
+        AnalysisInfo info = new AnalysisInfoBuilder().setJobId(26).setJobColumns(Collections.emptySet()).build();
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = info;
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
+        job.analysisManager = Mockito.mock(AnalysisManager.class);
+
+        job.markKilled();
+        job.appendColumnStats(task, new ColStatsData());
+
+        Assertions.assertTrue(job.buf.isEmpty());
+        Mockito.verify(job.analysisManager).removeJob(info.jobId);
+        Mockito.verifyNoMoreInteractions(job.analysisManager);
     }
 
     @Test
@@ -320,14 +333,22 @@ public class AnalysisJobTest {
             }
 
         };
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task)) {
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
             @Override
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 return Assertions.fail("Killed ordinary batch must not start its INSERT");
             }
         };
-        ReentrantLock lock = (ReentrantLock) job.analysisManager.getStatisticsPublishLock(tableId);
+        CountDownLatch waitingForLock = new CountDownLatch(1);
+        ReentrantLock lock = new ReentrantLock() {
+            @Override
+            public void lock() {
+                waitingForLock.countDown();
+                super.lock();
+            }
+        };
         AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(manager.getStatisticsPublishLock(tableId)).thenReturn(lock);
         job.analysisManager = manager;
 
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -336,16 +357,12 @@ public class AnalysisJobTest {
             Future<?> publication;
             try {
                 publication = executor.submit(() -> job.appendColumnStats(task, sample));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                while (!lock.hasQueuedThreads() && System.nanoTime() < deadline) {
-                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
-                }
-                Assertions.assertTrue(lock.hasQueuedThreads());
+                Assertions.assertTrue(waitingForLock.await(10, TimeUnit.SECONDS));
                 executor.submit(job::markKilled).get(10, TimeUnit.SECONDS);
-                publication.get(10, TimeUnit.SECONDS);
             } finally {
                 lock.unlock();
             }
+            publication.get(10, TimeUnit.SECONDS);
             Assertions.assertTrue(job.buf.isEmpty());
             Mockito.verifyNoInteractions(cache);
             Mockito.verify(manager, Mockito.never()).updateTaskStatus(
@@ -363,7 +380,7 @@ public class AnalysisJobTest {
             task.info = new AnalysisInfoBuilder().setTaskId(i).setJobColumns(Collections.emptySet()).build();
             tasks.add(task);
         }
-        AnalysisJob job = new AnalysisJob(withPublication(new AnalysisInfoBuilder().build()), tasks);
+        AnalysisJob job = new AnalysisJob(new AnalysisInfoBuilder().build(), tasks);
         job.taskDoneWithoutData(tasks.get(0));
         job.taskDoneWithoutData(tasks.get(1));
 
@@ -438,7 +455,7 @@ public class AnalysisJobTest {
             }
         };
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(17).build();
-        AnalysisJob job = new AnalysisJob(withPublication(info), Arrays.asList(writingTask, failingTask)) {
+        AnalysisJob job = new AnalysisJob(info, Arrays.asList(writingTask, failingTask)) {
             @Override
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) throws Exception {
                 if (!writeBeforeFailure) {
@@ -452,7 +469,7 @@ public class AnalysisJobTest {
             }
 
             @Override
-            public void clearTaskMetadata() {}
+            public void deregisterJob() {}
         };
         job.appendColumnStats(writingTask, new ColStatsData());
         Assertions.assertEquals(Arrays.asList(AnalysisState.FAILED, AnalysisState.FAILED), states);
@@ -471,7 +488,7 @@ public class AnalysisJobTest {
         ColStatsData data = new ColStatsData();
         OlapAnalysisTask task = new OlapAnalysisTask();
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).build();
-        AnalysisJob job = new AnalysisJob(withPublication(info), Collections.singletonList(task)) {
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task)) {
             @Override
             protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
                 operations.add("insert");
@@ -487,7 +504,7 @@ public class AnalysisJobTest {
             }
 
             @Override
-            public void clearTaskMetadata() {}
+            public void deregisterJob() {}
         };
         ReentrantLock lock = (ReentrantLock) job.analysisManager.getStatisticsPublishLock(tableId);
         StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();
@@ -592,7 +609,7 @@ public class AnalysisJobTest {
         AnalysisInfo info = new AnalysisInfoBuilder().setTblId(tableId).build();
         OlapAnalysisTask firstTask = new OlapAnalysisTask();
         OlapAnalysisTask secondTask = new OlapAnalysisTask();
-        AnalysisJob job = new AnalysisJob(withPublication(info), Arrays.asList(firstTask, secondTask));
+        AnalysisJob job = new AnalysisJob(info, Arrays.asList(firstTask, secondTask));
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             Future<?> firstPublish = executor.submit(() -> job.appendColumnStats(firstTask, first));

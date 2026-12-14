@@ -53,10 +53,11 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
     @Override
     public void run() {
         startTime = System.currentTimeMillis();
-        if (task.killed || !task.job.startWorker()) {
-            return;
-        }
+        Throwable except = null;
         try {
+            if (task.killed) {
+                return;
+            }
             if (task.info.scheduleType.equals(ScheduleType.AUTOMATIC) && !StatisticsUtil.inAnalyzeTime(
                     LocalTime.now(TimeUtils.getTimeZone().toZoneId()))) {
                 // TODO: Do we need a separate AnalysisState here?
@@ -66,25 +67,32 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
             }
             executor.putJob(this);
             super.run();
-            get();
-        } catch (Exception e) {
-            if (!task.killed && !isCancelled()) {
-                LOG.warn("Analyze {} failed.", task, e);
-                task.job.taskFailed(task, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)));
+            Object result = get();
+            if (result instanceof Throwable) {
+                except = (Throwable) result;
             }
+        } catch (Exception e) {
+            except = e;
         } finally {
-            task.job.finishWorker();
+            if (!task.killed) {
+                if (except != null) {
+                    LOG.warn("Analyze {} failed.", task.toString(), except);
+                    task.job.taskFailed(task, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(except)));
+                }
+            }
         }
     }
 
-    boolean timeout() {
-        long elapsed = System.currentTimeMillis() - startTime;
-        // Cancel only while the job still owns this task. Never interrupt an in-flight INSERT.
-        if (!task.job.taskFailed(task, "Analysis task timeout after " + elapsed + " ms", () -> super.cancel(false))) {
-            return false;
+    public boolean cancel(String msg) {
+        try {
+            LOG.warn("{} cancelled, cost time:{}", task.toString(), System.currentTimeMillis() - startTime);
+            task.cancel();
+        } catch (Exception e) {
+            LOG.warn("Cancel job failed job info: {}, cause: {}",
+                    msg, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)), e);
         }
-        LOG.warn("Analysis task {} timed out after {} ms", task, elapsed);
-        return true;
+        // Interrupt thread when it's writing metadata would cause FE crush.
+        return super.cancel(false);
     }
 
     private String appendStatisticsAnalyzeOOMHint(String msg) {

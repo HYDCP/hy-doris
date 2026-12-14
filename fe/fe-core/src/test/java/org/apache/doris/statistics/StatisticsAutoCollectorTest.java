@@ -238,7 +238,7 @@ public class StatisticsAutoCollectorTest {
 
     @Test
     public void testProcessOneJobUsesModeSnapshot() throws DdlException {
-        AnalysisManager manager = new AnalysisManager();
+        AnalysisManager manager = Mockito.mock(AnalysisManager.class);
         new MockUp<Env>() {
             @Mock
             public AnalysisManager getAnalysisManager() {
@@ -279,7 +279,6 @@ public class StatisticsAutoCollectorTest {
         collector.processOneJob(table, columns, JobPriority.HIGH);
 
         Assertions.assertEquals(3, jobs.size());
-        jobs.forEach(job -> Assertions.assertNotNull(job.statisticsPublication));
         Assertions.assertEquals(AnalysisMethod.SAMPLE, jobs.get(0).analysisMethod);
         Assertions.assertFalse(jobs.get(0).enablePartition);
         Assertions.assertEquals(AnalysisMethod.FULL, jobs.get(1).analysisMethod);
