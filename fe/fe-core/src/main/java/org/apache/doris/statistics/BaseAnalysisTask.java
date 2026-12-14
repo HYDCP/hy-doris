@@ -33,7 +33,6 @@ import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
-import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
@@ -345,11 +344,7 @@ public abstract class BaseAnalysisTask {
     protected void doPartitionTable() throws Exception {
         AnalysisManager analysisManager = Env.getServingEnv().getAnalysisManager();
         TableStatsMeta tableStatsStatus = analysisManager.findTableStatsStatus(tbl.getId());
-        // Find jobInfo for this task.
-        AnalysisInfo jobInfo = analysisManager.findJobInfo(job.getJobInfo().jobId);
-        // For sync job, get jobInfo from job.jobInfo.
-        boolean isSync = jobInfo == null;
-        jobInfo = isSync ? job.jobInfo : jobInfo;
+        AnalysisInfo jobInfo = job.getJobInfo();
 
         // 1. Remove not exist partition stats
         deleteNotExistPartitionStats(jobInfo);
@@ -370,7 +365,7 @@ public abstract class BaseAnalysisTask {
         // A legacy snapshot may contain update counters for partitions it never analyzed.
         boolean canReusePartitionStats = columnStatsMeta != null
                 && (!info.requiresFullPartitionCoverage() || columnStatsMeta.fullPartitionSnapshot);
-        boolean hasHughPartition = false;
+        boolean hasHugePartition = false;
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();
         for (String part : partitionNames) {
@@ -381,7 +376,7 @@ public abstract class BaseAnalysisTask {
                 long partitionRowCount = partition.getBaseIndex().getRowCount();
                 if (partitionRowCount > hugePartitionThreshold && AnalysisInfo.JobType.SYSTEM.equals(info.jobType)
                         && !forceFullAutoAnalyze) {
-                    hasHughPartition = true;
+                    hasHugePartition = true;
                     // -1 means it's skipped because this partition is too large.
                     jobInfo.partitionUpdateRows.putIfAbsent(partition.getId(), -1L);
                     LOG.info("Partition {} in table {} is too large, skip it.", part, tbl.getName());
@@ -436,14 +431,11 @@ public abstract class BaseAnalysisTask {
                     partNames, info.colName);
         }
         // 4. Skip large partition and fallback to sample analyze if large partition exists.
-        if (hasHughPartition) {
-            tableSample = new TableSample(false, StatisticsUtil.getHugeTableSampleRows());
-            if (!isSync) {
-                long startTime = jobInfo.startTime;
-                jobInfo = new AnalysisInfoBuilder(jobInfo).setAnalysisMethod(AnalysisMethod.SAMPLE).build();
-                jobInfo.markStartTime(startTime);
-                analysisManager.replayCreateAnalysisJob(jobInfo);
+        if (hasHugePartition) {
+            if (!job.switchToSample()) {
+                return;
             }
+            tableSample = new TableSample(false, StatisticsUtil.getHugeTableSampleRows());
             if (tableStatsStatus == null || columnStatsMeta == null
                     || tableStatsStatus.updatedRows.get() > columnStatsMeta.updatedRows) {
                 doSample();
@@ -505,11 +497,8 @@ public abstract class BaseAnalysisTask {
             }
             // Update index row count after analyze.
             if (this instanceof OlapAnalysisTask) {
-                AnalysisInfo jobInfo = Env.getCurrentEnv().getAnalysisManager().findJobInfo(job.getJobInfo().jobId);
-                // For sync job, get jobInfo from job.jobInfo.
-                jobInfo = jobInfo == null ? job.jobInfo : jobInfo;
                 long indexId = info.indexId == -1 ? ((OlapTable) tbl).getBaseIndexId() : info.indexId;
-                jobInfo.addIndexRowCount(indexId, colStatsData.count);
+                job.getJobInfo().addIndexRowCount(indexId, colStatsData.count);
             }
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());
             job.appendColumnStats(this, colStatsData, sampled);

@@ -106,8 +106,9 @@ public class AnalysisInfo implements Writable {
     @SerializedName("jobType")
     public final JobType jobType;
 
+    // Automatic partition analysis can switch the running job from FULL to SAMPLE.
     @SerializedName("analysisMethod")
-    public final AnalysisMethod analysisMethod;
+    public volatile AnalysisMethod analysisMethod;
 
     @SerializedName("analysisType")
     public final AnalysisType analysisType;
@@ -133,7 +134,7 @@ public class AnalysisInfo implements Writable {
     public long timeCostInMs;
 
     @SerializedName("state")
-    public AnalysisState state;
+    public volatile AnalysisState state;
 
     @SerializedName("scheduleType")
     public final ScheduleType scheduleType;
@@ -365,13 +366,13 @@ public class AnalysisInfo implements Writable {
     }
 
     public void markFinished() {
-        state = AnalysisState.FINISHED;
         endTime = System.currentTimeMillis();
+        state = AnalysisState.FINISHED;
     }
 
     public void markFailed() {
-        state = AnalysisState.FAILED;
         endTime = System.currentTimeMillis();
+        state = AnalysisState.FAILED;
     }
 
     public TableIf getTable() {

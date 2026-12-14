@@ -19,6 +19,7 @@ package org.apache.doris.statistics;
 
 import org.apache.doris.analysis.AnalyzeProperties;
 import org.apache.doris.analysis.AnalyzeTblStmt;
+import org.apache.doris.analysis.DropAnalyzeJobStmt;
 import org.apache.doris.analysis.KillAnalysisJobStmt;
 import org.apache.doris.analysis.PartitionNames;
 import org.apache.doris.analysis.ShowAnalyzeStmt;
@@ -42,8 +43,10 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.commands.DropAnalyzeJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.persist.AnalyzeDeletionLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
@@ -61,15 +64,21 @@ import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mock;
 import mockit.MockUp;
-import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -84,8 +93,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 // CHECKSTYLE OFF
 public class AnalysisManagerTest {
     @Test
-    public void testUpdateTaskStatus(@Mocked BaseAnalysisTask task1,
-            @Mocked BaseAnalysisTask task2) {
+    public void testUpdateTaskStatus() {
 
         new MockUp<AnalysisManager>() {
             @Mock
@@ -116,16 +124,19 @@ public class AnalysisManagerTest {
                 .setTaskId(3).setAnalysisType(AnalysisType.FUNDAMENTALS).setJobType(JobType.MANUAL)
                 .setState(AnalysisState.PENDING).build();
         AnalysisManager manager = new AnalysisManager();
-        manager.replayCreateAnalysisJob(job);
         manager.replayCreateAnalysisTask(taskInfo1);
         manager.replayCreateAnalysisTask(taskInfo2);
         Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
 
+        OlapAnalysisTask task1 = new OlapAnalysisTask();
+        OlapAnalysisTask task2 = new OlapAnalysisTask();
         task1.info = taskInfo1;
         task2.info = taskInfo2;
         tasks.put(2L, task1);
         tasks.put(3L, task2);
-        manager.addToJobIdTasksMap(1, tasks);
+        job.statisticsPublication = manager.captureStatisticsPublication(job.tblId);
+        new AnalysisJob(job, tasks.values());
+        manager.registerSysJob(job, tasks);
 
         Assertions.assertEquals(job.state, AnalysisState.PENDING);
         manager.updateTaskStatus(taskInfo1, AnalysisState.RUNNING, "", 0);
@@ -139,17 +150,17 @@ public class AnalysisManagerTest {
     }
 
     @Test
-    public void testPublishesRepairSourcesWhenPartitionFallbackReplacesJobInfo() {
+    public void testPartitionFallbackKeepsLiveJobAndRepairSources() throws Exception {
         AtomicInteger updates = new AtomicInteger();
         Pair<String, String> sampled = Pair.of("base", "sampled");
         Pair<String, String> unchanged = Pair.of("base", "unchanged");
         AnalysisInfo original = new AnalysisInfoBuilder().setJobId(100).setJobType(JobType.SYSTEM)
                 .setState(AnalysisState.RUNNING).setAnalysisMethod(AnalysisMethod.FULL).build();
-        AnalysisInfo fallback = new AnalysisInfoBuilder(original).setAnalysisMethod(AnalysisMethod.SAMPLE).build();
         AnalysisManager manager = new AnalysisManager() {
             @Override
             public void updateTableStats(AnalysisInfo job) {
-                Assertions.assertSame(fallback, job);
+                Assertions.assertSame(original, job);
+                Assertions.assertEquals(AnalysisMethod.SAMPLE, job.analysisMethod);
                 Assertions.assertEquals(Collections.singletonMap(sampled, "source"), job.sampleRepairSources);
                 Assertions.assertEquals(Collections.singleton(unchanged), job.sampleRepairUnchangedColumns);
                 updates.incrementAndGet();
@@ -165,20 +176,26 @@ public class AnalysisManagerTest {
         original.statisticsPublication = manager.captureStatisticsPublication(original.tblId);
         new AnalysisJob(original, Collections.singletonList(task));
         manager.registerSysJob(original, Collections.singletonMap(task.info.taskId, task));
-        manager.replayCreateAnalysisJob(fallback);
+        Assertions.assertTrue(task.job.switchToSample());
 
         original.sampleRepairSources = Collections.singletonMap(sampled, "source");
         original.sampleRepairUnchangedColumns = Collections.singleton(unchanged);
         manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", 1);
         Assertions.assertEquals(1, updates.get());
-        Assertions.assertNull(fallback.sampleRepairSources);
-        Assertions.assertNull(fallback.sampleRepairUnchangedColumns);
+        Assertions.assertNull(original.sampleRepairSources);
+        Assertions.assertNull(original.sampleRepairUnchangedColumns);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            original.write(out);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            AnalysisInfo restored = AnalysisInfo.read(in);
+            Assertions.assertEquals(AnalysisMethod.SAMPLE, restored.analysisMethod);
+            Assertions.assertEquals(AnalysisState.FINISHED, restored.state);
+        }
     }
 
-    @Test
-    public void testKillAndCompletionArbitrateOnActiveTaskMap() throws Exception {
-        CountDownLatch checkingPrivileges = new CountDownLatch(1);
-        CountDownLatch allowKill = new CountDownLatch(1);
+    private EditLog mockJobPrivileges(CountDownLatch checkingPrivileges, CountDownLatch allowKill) {
         new MockUp<AccessControllerManager>() {
             @Mock
             public boolean checkTblPriv(ConnectContext context, String catalog, String db, String table,
@@ -202,6 +219,61 @@ public class AnalysisManagerTest {
                 return editLog;
             }
         };
+        return editLog;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDropHistoryDuringExecutionDoesNotRestoreRecords(boolean nereids) throws Exception {
+        EditLog editLog = mockJobPrivileges(new CountDownLatch(0), new CountDownLatch(0));
+        AtomicInteger published = new AtomicInteger();
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public void updateTableStats(AnalysisInfo job) {
+                published.incrementAndGet();
+            }
+        };
+        AnalysisInfo job = new AnalysisInfoBuilder().setJobId(301).setJobType(JobType.MANUAL)
+                .setState(AnalysisState.RUNNING).setScheduleType(ScheduleType.ONCE).build();
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.info = new AnalysisInfoBuilder(job).setTaskId(302).build();
+        job.statisticsPublication = manager.captureStatisticsPublication(job.tblId);
+        new AnalysisJob(job, Collections.singletonList(task));
+        manager.registerSysJob(job, Collections.singletonMap(task.info.taskId, task));
+        manager.replayCreateAnalysisTask(task.info);
+
+        if (nereids) {
+            manager.dropAnalyzeJob(new DropAnalyzeJobCommand(job.jobId));
+        } else {
+            manager.dropAnalyzeJob(new DropAnalyzeJobStmt(job.jobId));
+        }
+        manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", 1);
+        Assertions.assertEquals(1, published.get());
+        Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(job.jobId));
+        Assertions.assertNull(manager.findJobInfo(job.jobId));
+        Assertions.assertTrue(manager.findTasks(job.jobId).isEmpty());
+        Mockito.verify(editLog).logDeleteAnalysisJob(Mockito.any(AnalyzeDeletionLog.class));
+        Mockito.verify(editLog, Mockito.never()).logCreateAnalysisJob(job);
+        Mockito.verify(editLog, Mockito.never()).logCreateAnalysisTasks(task.info);
+    }
+
+    @Test
+    public void testReplayDeleteRemovesOnlyTasksOfDeletedJob() {
+        AnalysisManager manager = new AnalysisManager();
+        AnalysisInfo removed = new AnalysisInfoBuilder().setJobId(1).setTaskId(11).build();
+        AnalysisInfo retained = new AnalysisInfoBuilder().setJobId(2).setTaskId(12).build();
+        manager.replayCreateAnalysisTask(removed);
+        manager.replayCreateAnalysisTask(retained);
+        manager.replayDeleteAnalysisJob(new AnalyzeDeletionLog(removed.jobId));
+        Assertions.assertTrue(manager.findTasks(removed.jobId).isEmpty());
+        Assertions.assertEquals(Collections.singletonList(retained), manager.findTasks(retained.jobId));
+    }
+
+    @Test
+    public void testKillAndCompletionArbitrateOnLiveJob() throws Exception {
+        CountDownLatch checkingPrivileges = new CountDownLatch(1);
+        CountDownLatch allowKill = new CountDownLatch(1);
+        EditLog editLog = mockJobPrivileges(checkingPrivileges, allowKill);
         AnalysisManager manager = new AnalysisManager() {
             @Override
             public void updateTableStats(AnalysisInfo job) {
@@ -234,14 +306,36 @@ public class AnalysisManagerTest {
         Assertions.assertFalse(task.job.killed);
 
         AnalysisInfo killed = new AnalysisInfoBuilder().setJobId(200).setState(AnalysisState.RUNNING)
-                .setJobType(JobType.SYSTEM).setScheduleType(ScheduleType.AUTOMATIC).build();
+                .setJobType(JobType.SYSTEM).setScheduleType(ScheduleType.AUTOMATIC)
+                .setJobColumns(new HashSet<>()).build();
         AnalysisInfo killedTask = new AnalysisInfoBuilder(killed).setTaskId(201).build();
-        Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
+        Map<Long, BaseAnalysisTask> tasks = new LinkedHashMap<>();
+        OlapAnalysisTask published = new OlapAnalysisTask();
+        published.info = new AnalysisInfoBuilder(killed).setTaskId(202).setState(AnalysisState.FINISHED).build();
+        tasks.put(published.info.taskId, published);
+        OlapAnalysisTask failed = new OlapAnalysisTask();
+        failed.info = new AnalysisInfoBuilder(killed).setTaskId(203).setState(AnalysisState.FAILED)
+                .setMessage("scan failed").build();
+        tasks.put(failed.info.taskId, failed);
+        OlapAnalysisTask broken = new OlapAnalysisTask() {
+            @Override
+            public void cancel() {
+                throw new IllegalStateException("injected cancel failure");
+            }
+
+            @Override
+            public String toString() {
+                return "broken task";
+            }
+        };
+        broken.info = new AnalysisInfoBuilder(killed).setTaskId(204).build();
+        tasks.put(broken.info.taskId, broken);
         OlapAnalysisTask cancellingTask = new OlapAnalysisTask() {
             @Override
             public void cancel() {
-                Assertions.assertFalse(Thread.holdsLock(tasks));
+                Assertions.assertFalse(Thread.holdsLock(job.getJobInfo()));
                 Assertions.assertTrue(job.killed);
+                this.killed = true;
                 manager.updateTaskStatus(killedTask, AnalysisState.FAILED, "cancelled", 2);
             }
         };
@@ -268,6 +362,16 @@ public class AnalysisManagerTest {
         Assertions.assertEquals(AnalysisState.FAILED, killedTask.state);
         Assertions.assertTrue(killed.suppressSampleRepairRetry);
         Assertions.assertTrue(cancellingTask.job.killed);
+        Assertions.assertTrue(cancellingTask.killed);
+        Assertions.assertEquals(AnalysisState.FAILED, broken.info.state);
+        Mockito.verify(editLog).logCreateAnalysisTasks(broken.info);
+        Assertions.assertFalse(published.killed);
+        Assertions.assertEquals(AnalysisState.FINISHED, published.info.state);
+        Assertions.assertEquals("scan failed", failed.info.message);
+        Mockito.verify(editLog).logCreateAnalysisJob(killed);
+        Mockito.verify(editLog, Mockito.never()).logCreateAnalysisTasks(killed);
+        Mockito.verify(editLog).logCreateAnalysisTasks(killedTask);
+        Mockito.verify(editLog, Mockito.never()).logCreateAnalysisTasks(published.info);
     }
 
     @Test
@@ -479,27 +583,21 @@ public class AnalysisManagerTest {
     }
 
     @Test
-    public void testRecordLimit1() {
-        Config.analyze_record_limit = 2;
-        AnalysisManager analysisManager = new AnalysisManager();
-        analysisManager.replayCreateAnalysisJob(new AnalysisInfoBuilder().setJobId(1).build());
-        analysisManager.replayCreateAnalysisJob(new AnalysisInfoBuilder().setJobId(2).build());
-        analysisManager.replayCreateAnalysisJob(new AnalysisInfoBuilder().setJobId(3).build());
-        Assertions.assertEquals(2, analysisManager.analysisJobInfoMap.size());
-        Assertions.assertTrue(analysisManager.analysisJobInfoMap.containsKey(2L));
-        Assertions.assertTrue(analysisManager.analysisJobInfoMap.containsKey(3L));
-    }
-
-    @Test
-    public void testRecordLimit2() {
-        Config.analyze_record_limit = 2;
-        AnalysisManager analysisManager = new AnalysisManager();
-        analysisManager.replayCreateAnalysisTask(new AnalysisInfoBuilder().setTaskId(1).build());
-        analysisManager.replayCreateAnalysisTask(new AnalysisInfoBuilder().setTaskId(2).build());
-        analysisManager.replayCreateAnalysisTask(new AnalysisInfoBuilder().setTaskId(3).build());
-        Assertions.assertEquals(2, analysisManager.analysisTaskInfoMap.size());
-        Assertions.assertTrue(analysisManager.analysisTaskInfoMap.containsKey(2L));
-        Assertions.assertTrue(analysisManager.analysisTaskInfoMap.containsKey(3L));
+    public void testRecordLimitAppliesToDistinctJobsAndTasks() {
+        long limit = Config.analyze_record_limit;
+        try {
+            Config.analyze_record_limit = 2;
+            AnalysisManager manager = new AnalysisManager();
+            for (long id : new long[] {1, 2, 2, 3}) {
+                manager.replayCreateAnalysisJob(new AnalysisInfoBuilder().setJobId(id).build());
+                manager.replayCreateAnalysisTask(new AnalysisInfoBuilder().setTaskId(id).build());
+                List<Long> expected = id == 1 ? ImmutableList.of(1L) : ImmutableList.of(id - 1, id);
+                Assertions.assertEquals(expected, new ArrayList<>(manager.analysisJobInfoMap.keySet()));
+                Assertions.assertEquals(expected, new ArrayList<>(manager.analysisTaskInfoMap.keySet()));
+            }
+        } finally {
+            Config.analyze_record_limit = limit;
+        }
     }
 
     @Test

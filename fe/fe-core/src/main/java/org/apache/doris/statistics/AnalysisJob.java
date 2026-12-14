@@ -71,7 +71,7 @@ public class AnalysisJob {
     private int activeWorkers;
     private boolean cleanupPending;
 
-    protected AnalysisInfo jobInfo;
+    protected final AnalysisInfo jobInfo;
 
     protected AnalysisManager analysisManager;
 
@@ -414,6 +414,17 @@ public class AnalysisJob {
         }
     }
 
+    boolean switchToSample() {
+        synchronized (taskStateLock) {
+            if (killed) {
+                return false;
+            }
+            // All columns share one job, including index row counts and sample repair sources.
+            jobInfo.analysisMethod = AnalysisInfo.AnalysisMethod.SAMPLE;
+            return true;
+        }
+    }
+
     boolean startWorker() {
         synchronized (taskStateLock) {
             if (killed) {
@@ -456,7 +467,7 @@ public class AnalysisJob {
         }
     }
 
-    private void cancelTask(BaseAnalysisTask task) {
+    void cancelTask(BaseAnalysisTask task) {
         try {
             task.cancel();
         } catch (RuntimeException e) {

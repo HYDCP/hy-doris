@@ -25,11 +25,13 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
@@ -478,6 +480,113 @@ class StatisticsDropPublicationTest {
         Assertions.assertEquals("timeout", first.message);
         Assertions.assertEquals(AnalysisState.FAILED, analysis.info.state);
         Assertions.assertNull(manager.findTableStatsStatus(TABLE_ID));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void historyEvictionDoesNotStrandOrResurrectActiveJob(boolean timeout) throws Exception {
+        AsyncAnalysis analysis = new AsyncAnalysis(false, 200);
+        AnalysisManager manager = analysis.fixture.manager;
+        long jobId = analysis.info.jobId;
+        AnalysisInfo newer = new AnalysisInfoBuilder().setJobId(jobId + 1).build();
+        long limit = Config.analyze_record_limit;
+        try {
+            Config.analyze_record_limit = 1;
+            manager.replayCreateAnalysisJob(newer);
+        } finally {
+            Config.analyze_record_limit = limit;
+        }
+        Assertions.assertNull(manager.findJobInfo(jobId));
+        BaseAnalysisTask last = analysis.tasks.get(2L);
+        if (timeout) {
+            analysis.job.taskFailed(last, "timeout");
+        } else {
+            last.execute();
+        }
+        Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(jobId));
+        Assertions.assertEquals(timeout ? AnalysisState.FAILED : AnalysisState.FINISHED, analysis.info.state);
+        Assertions.assertEquals(!timeout, manager.findTableStatsStatus(TABLE_ID) != null);
+        Assertions.assertNull(manager.findJobInfo(jobId));
+        Assertions.assertSame(newer, manager.findJobInfo(newer.jobId));
+        Mockito.verify(analysis.fixture.editLog, Mockito.never()).logCreateAnalysisJob(Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void concurrentPartitionFallbackRetainsIndexCountsAndFailureState(boolean timeout) throws Exception {
+        Fixture fixture = new Fixture(true);
+        AnalysisManager manager = fixture.manager;
+        MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(index.getRowCount()).thenReturn(Long.MAX_VALUE);
+        Mockito.when(fixture.table.getPartitionNames()).thenReturn(Collections.singleton("p1"));
+        Mockito.when(fixture.table.getPartition("p1")).thenReturn(new Partition(1L, "p1", index, null));
+        Mockito.when(fixture.table.getIndexIdList()).thenReturn(Collections.singletonList(INDEX_ID));
+        AnalysisInfo info = new AnalysisInfoBuilder(fixture.manager.buildAnalysisJobInfo(fixture.analyze))
+                .setJobType(AnalysisInfo.JobType.SYSTEM).setScheduleType(AnalysisInfo.ScheduleType.ONCE).build();
+        info.statisticsPublication = manager.captureStatisticsPublication(TABLE_ID);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
+        for (long id = 1; id <= 2; id++) {
+            OlapAnalysisTask task = new OlapAnalysisTask() {
+                @Override
+                protected void deleteNotExistPartitionStats(AnalysisInfo jobInfo) {
+                    if (this.info.taskId == 2) {
+                        entered.countDown();
+                        await(resume);
+                    }
+                }
+
+                @Override
+                protected Map<String, String> buildSqlParams() {
+                    return new HashMap<>();
+                }
+
+                @Override
+                protected void doSample() {
+                    if (this.info.taskId == 1) {
+                        manager.findJobInfo(this.info.jobId).addIndexRowCount(INDEX_ID, 42L);
+                    }
+                    job.taskDoneWithoutData(this);
+                }
+            };
+            task.info = new AnalysisInfoBuilder(info).setTaskId(id).setColName("c" + id).build();
+            task.tbl = fixture.table;
+            task.col = new Column(task.info.colName, Type.INT);
+            task.db = fixture.table.getDatabase();
+            task.catalog = task.db.getCatalog();
+            tasks.put(id, task);
+        }
+        AnalysisJob job = new AnalysisJob(info, tasks.values());
+        manager.registerSysJob(info, tasks);
+        CountDownLatch done = new CountDownLatch(1);
+        AnalysisTaskWrapper slow = new AnalysisTaskWrapper(monitorOnce(new CountDownLatch(0), done), tasks.get(2L));
+        Thread worker = new Thread(slow, "partition-fallback");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            // Both columns have entered partition analysis. Let the first one fall back to SAMPLE.
+            await(entered);
+            tasks.get(1L).execute();
+            Assertions.assertEquals(AnalysisMethod.SAMPLE, manager.findJobInfo(info.jobId).analysisMethod);
+            if (timeout) {
+                job.taskFailed(tasks.get(2L), "timeout");
+            }
+        } finally {
+            resume.countDown();
+            worker.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        }
+        Assertions.assertFalse(worker.isAlive());
+        await(done);
+        slow.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        AnalysisInfo result = manager.findJobInfo(info.jobId);
+        Assertions.assertEquals(timeout ? AnalysisState.FAILED : AnalysisState.FINISHED, result.state);
+        Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(info.jobId));
+        if (timeout) {
+            Assertions.assertNull(manager.findTableStatsStatus(TABLE_ID));
+        } else {
+            Assertions.assertEquals(42L, manager.findTableStatsStatus(TABLE_ID).getRowCount(INDEX_ID));
+        }
     }
 
     @Test
