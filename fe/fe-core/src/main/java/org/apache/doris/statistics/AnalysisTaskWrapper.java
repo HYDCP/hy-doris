@@ -53,10 +53,10 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
     @Override
     public void run() {
         startTime = System.currentTimeMillis();
+        if (task.killed || !task.job.startWorker()) {
+            return;
+        }
         try {
-            if (task.killed) {
-                return;
-            }
             if (task.info.scheduleType.equals(ScheduleType.AUTOMATIC) && !StatisticsUtil.inAnalyzeTime(
                     LocalTime.now(TimeUtils.getTimeZone().toZoneId()))) {
                 // TODO: Do we need a separate AnalysisState here?
@@ -72,21 +72,19 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
                 LOG.warn("Analyze {} failed.", task, e);
                 task.job.taskFailed(task, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)));
             }
+        } finally {
+            task.job.finishWorker();
         }
     }
 
-    public boolean cancel(String msg) {
+    boolean timeout() {
         // A task can complete just after the timed wait expires. Never interrupt a metadata write.
         if (!super.cancel(false)) {
             return false;
         }
-        try {
-            LOG.warn("{} cancelled, cost time:{}", task.toString(), System.currentTimeMillis() - startTime);
-            task.cancel();
-        } catch (Exception e) {
-            LOG.warn("Cancel job failed job info: {}, cause: {}",
-                    msg, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)), e);
-        }
+        long elapsed = System.currentTimeMillis() - startTime;
+        task.job.taskFailed(task, "Analysis task timeout after " + elapsed + " ms");
+        LOG.warn("Analysis task {} timed out after {} ms", task, elapsed);
         return true;
     }
 

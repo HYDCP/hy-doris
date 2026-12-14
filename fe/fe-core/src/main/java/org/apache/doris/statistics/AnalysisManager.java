@@ -612,7 +612,14 @@ public class AnalysisManager implements Writable {
         }
         // KILL and task completion arbitrate using the same active task map.
         synchronized (tasks) {
-            if (analysisJobIdToTaskMap.get(info.jobId) != tasks) {
+            if (analysisJobIdToTaskMap.get(info.jobId) != tasks
+                    || info.state == AnalysisState.FAILED || info.state == AnalysisState.FINISHED) {
+                return;
+            }
+            // A timeout can win after a worker snapshots its batch but before it reports success.
+            BaseAnalysisTask reportingTask = tasks.get(info.taskId);
+            if (taskState != AnalysisState.FAILED && reportingTask != null
+                    && reportingTask.job != null && reportingTask.job.killed) {
                 return;
             }
             info.state = taskState;
@@ -662,10 +669,9 @@ public class AnalysisManager implements Writable {
                     job.markFailed();
                 } else {
                     job.markFinished();
-                    BaseAnalysisTask completedTask = tasks.get(info.taskId);
-                    if (completedTask != null && completedTask.job != null) {
+                    if (reportingTask != null && reportingTask.job != null) {
                         // Partition fallback can replace the history entry with another AnalysisInfo instance.
-                        AnalysisInfo liveJob = completedTask.job.getJobInfo();
+                        AnalysisInfo liveJob = reportingTask.job.getJobInfo();
                         job.sampleRepairSources = liveJob.sampleRepairSources;
                         job.sampleRepairUnchangedColumns = liveJob.sampleRepairUnchangedColumns;
                     }
@@ -832,18 +838,31 @@ public class AnalysisManager implements Writable {
         Set<String> partitions = requestedPartitions(partitionNames);
         StatisticsPublishLock publishLock = getStatisticsPublishState(tableId);
         StatisticsCache.FollowerUpdate followerUpdate = null;
-        StatisticsRepository.DropStatisticsResult result;
+        DdlException failure;
         publishLock.lock();
         try {
             // A failed or interrupted DROP may leave stored rows even if the table metadata is absent.
-            result = StatisticsRepository.dropStatistics(catalogId, dbId, tableId, columns, partitions);
+            StatisticsRepository.DropStatisticsResult result =
+                    StatisticsRepository.dropStatistics(catalogId, dbId, tableId, columns, partitions);
+            failure = result.failure();
             if (result.anyDeleteSucceeded()) {
                 try {
-                    // Invalidate the requested scope after any successful delete. Background DDL cleanup keeps
-                    // TableStatsMeta and its update counters; an explicit whole-table DROP removes it on success.
-                    invalidateLocalStats(catalogId, dbId, tableId, columns, findTableStatsStatus(tableId),
-                            partitionNames);
-                    if (!backgroundCleanup && columns == null && partitions == null && result.failure() == null) {
+                    boolean remove = !backgroundCleanup && columns == null && partitions == null && failure == null;
+                    TableStatsMeta stats = findTableStatsStatus(tableId);
+                    try {
+                        invalidateLocalStats(catalogId, dbId, tableId, columns, stats, partitionNames);
+                    } catch (RuntimeException e) {
+                        // A cache error is not a catalog miss. Report it, but still journal the committed deletion.
+                        if (!remove && stats != null) {
+                            stats.invalidateWithoutCatalog(columns, partitions != null);
+                        }
+                        if (failure == null) {
+                            failure = new DdlException("Failed to invalidate local statistics for table " + tableId, e);
+                        } else {
+                            failure.addSuppressed(e);
+                        }
+                    }
+                    if (remove) {
                         removeTableStats(tableId);
                     }
                     logCurrentTableStats(tableId);
@@ -863,8 +882,8 @@ public class AnalysisManager implements Writable {
                 }
             }
         }
-        if (result.failure() != null) {
-            throw result.failure();
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -958,34 +977,32 @@ public class AnalysisManager implements Writable {
     public void invalidateLocalStats(long catalogId, long dbId, long tableId, Set<String> columns,
                                      TableStatsMeta tableStats, PartitionNames partitionNames) {
         Set<String> partitions = requestedPartitions(partitionNames);
+        StatisticsCache statsCache = Env.getCurrentEnv().getStatisticsCache();
+        TableIf table;
+        Set<String> selectedColumns;
+        Set<String> partNames;
+        boolean allPartition;
+        long rowCount;
         try {
-            invalidateStatsFromCatalog(catalogId, dbId, tableId, columns, tableStats, partitions);
+            table = StatisticsUtil.findTable(catalogId, dbId, tableId);
+            selectedColumns = columns == null ? table.getSchemaAllIndexes(false).stream()
+                    .map(Column::getName).collect(Collectors.toSet()) : columns;
+            boolean partitioned = table.isPartitionedTable();
+            allPartition = !partitioned || partitions == null;
+            partNames = partitioned ? (allPartition ? table.getPartitionNames() : partitions) : Collections.emptySet();
+            rowCount = tableStats == null ? 0 : table.getRowCount();
         } catch (RuntimeException e) {
-            // A committed DELETE must still invalidate local state and reach the journal if HMS is unavailable.
+            // Only catalog access can trigger the more expensive cache scan.
             LOG.warn("Cannot resolve statistics for table {}.{}.{}, invalidating by cache key",
                     catalogId, dbId, tableId, e);
             if (tableStats != null) {
                 tableStats.invalidateWithoutCatalog(columns, partitions != null);
             }
-            Env.getCurrentEnv().getStatisticsCache().invalidateByKey(catalogId, dbId, tableId, columns, partitions);
-        }
-    }
-
-    private void invalidateStatsFromCatalog(long catalogId, long dbId, long tableId, Set<String> columns,
-            TableStatsMeta tableStats, Set<String> partitions) {
-        TableIf table = StatisticsUtil.findTable(catalogId, dbId, tableId);
-        StatisticsCache statsCache = Env.getCurrentEnv().getStatisticsCache();
-        if (columns == null) {
-            columns = table.getSchemaAllIndexes(false)
-                .stream().map(Column::getName).collect(Collectors.toSet());
+            statsCache.invalidateByKey(catalogId, dbId, tableId, columns, partitions);
+            return;
         }
 
-        boolean partitioned = table.isPartitionedTable();
-        boolean allPartition = !partitioned || partitions == null;
-        Set<String> partNames = partitioned
-                ? (allPartition ? table.getPartitionNames() : partitions) : Collections.emptySet();
-
-        for (String column : columns) {
+        for (String column : selectedColumns) {
             List<Long> indexIds = Lists.newArrayList();
             if (table instanceof OlapTable) {
                 indexIds = ((OlapTable) table).getMvColumnIndexIds(column);
@@ -1025,7 +1042,7 @@ public class AnalysisManager implements Writable {
         }
         if (tableStats != null) {
             tableStats.userInjected = false;
-            tableStats.rowCount = table.getRowCount();
+            tableStats.rowCount = rowCount;
         }
     }
 

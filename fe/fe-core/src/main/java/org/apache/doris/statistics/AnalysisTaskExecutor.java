@@ -85,7 +85,7 @@ public class AnalysisTaskExecutor {
                         - (System.currentTimeMillis() - taskWrapper.getStartTime());
                 taskWrapper.get(timeout < 0 ? 0 : timeout, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
-                taskWrapper.cancel(e.getMessage());
+                taskWrapper.timeout();
             } catch (ExecutionException | CancellationException ignored) {
                 // The worker owns failure reporting, including other tasks buffered in the same batch.
             }

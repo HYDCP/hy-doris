@@ -91,7 +91,7 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void deregisterJob() {
+            public void clearTaskMetadata() {
             }
         };
         AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
@@ -109,7 +109,7 @@ public class AnalysisJobTest {
     @Test
     public void testAppendBufTest2(@Mocked AnalysisInfo analysisInfo, @Mocked OlapAnalysisTask olapAnalysisTask) {
         AtomicInteger writeBufInvokeTimes = new AtomicInteger();
-        AtomicInteger deregisterTimes = new AtomicInteger();
+        AtomicInteger cleanupTimes = new AtomicInteger();
 
         new MockUp<AnalysisJob>() {
             @Mock
@@ -122,8 +122,8 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void deregisterJob() {
-                deregisterTimes.getAndIncrement();
+            public void clearTaskMetadata() {
+                cleanupTimes.getAndIncrement();
             }
         };
         AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
@@ -133,9 +133,9 @@ public class AnalysisJobTest {
         job.buf = new ArrayList<>();
 
         job.appendBuf(olapAnalysisTask, Arrays.asList(new ColStatsData()));
-        // all task finished, should write and deregister this job
+        // all task finished, should write and clear task metadata
         Assertions.assertEquals(1, writeBufInvokeTimes.get());
-        Assertions.assertEquals(1, deregisterTimes.get());
+        Assertions.assertEquals(1, cleanupTimes.get());
     }
 
     @Test
@@ -153,7 +153,7 @@ public class AnalysisJobTest {
             }
 
             @Mock
-            public void deregisterJob() {
+            public void clearTaskMetadata() {
             }
         };
         AnalysisJob job = new AnalysisJob(withPublication(analysisInfo), Arrays.asList(olapAnalysisTask));
@@ -289,7 +289,7 @@ public class AnalysisJobTest {
             public void updateTaskState(AnalysisState state, String message) {}
 
             @Mock
-            public void deregisterJob() {}
+            public void clearTaskMetadata() {}
         };
         new MockUp<StatisticsCache>() {
             @Mock
@@ -410,7 +410,7 @@ public class AnalysisJobTest {
             }
 
             @Override
-            public void deregisterJob() {
+            public void clearTaskMetadata() {
             }
         };
         ReentrantLock lock = (ReentrantLock) job.analysisManager.getStatisticsPublishLock(info.tblId);
@@ -631,7 +631,7 @@ public class AnalysisJobTest {
             }
 
             @Override
-            public void deregisterJob() {}
+            public void clearTaskMetadata() {}
         };
         job.appendColumnStats(writingTask, new ColStatsData(), false);
         Assertions.assertEquals(Arrays.asList(AnalysisState.FAILED, AnalysisState.FAILED), states);
@@ -666,7 +666,7 @@ public class AnalysisJobTest {
             }
 
             @Override
-            public void deregisterJob() {}
+            public void clearTaskMetadata() {}
         };
         ReentrantLock lock = (ReentrantLock) job.analysisManager.getStatisticsPublishLock(tableId);
         StatisticsCache cache = Env.getCurrentEnv().getStatisticsCache();

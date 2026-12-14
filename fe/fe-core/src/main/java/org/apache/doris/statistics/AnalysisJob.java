@@ -67,7 +67,9 @@ public class AnalysisJob {
 
     protected volatile boolean killed;
 
-    protected long start;
+    // Guarded by taskStateLock. A cancelled Future can still be scanning partitions or committing an INSERT.
+    private int activeWorkers;
+    private boolean cleanupPending;
 
     protected AnalysisInfo jobInfo;
 
@@ -83,7 +85,6 @@ public class AnalysisJob {
         this.queryingTask = new HashSet<>(queryingTask);
         this.queryFinished = new HashSet<>();
         this.buf = new ArrayList<>();
-        start = System.currentTimeMillis();
         this.jobInfo = jobInfo;
         this.analysisManager = Env.getCurrentEnv().getAnalysisManager();
     }
@@ -95,6 +96,9 @@ public class AnalysisJob {
     public void appendBuf(BaseAnalysisTask task, List<ColStatsData> statsData) {
         try (BatchPublication publication = new BatchPublication()) {
             synchronized (this) {
+                if (killed) {
+                    return;
+                }
                 if (statsData.isEmpty()) {
                     rememberUnchangedColumn(task);
                 }
@@ -106,6 +110,9 @@ public class AnalysisJob {
     public void appendColumnStats(BaseAnalysisTask task, ColStatsData stats, boolean sampled) {
         try (BatchPublication publication = new BatchPublication()) {
             synchronized (this) {
+                if (killed) {
+                    return;
+                }
                 pendingCacheUpdates.add(stats);
                 if (sampled && jobInfo.jobType == AnalysisInfo.JobType.SYSTEM && SampleStatsRepair.supports(task.tbl)
                         && stats.isInconsistentAllNullSample()) {
@@ -171,7 +178,9 @@ public class AnalysisJob {
             try {
                 flushBuffer(publication);
             } finally {
-                deregisterJob();
+                if (!killed) {
+                    clearTaskMetadata();
+                }
             }
         } else if (buf.size() >= StatisticsUtil.getInsertMergeCount()) {
             flushBuffer(publication);
@@ -197,12 +206,11 @@ public class AnalysisJob {
         }
     }
 
-    public void updateTaskState(AnalysisState state, String msg) {
+    void updateTaskState(AnalysisState state, String msg) {
         List<BaseAnalysisTask> pending = Collections.emptyList();
         List<BaseAnalysisTask> finished;
         synchronized (taskStateLock) {
             if (state == AnalysisState.FAILED) {
-                killed = true;
                 pending = new ArrayList<>(queryingTask);
             } else if (state != AnalysisState.FINISHED || killed) {
                 return;
@@ -212,7 +220,7 @@ public class AnalysisJob {
         long time = System.currentTimeMillis();
         for (BaseAnalysisTask task : pending) {
             analysisManager.updateTaskStatus(task.info, state, msg, time);
-            task.cancel();
+            cancelTask(task);
         }
         for (BaseAnalysisTask task : finished) {
             analysisManager.updateTaskStatus(task.info, state, msg, time);
@@ -406,31 +414,67 @@ public class AnalysisJob {
         }
     }
 
-    public void taskFailed(BaseAnalysisTask task, String reason) {
+    boolean startWorker() {
+        synchronized (taskStateLock) {
+            if (killed) {
+                return false;
+            }
+            activeWorkers++;
+            return true;
+        }
+    }
+
+    void finishWorker() {
+        synchronized (taskStateLock) {
+            if (--activeWorkers != 0 || !cleanupPending) {
+                return;
+            }
+        }
+        clearTaskMetadata();
+    }
+
+    void taskFailed(BaseAnalysisTask task, String reason) {
+        synchronized (taskStateLock) {
+            // An earlier batch can still be notifying followers after its tasks have finished.
+            if (killed || (!queryingTask.contains(task) && !queryFinished.contains(task))) {
+                return;
+            }
+            killed = true;
+        }
+        // Never wait on the writer's monitor or cancel an INSERT that might already have committed.
         try {
             updateTaskState(AnalysisState.FAILED, reason);
         } finally {
-            deregisterJob();
+            clearTaskMetadata();
         }
     }
 
     public void cancel() {
         markKilled();
         for (BaseAnalysisTask task : snapshotTasks(queryingTask)) {
-            try {
-                task.cancel();
-            } catch (RuntimeException e) {
-                LOG.warn("Failed to cancel sync analysis task {}", task, e);
-            }
+            cancelTask(task);
         }
     }
 
-    public void deregisterJob() {
+    private void cancelTask(BaseAnalysisTask task) {
+        try {
+            task.cancel();
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to cancel analysis task {}", task, e);
+        }
+    }
+
+    void clearTaskMetadata() {
         List<BaseAnalysisTask> tasks;
         synchronized (taskStateLock) {
+            if (activeWorkers != 0) {
+                cleanupPending = true;
+                return;
+            }
             jobInfo.sampleRepairSources = null;
             // A synchronous ANALYZE publishes its metadata after the tasks finish.
             if (killed) {
+                clearBuffer();
                 jobInfo.sampleRepairUnchangedColumns = null;
             }
             tasks = new ArrayList<>(queryingTask);
