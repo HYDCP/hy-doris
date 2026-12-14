@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
@@ -66,7 +67,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -267,81 +267,40 @@ public class AnalysisManagerTest {
         Assertions.assertTrue(cancellingTask.job.killed);
     }
 
-    // test build sync job
     @Test
-    public void testBuildAndAssignJob1() throws Exception {
-        AnalysisInfo analysisInfo = new AnalysisInfoBuilder().setJobColumns(new HashSet<>()).build();
-        new MockUp<StatisticsUtil>() {
+    public void testBuildAndAssignSyncJobSkipsEmptyColumns() throws Exception {
+        AnalysisInfo info = new AnalysisInfoBuilder().setJobColumns(new HashSet<>()).build();
+        BaseAnalysisTask task = Mockito.mock(BaseAnalysisTask.class);
+        AtomicInteger updates = new AtomicInteger();
+        AnalysisManager manager = new AnalysisManager() {
+            @Override
+            public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt stmt) {
+                return info;
+            }
 
-            @Mock
-            public boolean statsTblAvailable() {
-                return true;
+            @Override
+            public void createTaskForEachColumns(AnalysisInfo job, Map<Long, BaseAnalysisTask> tasks, boolean isSync) {
+                Assertions.assertTrue(isSync);
+                tasks.put(1L, task);
+            }
+
+            @Override
+            public void updateTableStats(AnalysisInfo job) {
+                updates.incrementAndGet();
             }
         };
-        new MockUp<AnalysisManager>() {
-
-            @Mock
-            public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt stmt) throws DdlException {
-                return analysisInfo;
-            }
-
-            @Mock
-            @VisibleForTesting
-            public void createTaskForExternalTable(AnalysisInfo jobInfo,
-                    Map<Long, BaseAnalysisTask> analysisTasks,
-                    boolean isSync) throws DdlException {
-                // DO NOTHING
-            }
-
-            @Mock
-            public void createTaskForEachColumns(AnalysisInfo jobInfo, Map<Long, BaseAnalysisTask> analysisTasks,
-                    boolean isSync) throws DdlException {
-                // DO NOTHING
-            }
-
-            @Mock
-            public void syncExecute(Collection<BaseAnalysisTask> tasks) {
-                // DO NOTHING
-            }
-
-            @Mock
-            public void updateTableStats(AnalysisInfo jobInfo) {
-                // DO NOTHING
-            }
-        };
-        AnalyzeTblStmt analyzeTblStmt = new AnalyzeTblStmt(new TableName("test"),
-                new PartitionNames(false, new ArrayList<String>() {
-                    {
-                        add("p1");
-                        add("p2");
-                    }
-                }), new ArrayList<String>() {
-                    {
-                        add("c1");
-                        add("c2");
-                    }
-        }, new AnalyzeProperties(new HashMap<String, String>() {
-            {
-                put(AnalyzeProperties.PROPERTY_SYNC, "true");
-            }
-        }));
-
-        AnalysisManager analysisManager = new AnalysisManager();
-        Assertions.assertNull(analysisManager.buildAndAssignJob(analyzeTblStmt));
-        analysisInfo.jobColumns.add(Pair.of("index1", "c1"));
-        analysisManager.buildAndAssignJob(analyzeTblStmt);
-        new Expectations() {
-            {
-                analysisManager.syncExecute((Collection<BaseAnalysisTask>) any);
-                times = 1;
-                analysisManager.updateTableStats((AnalysisInfo) any);
-                times = 1;
-                // Jmockit would try to invoke this method with `null` when initiate instance of Expectations
-                // and cause NPE, comment these lines until find other way to test behavior that don't invoke something.
-                // analysisManager.persistAnalysisJob((AnalysisInfo) any);
-                // times = 0;
-            }
-        };
+        AnalyzeTblStmt stmt = new AnalyzeTblStmt(new TableName("test"), null, Collections.singletonList("c1"),
+                new AnalyzeProperties(new HashMap<>(Collections.singletonMap(AnalyzeProperties.PROPERTY_SYNC, "true"))));
+        try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
+            context.call();
+            Assertions.assertNull(manager.buildAndAssignJob(stmt));
+            Mockito.verify(task, Mockito.never()).execute();
+            Assertions.assertEquals(0, updates.get());
+            info.jobColumns.add(Pair.of("index1", "c1"));
+            Assertions.assertNull(manager.buildAndAssignJob(stmt));
+            Mockito.verify(task).execute();
+            Assertions.assertEquals(1, updates.get());
+        }
     }
 
     @Test
@@ -473,11 +432,6 @@ public class AnalysisManagerTest {
             public void createTaskForEachColumns(AnalysisInfo jobInfo, Map<Long, BaseAnalysisTask> analysisTasks,
                     boolean isSync) throws DdlException {
                 analysisTasks.put(1L, analysisTask);
-            }
-
-            @Mock
-            public void syncExecute(Collection<BaseAnalysisTask> tasks) {
-                // DO NOTHING
             }
 
             @Mock

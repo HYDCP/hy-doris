@@ -82,9 +82,11 @@ public class AnalysisJob {
         this.buf = new ArrayList<>();
         start = System.currentTimeMillis();
         this.jobInfo = jobInfo;
-        this.statisticsPublication = jobInfo.statisticsPublication;
-        jobInfo.statisticsPublication = null;
         this.analysisManager = Env.getCurrentEnv().getAnalysisManager();
+        // Preserve the generation captured before reading the baseline, including while the job was queued.
+        this.statisticsPublication = jobInfo.statisticsPublication != null
+                ? jobInfo.statisticsPublication : analysisManager.captureStatisticsPublication(jobInfo.tblId);
+        jobInfo.statisticsPublication = null;
     }
 
     public void taskDoneWithoutData(BaseAnalysisTask task) {
@@ -231,13 +233,11 @@ public class AnalysisJob {
             clearBuffer();
             return;
         }
-        // Serialize replacement of a sampled result with other publications for this table.
+        // Check and publish under the same table lock as DROP STATS.
         Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
         publishLock.lock();
         try {
-            if (statisticsPublication != null) {
-                statisticsPublication.checkCurrent();
-            }
+            statisticsPublication.checkCurrent();
             publishBufferedStats(publication);
         } finally {
             publishLock.unlock();
@@ -425,8 +425,13 @@ public class AnalysisJob {
     }
 
     public void cancel() {
+        markKilled();
         for (BaseAnalysisTask task : snapshotTasks(queryingTask)) {
-            task.cancel();
+            try {
+                task.cancel();
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to cancel sync analysis task {}", task, e);
+            }
         }
     }
 

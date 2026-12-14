@@ -160,6 +160,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         SampleRepairRecord claim = null;
         AnalysisInfo job = null;
         try {
+            AnalysisManager.StatisticsPublication publication = manager.captureStatisticsPublication(key.tableId);
             if (!repair.isCurrent(table, manager)) {
                 if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
                     return false;
@@ -194,6 +195,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
                 queue.complete(claim, SampleRepairRecord.State.INVALID);
                 return false;
             }
+            job.statisticsPublication = publication;
             job.sampleRepair = repair;
             job.sampleRepairClaim = claim;
             if (!StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
@@ -292,8 +294,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         boolean isSampleAnalyze = analysisMethod.equals(AnalysisMethod.SAMPLE);
         OlapTable olapTable = table instanceof OlapTable ? (OlapTable) table : null;
         AnalysisManager manager = Env.getServingEnv().getAnalysisManager();
-        AnalysisManager.StatisticsPublication publication = manager.captureStatisticsPublication(
-                table, enablePartition && analysisMethod == AnalysisMethod.FULL);
+        AnalysisManager.StatisticsPublication publication = manager.captureStatisticsPublication(table.getId());
         TableStatsMeta tableStatsStatus = manager.findTableStatsStatus(table.getId());
         // The sample readiness check may remove statistics from an empty table.
         if (isSampleAnalyze && (!table.autoAnalyzeEnabled()
@@ -434,8 +435,8 @@ public class StatisticsAutoCollector extends MasterDaemon {
         Map<Long, BaseAnalysisTask> analysisTasks = new HashMap<>();
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
         analysisManager.createTaskForEachColumns(jobInfo, analysisTasks, false);
-        Env.getCurrentEnv().getAnalysisManager().constructJob(jobInfo, analysisTasks.values());
-        Env.getCurrentEnv().getAnalysisManager().registerSysJob(jobInfo, analysisTasks);
+        analysisManager.constructJob(jobInfo, analysisTasks.values());
+        analysisManager.registerSysJob(jobInfo, analysisTasks);
         Future<?>[] futures = new Future[analysisTasks.values().size()];
         int i = 0;
         for (BaseAnalysisTask task : analysisTasks.values()) {

@@ -52,6 +52,8 @@ import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -63,6 +65,41 @@ import java.util.Map;
 import java.util.Set;
 
 public class OlapAnalysisTaskTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void defaultFullUsesPartitionSettingCapturedAtCreation(boolean enabledAtCreation) throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        List<String> paths = new ArrayList<>();
+        OlapAnalysisTask task = new OlapAnalysisTask() {
+            @Override
+            protected void doPartitionTable() {
+                paths.add("partition");
+            }
+
+            @Override
+            protected Map<String, String> buildSqlParams() {
+                return Maps.newHashMap();
+            }
+
+            @Override
+            protected void runQuery(String sql) {
+                paths.add("table");
+            }
+        };
+        task.tbl = table;
+        task.info = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.FULL)
+                .setEnablePartition(enabledAtCreation).build();
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public boolean enablePartitionAnalyze() {
+                return !enabledAtCreation;
+            }
+        };
+        task.doFull();
+        Assertions.assertEquals(Collections.singletonList(enabledAtCreation ? "partition" : "table"), paths);
+    }
 
     @Test
     public void testManualFullAnalyzeRebuildsUnverifiedPartitions() throws Exception {

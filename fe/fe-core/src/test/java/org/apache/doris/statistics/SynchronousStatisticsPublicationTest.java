@@ -59,7 +59,6 @@ import org.mockito.Mockito;
 
 import java.io.StringReader;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -70,6 +69,8 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 class SynchronousStatisticsPublicationTest {
     private static final long TABLE_ID = 101;
@@ -170,33 +171,15 @@ class SynchronousStatisticsPublicationTest {
             dropFinished.countDown();
             try {
                 Assertions.assertTrue(releaseTask.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-                // Raise a real batch conflict after cancellation has already been requested.
-                try (AnalysisJob.BatchPublication publication = new AnalysisJob.BatchPublication()) {
-                    task.job.flushBuffer(publication);
-                }
+                // Report a real conflict even if cancellation has already stopped batch writes.
+                task.job.statisticsPublication.checkCurrent();
             } finally {
                 taskFinished.countDown();
             }
         };
         StmtExecutor stmtExecutor = new StmtExecutor(fixture.context,
                 new AnalyzeDBStmt("internal", "db", fixture.properties));
-        FutureTask<Void> execution = new FutureTask<>(() -> {
-            fixture.context.setThreadLocalInfo();
-            try {
-                RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
-                        () -> fixture.manager.buildAnalysisInfosForDB(fixture.database, fixture.properties));
-                if (reason == AbortReason.INTERRUPT) {
-                    Assertions.assertInstanceOf(InterruptedException.class, failure.getCause());
-                    Assertions.assertTrue(Thread.currentThread().isInterrupted());
-                } else {
-                    Assertions.assertEquals("User Cancelled or Timeout.", failure.getMessage());
-                }
-            } finally {
-                Thread.interrupted();
-                ConnectContext.remove();
-            }
-            return null;
-        });
+        FutureTask<Void> execution = fixture.abortedAnalyze(reason);
         Thread requester = new Thread(execution, "sync-statistics-publication-test");
         requester.setDaemon(true);
         requester.start();
@@ -222,6 +205,162 @@ class SynchronousStatisticsPublicationTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"CANCEL, false", "TIMEOUT, false", "INTERRUPT, false",
+            "CANCEL, true", "TIMEOUT, true", "INTERRUPT, true"})
+    void abortDuringFinalPublishLockWaitStopsDatabaseAnalyze(AbortReason reason, boolean drop) throws Exception {
+        Fixture fixture = new Fixture(false);
+        fixture.context.setExecutor(new StmtExecutor(fixture.context,
+                new AnalyzeDBStmt("internal", "db", fixture.properties)));
+        ReentrantLock lock = (ReentrantLock) fixture.manager.getStatisticsPublishLock(TABLE_ID);
+        CountDownLatch batchDone = new CountDownLatch(1);
+        CountDownLatch finishWorker = new CountDownLatch(1);
+        fixture.taskAction = task -> {
+            task.job.taskDoneWithoutData(task);
+            if (task.info.tblId == TABLE_ID) {
+                batchDone.countDown();
+                Assertions.assertTrue(finishWorker.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            }
+        };
+        FutureTask<Void> execution = fixture.abortedAnalyze(reason);
+        Thread requester = new Thread(execution, "sync-analyze-waiting-for-publication");
+        requester.setDaemon(true);
+        requester.start();
+        Runnable abortWhileQueued = () -> {
+            Assertions.assertTrue(lock.isHeldByCurrentThread());
+            finishWorker.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+            while (!lock.hasQueuedThread(requester) && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            Assertions.assertTrue(lock.hasQueuedThread(requester));
+            if (reason == AbortReason.INTERRUPT) {
+                requester.interrupt();
+            } else {
+                fixture.context.cancelQuery(reason == AbortReason.TIMEOUT ? Status.TIMEOUT : Status.CANCELLED);
+            }
+        };
+        try {
+            Assertions.assertTrue(batchDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            if (drop) {
+                fixture.firstDelete = abortWhileQueued;
+                fixture.manager.dropStats(fixture.drop);
+                Assertions.assertEquals(2, fixture.deletes.size());
+            } else {
+                lock.lock();
+                try {
+                    abortWhileQueued.run();
+                    // Cancellation must not wait for the other publisher to release the lock.
+                    execution.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } finally {
+                    lock.unlock();
+                }
+            }
+            execution.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Assertions.assertEquals(Collections.singletonList(TABLE_ID), fixture.visited);
+            Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+            Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID + 1));
+        } finally {
+            finishWorker.countDown();
+            execution.cancel(true);
+        }
+    }
+
+    @Test
+    void cancelAfterFirstPublicationStopsNextTableAndAllowsRetryOnSameConnection() throws Exception {
+        Fixture fixture = new Fixture(false);
+        fixture.context.setExecutor(new StmtExecutor(fixture.context,
+                new AnalyzeDBStmt("internal", "db", fixture.properties)));
+        fixture.afterPublication = () -> fixture.context.cancelQuery(Status.CANCELLED);
+
+        RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                () -> fixture.manager.buildAnalysisInfosForDB(fixture.database, fixture.properties));
+        Assertions.assertEquals("User Cancelled or Timeout.", failure.getMessage());
+        Assertions.assertEquals(Collections.singletonList(TABLE_ID), fixture.visited);
+        Assertions.assertNotNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID + 1));
+
+        fixture.afterPublication = () -> { };
+        fixture.manager.buildAndAssignJob(fixture.statement(fixture.tables.get(1)));
+        Assertions.assertNotNull(fixture.manager.findTableStatsStatus(TABLE_ID + 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void hmsUsesPartitionSettingCapturedAtJobCreation(boolean enabled) throws Exception {
+        Fixture fixture = new Fixture(true);
+        fixture.enablePartition = enabled;
+        HMSExternalTable table = (HMSExternalTable) fixture.tables.get(0);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        Mockito.when(table.getPartitionColumns()).thenReturn(Collections.singletonList(new Column("c1", Type.INT)));
+        Mockito.when(table.getPartitionNames()).thenReturn(Collections.singleton("c1=10"));
+        List<String> paths = new ArrayList<>();
+        fixture.hmsTask = new HMSAnalysisTask() {
+            @Override
+            public void doExecute() throws Exception {
+                fixture.enablePartition = !enabled;
+                super.doExecute();
+            }
+
+            @Override
+            protected void doPartitionTable() {
+                paths.add("partition");
+                job.taskDoneWithoutData(this);
+            }
+
+            @Override
+            protected void runQuery(String sql) {
+                paths.add(sql.contains(" FROM ") ? "table" : "metadata");
+                job.taskDoneWithoutData(this);
+            }
+        };
+
+        fixture.manager.buildAndAssignJob(fixture.statement(table));
+        Assertions.assertEquals(Collections.singletonList(enabled ? "partition" : "metadata"), paths);
+    }
+
+    @Test
+    void hmsPublicationConflictDoesNotFallBackToScanningTheTable() throws Exception {
+        Fixture fixture = new Fixture(true);
+        HMSExternalTable table = (HMSExternalTable) fixture.tables.get(0);
+        Mockito.when(table.getPartitionColumns()).thenReturn(Collections.singletonList(new Column("c1", Type.INT)));
+        Mockito.when(table.getPartitionNames()).thenReturn(Collections.singleton("c1=10"));
+        List<String> queries = new ArrayList<>();
+        fixture.hmsTask = new HMSAnalysisTask() {
+            @Override
+            protected void runQuery(String sql) {
+                queries.add(sql);
+                Assertions.assertDoesNotThrow(() -> fixture.manager.dropStats(fixture.drop));
+                job.appendColumnStats(this, new ColStatsData(), false);
+            }
+        };
+        fixture.manager.buildAnalysisInfosForDB(fixture.database, fixture.properties);
+
+        Assertions.assertEquals(1, queries.size());
+        Assertions.assertFalse(queries.get(0).contains(" FROM "));
+        Assertions.assertEquals(2, fixture.deletes.size());
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertNotNull(fixture.manager.findTableStatsStatus(TABLE_ID + 1));
+    }
+
+    @Test
+    void hmsMissingMetadataStillFallsBackToSql() throws Exception {
+        Fixture fixture = new Fixture(true);
+        HMSExternalTable table = (HMSExternalTable) fixture.tables.get(0);
+        List<String> queries = new ArrayList<>();
+        fixture.hmsTask = new HMSAnalysisTask() {
+            @Override
+            protected void runQuery(String sql) {
+                queries.add(sql);
+                job.taskDoneWithoutData(this);
+            }
+        };
+        fixture.manager.buildAndAssignJob(fixture.statement(table));
+        Assertions.assertEquals(1, queries.size());
+        Assertions.assertTrue(queries.get(0).contains(" FROM `hive`.`db`.`t1`"));
+        Assertions.assertNotNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+    }
+
     private interface TaskAction {
         void run(BaseAnalysisTask task) throws Exception;
     }
@@ -239,13 +378,23 @@ class SynchronousStatisticsPublicationTest {
                 AnalyzeProperties.PROPERTY_SYNC, "true")));
         private final ConnectContext context = new ConnectContext();
         private Runnable beforeFinal = () -> { };
+        private Runnable afterPublication = () -> { };
         private TaskAction taskAction = task -> task.job.taskDoneWithoutData(task);
         private int tasksPerTable = 1;
+        private Runnable firstDelete = () -> { };
+        private HMSAnalysisTask hmsTask;
+        private boolean enablePartition;
         private final AnalysisManager manager = new AnalysisManager() {
             @Override
-            protected AnalysisInfo buildAndAssignJob(AnalyzeTblStmt stmt) throws DdlException {
+            public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt stmt) {
                 visited.add(stmt.getTable().getId());
-                return super.buildAndAssignJob(stmt);
+                return super.buildAnalysisJobInfo(stmt);
+            }
+
+            @Override
+            public void updateTableStats(AnalysisInfo jobInfo) {
+                super.updateTableStats(jobInfo);
+                afterPublication.run();
             }
 
             @Override
@@ -256,6 +405,7 @@ class SynchronousStatisticsPublicationTest {
                         @Override
                         public void doExecute() throws Exception {
                             taskAction.run(this);
+                            beforeFinal.run();
                         }
 
                         @Override
@@ -266,6 +416,11 @@ class SynchronousStatisticsPublicationTest {
                         protected void deleteNotExistPartitionStats(AnalysisInfo jobInfo) {
                         }
                     };
+                    if (hmsTask != null && info.tblId == TABLE_ID) {
+                        hmsTask.setTable((HMSExternalTable) tables.get(0));
+                        hmsTask.col = new Column("c1", Type.INT);
+                        task = hmsTask;
+                    }
                     task.info = new AnalysisInfoBuilder(info).setColName("c" + i).setTaskId(i).build();
                     task.tbl = tables.get((int) (info.tblId - TABLE_ID));
                     task.catalog = catalog;
@@ -273,12 +428,6 @@ class SynchronousStatisticsPublicationTest {
                     tasks.add(task);
                     analysisTasks.put((long) i, task);
                 }
-            }
-
-            @Override
-            public void syncExecute(Collection<BaseAnalysisTask> analysisTasks) {
-                super.syncExecute(analysisTasks);
-                beforeFinal.run();
             }
         };
 
@@ -346,13 +495,16 @@ class SynchronousStatisticsPublicationTest {
                 @Mock
                 protected SessionVariable findConfigFromGlobalSessionVar(String name) {
                     SessionVariable variables = new SessionVariable();
-                    variables.enablePartitionAnalyze = false;
+                    variables.enablePartitionAnalyze = enablePartition;
                     return variables;
                 }
 
                 @Mock
                 public QueryState execUpdate(String sql) {
                     deletes.add(sql);
+                    if (deletes.size() == 1) {
+                        firstDelete.run();
+                    }
                     return new QueryState();
                 }
             };
@@ -369,6 +521,26 @@ class SynchronousStatisticsPublicationTest {
             };
             context.getSessionVariable().parallelSyncAnalyzeTaskNum = 1;
             context.setThreadLocalInfo();
+        }
+
+        private FutureTask<Void> abortedAnalyze(AbortReason reason) {
+            return new FutureTask<>(() -> {
+                context.setThreadLocalInfo();
+                try {
+                    RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                            () -> manager.buildAnalysisInfosForDB(database, properties));
+                    if (reason == AbortReason.INTERRUPT) {
+                        Assertions.assertInstanceOf(InterruptedException.class, failure.getCause());
+                        Assertions.assertTrue(Thread.currentThread().isInterrupted());
+                    } else {
+                        Assertions.assertEquals("User Cancelled or Timeout.", failure.getMessage());
+                    }
+                } finally {
+                    Thread.interrupted();
+                    ConnectContext.remove();
+                }
+                return null;
+            });
         }
 
         private AnalyzeTblStmt statement(TableIf table) throws Exception {

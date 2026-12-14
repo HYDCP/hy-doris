@@ -34,8 +34,11 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.TableStatsDeletionLog;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.util.StatisticsUtil;
@@ -51,8 +54,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -115,8 +118,7 @@ class StatisticsDropPublicationTest {
         Fixture fixture = new Fixture(true);
         TableStatsMeta metadata = fixture.populateStatistics();
         fixture.failOnDelete = 2;
-        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
-                fixture.table, true);
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(TABLE_ID);
 
         DdlException failure = Assertions.assertThrows(DdlException.class,
                 () -> fixture.manager.dropStats(fixture.drop));
@@ -146,8 +148,7 @@ class StatisticsDropPublicationTest {
         Fixture fixture = new Fixture(true);
         TableStatsMeta metadata = fixture.populateStatistics();
         fixture.failOnDelete = failPartitionDelete ? 2 : 0;
-        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
-                fixture.table, true);
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(TABLE_ID);
 
         fixture.manager.new DropStatsTask(0, 0, TABLE_ID, metadata, null, true).run();
         await(fixture.followerInvalidated);
@@ -186,13 +187,89 @@ class StatisticsDropPublicationTest {
     void firstDeleteFailureKeepsCurrentPublicationAndCaches() {
         Fixture fixture = new Fixture(true);
         fixture.failOnDelete = 1;
-        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(
-                fixture.table, true);
+        AnalysisManager.StatisticsPublication publication = fixture.manager.captureStatisticsPublication(TABLE_ID);
         Assertions.assertThrows(DdlException.class, () -> fixture.manager.dropStats(fixture.drop));
         Assertions.assertEquals(1, fixture.deletes);
         Assertions.assertEquals(0, fixture.localInvalidations);
         Assertions.assertEquals(0, fixture.followerInvalidations);
         publication.checkCurrent();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void dropBetweenAsyncBatchesCannotRestoreDeletedColumns(boolean sample) throws Exception {
+        Fixture fixture = new Fixture(false);
+        Mockito.when(fixture.analyze.isSync()).thenReturn(false);
+        Mockito.when(fixture.analyze.getScheduleType()).thenReturn(AnalysisInfo.ScheduleType.ONCE);
+        Mockito.when(fixture.analyze.getSampleRows()).thenReturn(sample ? 5 : 0);
+        Mockito.when(fixture.analyze.getAnalysisMethod()).thenReturn(sample
+                ? AnalysisMethod.SAMPLE : AnalysisMethod.FULL);
+        AnalysisInfo info = fixture.manager.buildAnalysisJobInfo(fixture.analyze);
+        Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
+        for (long id = 1; id <= 2; id++) {
+            BaseAnalysisTask task = new OlapAnalysisTask() {
+                @Override
+                public void doExecute() {
+                    job.appendColumnStats(this, columnStats(this.info.colName), sample);
+                }
+            };
+            task.info = new AnalysisInfoBuilder(info).setColName("c" + id).setTaskId(id).build();
+            task.tbl = fixture.table;
+            task.db = fixture.table.getDatabase();
+            task.catalog = task.db.getCatalog();
+            tasks.put(id, task);
+        }
+        List<String> inserts = new ArrayList<>();
+        new AnalysisJob(info, tasks.values()) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor executor) {
+                inserts.add(executor.getOriginStmt().originStmt);
+                return true;
+            }
+        };
+        fixture.manager.registerSysJob(info, tasks);
+        // With a batch size of one, the first column has been written but the job is still running.
+        AnalysisTaskExecutor executor = Mockito.mock(AnalysisTaskExecutor.class);
+        AnalysisTaskWrapper first = new AnalysisTaskWrapper(executor, tasks.get(1L));
+        first.run();
+        first.get();
+        Assertions.assertEquals(1, inserts.size());
+        Assertions.assertTrue(inserts.get(0).contains("'c1'"));
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+
+        fixture.manager.dropStats(fixture.drop);
+        Assertions.assertEquals(2, fixture.deletes);
+        AnalysisTaskWrapper last = new AnalysisTaskWrapper(executor, tasks.get(2L));
+        last.run();
+        ExecutionException failure = Assertions.assertThrows(ExecutionException.class, last::get);
+        Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class, failure.getCause());
+        Assertions.assertEquals(AnalysisState.FAILED, info.state);
+        Assertions.assertEquals(1, inserts.size());
+        Assertions.assertEquals(Collections.singletonList("c1"), fixture.localColumnUpdates);
+        Assertions.assertEquals(Collections.singletonList("c1"), fixture.columnsSentToFollowers);
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertTrue(fixture.journaledColumns.isEmpty());
+    }
+
+    @Test
+    void dropBeforeJobConstructionRejectsAsyncPartitionAnalysisEvenWithoutNewRows() throws Exception {
+        Fixture fixture = new Fixture(true);
+        Mockito.when(fixture.analyze.isSync()).thenReturn(false);
+        AnalysisInfo info = fixture.manager.buildAnalysisJobInfo(fixture.analyze);
+        fixture.manager.dropStats(fixture.drop);
+
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.tbl = fixture.table;
+        task.info = new AnalysisInfoBuilder(info).setColName("c1").setTaskId(1).build();
+        AnalysisJob job = fixture.manager.constructJob(info, Collections.singletonList(task));
+        Assertions.assertNull(info.statisticsPublication);
+        Assertions.assertThrows(AnalysisManager.StatisticsPublicationConflictException.class,
+                () -> job.taskDoneWithoutData(task));
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+    }
+
+    private static ColStatsData columnStats(String column) {
+        return new ColStatsData(new StatsId("id", 0, 0, TABLE_ID, -1, column, null));
     }
 
     @Test
@@ -203,13 +280,13 @@ class StatisticsDropPublicationTest {
         fixture.beforeSyncPublication = () -> Assertions.assertThrows(DdlException.class,
                 () -> fixture.manager.dropStats(fixture.drop));
         DdlException failure = Assertions.assertThrows(DdlException.class,
-                () -> fixture.manager.buildAndAssignJob(fixture.analyze));
+                fixture::runSync);
         Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class, failure.getCause());
         Assertions.assertTrue(failure.getMessage().contains("Statistics were dropped"));
         Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
 
         fixture.beforeSyncPublication = () -> { };
-        fixture.manager.buildAndAssignJob(fixture.analyze);
+        fixture.runSync();
         Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
     }
 
@@ -225,7 +302,7 @@ class StatisticsDropPublicationTest {
         };
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
-            Future<AnalysisInfo> analyze = executor.submit(() -> fixture.manager.buildAndAssignJob(fixture.analyze));
+            Future<AnalysisInfo> analyze = executor.submit(fixture::runSync);
             await(tasksFinished);
             fixture.manager.dropStats(fixture.drop);
             allowPublication.countDown();
@@ -239,7 +316,7 @@ class StatisticsDropPublicationTest {
             Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
             Assertions.assertTrue(fixture.journaledColumns.isEmpty());
 
-            fixture.manager.buildAndAssignJob(fixture.analyze);
+            fixture.runSync();
             Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
         } finally {
             allowPublication.countDown();
@@ -265,7 +342,7 @@ class StatisticsDropPublicationTest {
                 return null;
             });
             await(dropStarted);
-            fixture.manager.buildAndAssignJob(fixture.analyze);
+            fixture.runSync();
             Assertions.assertEquals(ANALYZE_COLUMNS, fixture.manager.findTableStatsStatus(TABLE_ID).analyzeColumns());
             allowDrop.countDown();
             drop.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -307,6 +384,8 @@ class StatisticsDropPublicationTest {
         private final EditLog editLog = Mockito.mock(EditLog.class);
         private final List<Set<Pair<String, String>>> journaledColumns = new ArrayList<>();
         private final List<String> deleteSqls = new ArrayList<>();
+        private final List<String> localColumnUpdates = new ArrayList<>();
+        private final List<String> columnsSentToFollowers = new ArrayList<>();
         private final CountDownLatch followerInvalidated = new CountDownLatch(1);
         private final DdlException deleteError = new DdlException("injected DELETE failure");
         private int failOnDelete;
@@ -317,12 +396,17 @@ class StatisticsDropPublicationTest {
         private Runnable duringFirstDelete = () -> { };
         private final AnalysisManager manager = new AnalysisManager() {
             @Override
-            public void createTaskForEachColumns(AnalysisInfo job, Map<Long, BaseAnalysisTask> tasks, boolean isSync) {
-            }
-
-            @Override
-            public void syncExecute(Collection<BaseAnalysisTask> tasks) {
-                beforeSyncPublication.run();
+            public void createTaskForEachColumns(AnalysisInfo info, Map<Long, BaseAnalysisTask> tasks, boolean isSync) {
+                OlapAnalysisTask task = new OlapAnalysisTask() {
+                    @Override
+                    public void doExecute() {
+                        job.taskDoneWithoutData(this);
+                        beforeSyncPublication.run();
+                    }
+                };
+                task.tbl = table;
+                task.info = new AnalysisInfoBuilder(info).setColName("c1").setTaskId(1).build();
+                tasks.put(1L, task);
             }
 
             @Override
@@ -373,6 +457,16 @@ class StatisticsDropPublicationTest {
 
             StatisticsCache cache = new StatisticsCache() {
                 @Override
+                void updateLocalColumnStats(ColStatsData data) {
+                    localColumnUpdates.add(data.statsId.colId);
+                }
+
+                @Override
+                void sendColumnStatsToFollowers(List<ColStatsData> stats) {
+                    stats.forEach(data -> columnsSentToFollowers.add(data.statsId.colId));
+                }
+
+                @Override
                 boolean invalidateFollowerStats(InvalidateStatsTarget target) {
                     Assertions.assertEquals(localInvalidations, followerInvalidations + 1);
                     followerInvalidations++;
@@ -392,6 +486,11 @@ class StatisticsDropPublicationTest {
             };
             new MockUp<StatisticsUtil>() {
                 @Mock
+                public AutoCloseConnectContext buildConnectContext(boolean useFileCache) {
+                    return new AutoCloseConnectContext(new ConnectContext());
+                }
+
+                @Mock
                 public TableIf findTable(long catalogId, long dbId, long tableId) {
                     return table;
                 }
@@ -399,9 +498,8 @@ class StatisticsDropPublicationTest {
                 @Mock
                 protected SessionVariable findConfigFromGlobalSessionVar(String varName) {
                     SessionVariable variables = new SessionVariable();
-                    if (enablePartitionAnalyze) {
-                        variables.enablePartitionAnalyze = true;
-                    }
+                    variables.statsInsertMergeItemCount = 1;
+                    variables.enablePartitionAnalyze = enablePartitionAnalyze;
                     return variables;
                 }
 
@@ -419,8 +517,15 @@ class StatisticsDropPublicationTest {
             };
         }
 
+        AnalysisInfo runSync() throws DdlException {
+            try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
+                context.call();
+                return manager.buildAndAssignJob(analyze);
+            }
+        }
+
         TableStatsMeta populateStatistics() throws DdlException {
-            manager.buildAndAssignJob(analyze);
+            runSync();
             TableStatsMeta metadata = manager.findTableStatsStatus(TABLE_ID);
             Assertions.assertNotNull(metadata);
             Assertions.assertEquals(ANALYZE_COLUMNS, metadata.analyzeColumns());

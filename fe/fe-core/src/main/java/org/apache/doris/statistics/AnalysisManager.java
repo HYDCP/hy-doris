@@ -126,6 +126,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
+    private static final long SYNC_CANCEL_CHECK_INTERVAL_MS = 100;
     private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
     private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL = TimeUnit.MINUTES.toNanos(1);
     private final SampleRepairQueue sampleRepairQueue = new SampleRepairQueue(
@@ -171,13 +172,8 @@ public class AnalysisManager implements Writable {
         return statisticsPublishLocks.computeIfAbsent(tableId, id -> new StatisticsPublishLock());
     }
 
-    StatisticsPublication captureStatisticsPublication(TableIf table, boolean partitionAnalyze) {
-        // Asynchronous jobs only fence partition FULL analysis, which reuses the previous statistics baseline.
-        return partitionAnalyze && table instanceof OlapTable && table.isPartitionedTable()
-                ? captureStatisticsPublication(table.getId()) : null;
-    }
-
-    private StatisticsPublication captureStatisticsPublication(long tableId) {
+    // Even jobs without a partition baseline can write several batches before publishing all column metadata.
+    StatisticsPublication captureStatisticsPublication(long tableId) {
         return new StatisticsPublication(getStatisticsPublishState(tableId));
     }
 
@@ -247,8 +243,7 @@ public class AnalysisManager implements Writable {
     protected final NavigableMap<Long, AnalysisInfo> analysisJobInfoMap =
             Collections.synchronizedNavigableMap(new TreeMap<>());
 
-    // Tracking and control sync analyze tasks, keep in mem only
-    private final ConcurrentMap<ConnectContext, SyncTaskCollection> ctxToSyncTask = new ConcurrentHashMap<>();
+    private final ConcurrentMap<ConnectContext, SyncAnalyze> syncAnalyses = new ConcurrentHashMap<>();
 
     private final Map<Long, TableStatsMeta> idToTblStats = new ConcurrentHashMap<>();
 
@@ -297,10 +292,20 @@ public class AnalysisManager implements Writable {
 
     public List<AnalysisInfo> buildAnalysisInfosForDB(DatabaseIf<TableIf> db, AnalyzeProperties analyzeProperties)
             throws AnalysisException {
+        try (SyncAnalyze sync = analyzeProperties.isSync() ? new SyncAnalyze() : null) {
+            return buildAnalysisInfosForDB(db, analyzeProperties, sync);
+        }
+    }
+
+    private List<AnalysisInfo> buildAnalysisInfosForDB(DatabaseIf<TableIf> db, AnalyzeProperties analyzeProperties,
+            @Nullable SyncAnalyze sync) throws AnalysisException {
         List<TableIf> tbls = db.getTables();
         List<AnalysisInfo> analysisInfos = new ArrayList<>();
         List<AnalyzeTblStmt> analyzeStmts = new ArrayList<>();
         for (TableIf table : tbls) {
+            if (sync != null) {
+                sync.checkCancelled();
+            }
             if (table instanceof View) {
                 continue;
             }
@@ -319,7 +324,7 @@ public class AnalysisManager implements Writable {
         }
         for (AnalyzeTblStmt analyzeTblStmt : analyzeStmts) {
             try {
-                analysisInfos.add(buildAndAssignJob(analyzeTblStmt));
+                analysisInfos.add(buildAndAssignJob(analyzeTblStmt, sync));
             } catch (DdlException e) {
                 LOG.warn("Failed to build analyze job: {}",
                         e.getMessage(), e);
@@ -347,6 +352,16 @@ public class AnalysisManager implements Writable {
     @Nullable
     @VisibleForTesting
     protected AnalysisInfo buildAndAssignJob(AnalyzeTblStmt stmt) throws DdlException {
+        try (SyncAnalyze sync = stmt.isSync() ? new SyncAnalyze() : null) {
+            return buildAndAssignJob(stmt, sync);
+        }
+    }
+
+    @Nullable
+    private AnalysisInfo buildAndAssignJob(AnalyzeTblStmt stmt, @Nullable SyncAnalyze sync) throws DdlException {
+        if (sync != null) {
+            sync.checkCancelled();
+        }
         AnalysisInfo jobInfo = buildAnalysisJobInfo(stmt);
         if (jobInfo.jobColumns == null || jobInfo.jobColumns.isEmpty()) {
             // No statistics need to be collected or updated
@@ -360,17 +375,18 @@ public class AnalysisManager implements Writable {
             throw new DdlException(message);
         }
 
-        boolean isSync = stmt.isSync();
         Map<Long, BaseAnalysisTask> analysisTaskInfos = new HashMap<>();
-        createTaskForEachColumns(jobInfo, analysisTaskInfos, isSync);
+        createTaskForEachColumns(jobInfo, analysisTaskInfos, sync != null);
         AnalysisJob job = constructJob(jobInfo, analysisTaskInfos.values());
-        if (isSync) {
+        if (sync != null) {
             try {
-                syncExecute(analysisTaskInfos.values());
-                publishSynchronousStatistics(jobInfo, job.statisticsPublication);
+                sync.execute(job, analysisTaskInfos.values());
             } catch (StatisticsPublicationConflictException e) {
-                // A concurrent DROP fails this table; cancellation and other task failures still abort the command.
+                // Only a DROP conflict is recoverable at the database loop's per-table boundary.
+                sync.checkCancelled();
                 throw new DdlException(e.getMessage(), e);
+            } finally {
+                removeJob(jobInfo.jobId);
             }
             return null;
         }
@@ -380,22 +396,6 @@ public class AnalysisManager implements Writable {
             analysisTaskInfos.values().forEach(taskExecutor::submitTask);
         }
         return jobInfo;
-    }
-
-    private void publishSynchronousStatistics(AnalysisInfo jobInfo, StatisticsPublication publication) {
-        if (publication == null) {
-            jobInfo.state = AnalysisState.FINISHED;
-            updateTableStats(jobInfo);
-            return;
-        }
-        publication.lock.lock();
-        try {
-            publication.checkCurrent();
-            jobInfo.state = AnalysisState.FINISHED;
-            updateTableStats(jobInfo);
-        } finally {
-            publication.lock.unlock();
-        }
     }
 
     private void sendJobId(List<AnalysisInfo> analysisInfos, boolean proxy) {
@@ -522,10 +522,7 @@ public class AnalysisManager implements Writable {
                 (table.getRowCount() <= 0 ? table.fetchRowCount() : table.getRowCount());
         infoBuilder.setRowCount(rowCount);
         boolean enablePartition = StatisticsUtil.enablePartitionAnalyze();
-        // All synchronous jobs, including external tables, publish table metadata after their tasks finish.
-        StatisticsPublication publication = stmt.isSync()
-                ? captureStatisticsPublication(table.getId())
-                : captureStatisticsPublication(table, enablePartition && analysisMethod == AnalysisMethod.FULL);
+        StatisticsPublication publication = captureStatisticsPublication(table.getId());
         TableStatsMeta tableStatsStatus = findTableStatsStatus(table.getId());
         infoBuilder.setUpdateRows(tableStatsStatus == null ? 0 : tableStatsStatus.updatedRows.get());
         long version = 0;
@@ -783,20 +780,6 @@ public class AnalysisManager implements Writable {
             }
         }
         return String.format(progressDisplayTemplate, finished, failed, inProgress, total);
-    }
-
-    @VisibleForTesting
-    public void syncExecute(Collection<BaseAnalysisTask> tasks) {
-        SyncTaskCollection syncTaskCollection = new SyncTaskCollection(tasks);
-        ConnectContext ctx = ConnectContext.get();
-        ThreadPoolExecutor syncExecPool = createThreadPoolForSyncAnalyze();
-        try {
-            ctxToSyncTask.put(ctx, syncTaskCollection);
-            syncTaskCollection.execute(syncExecPool);
-        } finally {
-            syncExecPool.shutdown();
-            ctxToSyncTask.remove(ctx);
-        }
     }
 
     private ThreadPoolExecutor createThreadPoolForSyncAnalyze() {
@@ -1178,9 +1161,9 @@ public class AnalysisManager implements Writable {
     }
 
     public void cancelSyncTask(ConnectContext connectContext) {
-        SyncTaskCollection syncTaskCollection = ctxToSyncTask.get(connectContext);
-        if (syncTaskCollection != null) {
-            syncTaskCollection.cancel();
+        SyncAnalyze sync = syncAnalyses.get(connectContext);
+        if (sync != null) {
+            sync.cancel();
         }
     }
 
@@ -1231,27 +1214,78 @@ public class AnalysisManager implements Writable {
         }
     }
 
-    private static class SyncTaskCollection {
+    // A database ANALYZE has one cancellation lifetime, including the gaps between its tables.
+    private final class SyncAnalyze implements AutoCloseable {
+        private final ConnectContext context = ConnectContext.get();
         private volatile boolean cancelled;
+        private volatile AnalysisJob activeJob;
 
-        public final Collection<BaseAnalysisTask> tasks;
-
-        public SyncTaskCollection(Collection<BaseAnalysisTask> tasks) {
-            this.tasks = tasks;
+        private SyncAnalyze() {
+            syncAnalyses.put(context, this);
         }
 
-        public void cancel() {
+        @Override
+        public void close() {
+            syncAnalyses.remove(context, this);
+        }
+
+        private void cancel() {
             cancelled = true;
-            for (BaseAnalysisTask task : tasks) {
-                try {
-                    task.cancel();
-                } catch (RuntimeException e) {
-                    LOG.warn("Failed to cancel sync analysis task {}", task, e);
-                }
+            AnalysisJob job = activeJob;
+            if (job != null) {
+                job.cancel();
             }
         }
 
-        public void execute(ThreadPoolExecutor executor) {
+        private void checkCancelled() {
+            if (cancelled) {
+                throw new RuntimeException("User Cancelled or Timeout.");
+            }
+        }
+
+        private void execute(AnalysisJob job, Collection<BaseAnalysisTask> tasks) {
+            try {
+                ThreadPoolExecutor executor = createThreadPoolForSyncAnalyze();
+                activeJob = job;
+                try {
+                    checkCancelled();
+                    executeTasks(executor, tasks);
+                } finally {
+                    activeJob = null;
+                    executor.shutdown();
+                }
+                publish(job);
+            } catch (InterruptedException e) {
+                // The pool may still have queued tasks when the requester stops waiting.
+                cancelled = true;
+                try {
+                    job.cancel();
+                } finally {
+                    Thread.currentThread().interrupt();
+                }
+                throw new RuntimeException("Interrupted while waiting for sync analyze tasks.", e);
+            }
+        }
+
+        private void publish(AnalysisJob job) throws InterruptedException {
+            StatisticsPublication publication = job.statisticsPublication;
+            // KILL QUERY and timeout signal cancellation without interrupting the requesting thread.
+            while (!publication.lock.tryLock(SYNC_CANCEL_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                checkCancelled();
+            }
+            try {
+                checkCancelled();
+                publication.checkCurrent();
+                AnalysisInfo jobInfo = job.getJobInfo();
+                jobInfo.state = AnalysisState.FINISHED;
+                updateTableStats(jobInfo);
+            } finally {
+                publication.lock.unlock();
+            }
+        }
+
+        private void executeTasks(ThreadPoolExecutor executor, Collection<BaseAnalysisTask> tasks)
+                throws InterruptedException {
             List<String> colNames = Collections.synchronizedList(new ArrayList<>());
             List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
             CountDownLatch countDownLatch = new CountDownLatch(tasks.size());
@@ -1273,19 +1307,8 @@ public class AnalysisManager implements Writable {
                     }
                 });
             }
-            try {
-                countDownLatch.await();
-            } catch (InterruptedException e) {
-                try {
-                    cancel();
-                } finally {
-                    Thread.currentThread().interrupt();
-                }
-                throw new RuntimeException("Interrupted while waiting for sync analyze tasks.", e);
-            }
-            if (cancelled) {
-                throw new RuntimeException("User Cancelled or Timeout.");
-            }
+            countDownLatch.await();
+            checkCancelled();
             if (!colNames.isEmpty()) {
                 // Do not turn unrelated failures into recoverable per-table errors when both kinds occur.
                 if (failures.stream().allMatch(t -> t instanceof StatisticsPublicationConflictException)) {
