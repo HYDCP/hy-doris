@@ -568,7 +568,7 @@ public class StmtExecutor {
             return null;
         }
         LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-        boolean supportsPlanning = isQuery() || plan instanceof InsertIntoTableCommand
+        boolean supportsPlanning = isQuery() || isInsertSelect(plan)
                 || (plan instanceof CreateTableCommand && ((CreateTableCommand) plan).isCtasCommand());
         if (!supportsPlanning || Config.isCloudMode()
                 || !context.getSessionVariable().isEnablePreloadExternalMetadata()
@@ -773,6 +773,7 @@ public class StmtExecutor {
                     sessionVariable.setQueryTimeoutS(queryTimeoutBeforeSplitHints);
                     queryTimeoutBeforeSplitHints = null;
                 }
+                statementContext.clearEarlySplitHints();
             }
         }
     }
@@ -1403,6 +1404,12 @@ public class StmtExecutor {
         }
     }
 
+    private static boolean isInsertSelect(LogicalPlan plan) {
+        // UnboundInlineTable.getExpressions() would flatten the entire VALUES batch to look for SELECT hints.
+        return plan instanceof InsertIntoTableCommand
+                && !(((InsertIntoTableCommand) plan).getLogicalQuery().child(0) instanceof InlineTable);
+    }
+
     private void forwardToMaster() throws Exception {
         if (parsedStmt instanceof LogicalPlanAdapter && !Config.isCloudMode()) {
             LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
@@ -1410,7 +1417,7 @@ public class StmtExecutor {
                 ((CreateTableCommand) plan).getCtasQuery()
                         .ifPresent(query -> EliminateLogicalSelectHint.applySplitPlanningHints(
                                 query, statementContext));
-            } else if (plan instanceof InsertIntoTableCommand) {
+            } else if (isInsertSelect(plan)) {
                 EliminateLogicalSelectHint.applySplitPlanningHints(
                         ((InsertIntoTableCommand) plan).getPlanningInput(), statementContext);
             } else if (isQuery() && !(plan instanceof Command)) {
@@ -1817,6 +1824,21 @@ public class StmtExecutor {
         }
     }
 
+    void cancelByTimeoutChecker(Status reason, long elapsedMillis) {
+        // A local timer can observe the old session timeout before SET_VAR has been applied.
+        // The first target lock and admission both check the effective budget from the original start time.
+        if (masterOpExecutor == null) {
+            if (!planningDeadline.isActive()) {
+                cancelLocal(reason, true);
+                return;
+            }
+            if (coord == null && planningDeadline.withinOriginalBudget(elapsedMillis)) {
+                return;
+            }
+        }
+        cancel(reason);
+    }
+
     // Because this is called by other thread
     public void cancel(Status cancelReason, boolean needWaitCancelComplete) {
         PlanningDeadline.TerminalException terminal = planningDeadline.cancel(cancelReason);
@@ -1834,6 +1856,10 @@ public class StmtExecutor {
             }
             return;
         }
+        cancelLocal(cancelReason, needWaitCancelComplete);
+    }
+
+    private void cancelLocal(Status cancelReason, boolean needWaitCancelComplete) {
         Optional<InsertOverwriteTableCommand> insertOverwriteTableCommand = getInsertOverwriteTableCommand();
         if (insertOverwriteTableCommand.isPresent()) {
             // If the be scheduling has not been triggered yet, cancel the scheduling first

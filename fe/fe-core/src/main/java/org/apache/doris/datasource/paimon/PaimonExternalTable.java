@@ -27,6 +27,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -41,6 +42,7 @@ import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.mtmv.MTMVTimestampSnapshot;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.BaseAnalysisTask;
 import org.apache.doris.statistics.ExternalAnalysisTask;
@@ -51,6 +53,7 @@ import org.apache.doris.thrift.TTableType;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
@@ -58,6 +61,8 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
@@ -68,6 +73,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -88,6 +94,32 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         return ((PaimonExternalCatalog) catalog).getCatalogType();
     }
 
+    /** Recognize a reloaded MetaCache entry without reading any files or resolving a newer snapshot. */
+    public boolean sameSplitBinding(PaimonExternalTable other) {
+        if (catalog != other.catalog || !catalog.getUseMetaCache().orElse(false)
+                || getId() != other.getId() || getDatabase().getId() != other.getDatabase().getId()
+                || !getOrBuildNameMapping().equals(other.getOrBuildNameMapping())) {
+            return false;
+        }
+        if (paimonTable == other.paimonTable) {
+            return true;
+        }
+        if (!(paimonTable instanceof FileStoreTable) || paimonTable.getClass() != other.paimonTable.getClass()) {
+            return false;
+        }
+        FileStoreTable original = (FileStoreTable) paimonTable;
+        FileStoreTable current = (FileStoreTable) other.paimonTable;
+        // Table IDs are derived from names. A drop/recreate can also reuse the path and schema ID.
+        // Table.uuid() can read schema files, so use the catalog UUID and the loaded schema generation.
+        TableSchema schema = original.schema();
+        TableSchema reloaded = current.schema();
+        return original.location().equals(current.location())
+                && Objects.equals(original.catalogEnvironment().uuid(), current.catalogEnvironment().uuid())
+                && schema.timeMillis() > 0 && schema.timeMillis() == reloaded.timeMillis()
+                && schema.id() == reloaded.id() && schema.equals(reloaded)
+                && original.options().equals(current.options());
+    }
+
     protected synchronized void makeSureInitialized() {
         super.makeSureInitialized();
         if (!objectCreated) {
@@ -97,6 +129,17 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     public Table getPaimonTable(Optional<MvccSnapshot> snapshot) {
         return getOrFetchSnapshotCacheValue(snapshot).getSnapshot().getTable();
+    }
+
+    // Admission must inspect only the table already resolved by the collector.
+    public boolean hasFallbackBranch() {
+        return hasFallbackBranch(paimonTable);
+    }
+
+    private static boolean hasFallbackBranch(Table table) {
+        // Paimon also preserves the fallback reader across snapshot copies.
+        return table instanceof FallbackReadFileStoreTable
+                || StringUtils.isNotBlank(table.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key()));
     }
 
     private PaimonSnapshotCacheValue getPaimonSnapshotCacheValue(Optional<TableSnapshot> tableSnapshot,
@@ -171,6 +214,15 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     public BaseAnalysisTask createAnalysisTask(AnalysisInfo info) {
         makeSureInitialized();
         return new ExternalAnalysisTask(info);
+    }
+
+    @Override
+    public long getRowCount() {
+        Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(this);
+        if (snapshot.isPresent() && ((PaimonMvccSnapshot) snapshot.get()).isPinnedForSplitPlanning()) {
+            return ((PaimonMvccSnapshot) snapshot.get()).getPinnedRowCount();
+        }
+        return super.getRowCount();
     }
 
     @Override
@@ -323,16 +375,33 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     /** Capture the latest-only scan inputs on a worker without consulting the query thread. */
-    public PaimonMvccSnapshot preloadSnapshotMetadata(MvccSnapshot snapshot) {
-        PaimonMetadataCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache();
+    public PaimonMvccSnapshot preloadSnapshotMetadata(MvccSnapshot snapshot, PlanningDeadline deadline)
+            throws AnalysisException {
+        ExternalMetaCacheMgr caches = Env.getCurrentEnv().getExtMetaCacheMgr();
+        PaimonMetadataCache cache = caches.getPaimonMetadataCache();
         PaimonSnapshotCacheValue value = ((PaimonMvccSnapshot) snapshot).getSnapshotCacheValue();
         if (value.getSnapshot().getSnapshotId() == PaimonSnapshot.INVALID_SNAPSHOT_ID) {
             // A shared negative entry may predate the first commit. Recheck once for this
             // statement without invalidating other queries' cached snapshots.
-            value = cache.loadSnapshot(new PaimonSnapshotCacheKey(getOrBuildNameMapping()));
+            deadline.check();
+            value = cache.loadSnapshot(new PaimonSnapshotCacheKey(getOrBuildNameMapping()), deadline::check);
         }
-        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(value,
-                cache.getPaimonSchemaCacheValue(getOrBuildNameMapping(), value.getSnapshot().getSchemaId()));
+        deadline.check();
+        // The cached table and the snapshot can have different options after an ALTER.
+        // latestSnapshot() covers only the main branch, even when the fallback has data.
+        if (hasFallbackBranch(value.getSnapshot().getTable())) {
+            throw new AnalysisException("Paimon scan.fallback-branch changed during planning for "
+                    + getNameWithFullQualifiers() + ". Refresh the table and retry the statement.");
+        }
+        PaimonSchemaCacheValue schema = cache.getPaimonSchemaCacheValue(
+                getOrBuildNameMapping(), value.getSnapshot().getSchemaId());
+        deadline.check();
+        // A row-count cache miss can plan a full Paimon scan. Keep both locked passes on
+        // the same completed estimate (or UNKNOWN) without starting or waiting for that scan.
+        long rowCount = caches.getRowCountCache()
+                .getCachedRowCountIfPresent(catalog.getId(), getDatabase().getId(), id);
+        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(value, schema, rowCount);
+        deadline.check();
         initSelectedPartitions(Optional.of(pinned));
         return pinned;
     }

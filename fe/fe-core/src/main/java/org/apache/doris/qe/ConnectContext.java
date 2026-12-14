@@ -1055,7 +1055,7 @@ public class ConnectContext {
     }
 
     // kill operation with no protect by timeout.
-    private void killByTimeout(boolean killConnection) {
+    private void killByTimeout(boolean killConnection, long elapsedMillis) {
         if (killConnection) {
             LOG.warn("kill wait timeout connection, connection type: {}, connectionId: {}, remote: {}, "
                             + "wait timeout: {}",
@@ -1070,8 +1070,12 @@ public class ConnectContext {
                             + " connection type: {}, connectionId: {}",
                     getRemoteHostPortString(), killConnection,
                     getConnectType(), connectionId);
-            executorRef.cancel(new Status(TStatusCode.TIMEOUT,
-                    "query is timeout, killed by timeout checker"));
+            Status reason = new Status(TStatusCode.TIMEOUT, "query is timeout, killed by timeout checker");
+            if (killConnection) {
+                executorRef.cancel(reason);
+            } else {
+                executorRef.cancelByTimeoutChecker(reason, elapsedMillis);
+            }
         }
     }
 
@@ -1150,7 +1154,7 @@ public class ConnectContext {
         }
 
         if (killFlag) {
-            killByTimeout(killConnection);
+            killByTimeout(killConnection, delta);
         }
     }
 

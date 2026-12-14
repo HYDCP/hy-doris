@@ -41,7 +41,7 @@ public final class CtasRollbackGuard {
         }
     }
 
-    /** addPartition has released the table lock. Only the ID is stable on the returned partition. */
+    /** Both the initial scheduler and automatic partition RPCs record additions under the target write lock. */
     public void recordInitialPartition(PartitionPersistInfo info, SinglePartitionDesc desc) {
         if (info.getDbId() == target.getDbId() && info.getTableId() == target.getTableId()) {
             long version = desc.getVersionInfo() == null ? Partition.PARTITION_INIT_VERSION : desc.getVersionInfo();
@@ -53,10 +53,28 @@ public final class CtasRollbackGuard {
         return target;
     }
 
+    /** Only synchronous initialization can retire an unchanged partition specified by CREATE. */
+    public void recordInitialPartitionDrop(long partitionId) {
+        initialPartitions.remove(partitionId);
+    }
+
+    /** Caller holds the target write lock through the check, drop and ownership update. */
+    public boolean matchesInitialPartition(Partition partition) {
+        Pair<String, Long> initial = initialPartitions.get(partition.getId());
+        return initial != null && initial.first.equals(partition.getName())
+                && initial.second == partition.getCommittedVersion()
+                && initial.second == partition.getVisibleVersion();
+    }
+
+    /** CTAS binds by position. Check the creation schema under the table lock, allowing partition initialization. */
+    public boolean matchesTarget(DatabaseIf<?> db, TableIf table) {
+        return db != null && dbName.equals(db.getFullName()) && target.matchesIdentityAndSchema(db.getId(), table)
+                && db.getTableNullable(table.getName()) == table;
+    }
+
     /** Caller holds both write locks. A committed but not yet visible load must also veto rollback. */
     public boolean matches(Database db, Table table) {
-        if (!dbName.equals(db.getFullName()) || !target.matchesIdentityAndSchema(db.getId(), table)
-                || db.getTableNullable(table.getName()) != table) {
+        if (!matchesTarget(db, table)) {
             return false;
         }
         OlapTable olap = (OlapTable) table;
@@ -66,17 +84,7 @@ public final class CtasRollbackGuard {
             return false;
         }
         List<Partition> partitions = olap.getAllPartitions();
-        if (partitions.size() != initialPartitions.size()) {
-            return false;
-        }
-        for (Partition partition : partitions) {
-            Pair<String, Long> initial = initialPartitions.get(partition.getId());
-            if (initial == null || !initial.first.equals(partition.getName())
-                    || initial.second != partition.getCommittedVersion()
-                    || initial.second != partition.getVisibleVersion()) {
-                return false;
-            }
-        }
-        return true;
+        return partitions.size() == initialPartitions.size()
+                && partitions.stream().allMatch(this::matchesInitialPartition);
     }
 }

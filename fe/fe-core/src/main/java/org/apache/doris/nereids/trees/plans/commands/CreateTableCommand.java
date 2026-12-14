@@ -196,7 +196,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                         ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
                 InsertIntoTableCommand insert = new InsertIntoTableCommand(query, Optional.empty(),
                         Optional.empty(), Optional.empty(), true, Optional.empty());
-                insert.setCtasTargetTableId(createTableStmt.getCreatedOlapTableId());
+                insert.setCtasTarget(createTableStmt.getCreatedOlapTableId(), createTableStmt.getCtasRollbackGuard());
                 insert.run(ctx, executor);
             }
         } catch (Exception e) {

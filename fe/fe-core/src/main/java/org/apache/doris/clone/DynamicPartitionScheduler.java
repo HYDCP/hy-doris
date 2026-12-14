@@ -26,6 +26,7 @@ import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.analysis.RandomDistributionDesc;
 import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DistributionInfo;
@@ -78,7 +79,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -116,11 +116,11 @@ public class DynamicPartitionScheduler extends MasterDaemon {
         executeDynamicPartitionFirstTime(dbId, tableId, null);
     }
 
-    /** Report only partitions created by this synchronous initialization, never by periodic scheduling. */
+    /** Only synchronous initialization belongs to the creating statement. */
     public void executeDynamicPartitionFirstTime(Long dbId, Long tableId,
-            BiConsumer<PartitionPersistInfo, SinglePartitionDesc> onCreated) throws DdlException {
+            CtasRollbackGuard rollbackGuard) throws DdlException {
         List<Pair<Long, Long>> tempDynamicPartitionTableInfo = Lists.newArrayList(Pair.of(dbId, tableId));
-        executeDynamicPartition(tempDynamicPartitionTableInfo, true, onCreated);
+        executeDynamicPartition(tempDynamicPartitionTableInfo, true, rollbackGuard);
     }
 
     public void registerDynamicPartitionTable(Long dbId, Long tableId) {
@@ -623,7 +623,7 @@ public class DynamicPartitionScheduler extends MasterDaemon {
     }
 
     private void executeDynamicPartition(Collection<Pair<Long, Long>> dynamicPartitionTableInfoCol,
-            boolean executeFirstTime, BiConsumer<PartitionPersistInfo, SinglePartitionDesc> onCreated)
+            boolean executeFirstTime, CtasRollbackGuard rollbackGuard)
             throws DdlException {
         Iterator<Pair<Long, Long>> iterator = dynamicPartitionTableInfoCol.iterator();
         while (iterator.hasNext()) {
@@ -705,7 +705,18 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                     continue;
                 }
                 try {
+                    Partition expired = null;
+                    if (rollbackGuard != null) {
+                        expired = olapTable.getPartition(dropPartitionClause.getPartitionName(), false);
+                        if (expired == null || !rollbackGuard.matchesInitialPartition(expired)) {
+                            // A concurrent change is outside CTAS ownership. Leave it to normal scheduling.
+                            continue;
+                        }
+                    }
                     Env.getCurrentEnv().dropPartition(db, olapTable, dropPartitionClause);
+                    if (rollbackGuard != null) {
+                        rollbackGuard.recordInitialPartitionDrop(expired.getId());
+                    }
                 } catch (Exception e) {
                     recordDropPartitionFailedMsg(db.getFullName(), tableName, e.getMessage(), olapTable.getId());
                     LOG.warn("db [{}-{}], table [{}-{}]'s dynamic partition has error",
@@ -738,14 +749,11 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                                 Env.getCurrentEnv().addPartition(db, tableName, addPartitionClauses.get(i),
                                     executeFirstTime,
                                     executeFirstTime && Config.isCloudMode() ? generatedPartitionIds.get(i) : 0,
-                                    needWriteEditLog);
+                                    needWriteEditLog, rollbackGuard);
                         if (info == null) {
                             throw new Exception("null persisted partition returned");
                         }
                         partsInfo.add(info);
-                        if (onCreated != null) {
-                            onCreated.accept(info, addPartitionClauses.get(i).getSingeRangePartitionDesc());
-                        }
                         clearCreatePartitionFailedMsg(olapTable.getId());
                     } catch (Exception e) {
                         recordCreatePartitionFailedMsg(db.getFullName(), tableName, e.getMessage(), olapTable.getId());

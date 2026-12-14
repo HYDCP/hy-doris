@@ -309,6 +309,11 @@ public class StatementContext implements Closeable {
         return earlySplitHints.contains(hint);
     }
 
+    /** The outer query retry reuses the parsed hints after restoring the original session variables. */
+    public void clearEarlySplitHints() {
+        earlySplitHints = Collections.emptySet();
+    }
+
     void pinStatementTime(Instant instant) {
         if (statementInstant == null) {
             statementInstant = instant;

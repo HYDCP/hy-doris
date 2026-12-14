@@ -131,24 +131,37 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
     }
 
     private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints) {
+        // Match Analyzer order when different query blocks set the same variable. AnalyzeCTE
+        // runs first, then this block's hints top-down, then BindExpression visits subqueries bottom-up.
+        List<SelectHintSetVar> direct = new ArrayList<>();
+        List<Plan> subqueries = new ArrayList<>();
+        collectPlanningHints(plan, hints, direct, subqueries);
+        hints.addAll(direct);
+        subqueries.forEach(query -> collectPlanningHints(query, hints));
+    }
+
+    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints,
+            List<SelectHintSetVar> direct, List<Plan> subqueries) {
+        if (plan instanceof LogicalCTE) {
+            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
+            collectPlanningHints(plan.child(0), hints);
+            return;
+        }
         if (plan instanceof LogicalSelectHint) {
             ((LogicalSelectHint<?>) plan).getHints().values().stream()
                     .filter(SelectHintSetVar.class::isInstance).map(SelectHintSetVar.class::cast)
                     .filter(h -> h.getParameters().keySet().stream()
                             .map(EliminateLogicalSelectHint::canonicalVariableName)
                             .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
-                    .forEach(hints::add);
+                    .forEach(direct::add);
         }
+        plan.children().forEach(child -> collectPlanningHints(child, hints, direct, subqueries));
         // Filter subqueries are already reached through their expressions.
-        if (plan instanceof LogicalCTE) {
-            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
-        }
         plan.getExpressions().forEach(expr -> expr.foreach(node -> {
             if (node instanceof SubqueryExpr) {
-                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), hints);
+                subqueries.add(((SubqueryExpr) node).getQueryPlan());
             }
         }));
-        plan.children().forEach(child -> collectPlanningHints(child, hints));
     }
 
     private static void setVar(SelectHintSetVar selectHint, StatementContext context, boolean early) {

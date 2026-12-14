@@ -30,20 +30,27 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ExceptionChecker;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonFileExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
+import org.apache.doris.datasource.paimon.PaimonSchemaCacheValue;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
 import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.SessionVariable;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
@@ -58,11 +65,13 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 @RunWith(MockitoJUnitRunner.class)
 public class PaimonScanNodeTest {
@@ -170,6 +179,52 @@ public class PaimonScanNodeTest {
             Assert.assertTrue(node.getSplits(1).isEmpty());
         }
         Mockito.verify(table, Mockito.never()).newReadBuilder();
+    }
+
+    @Test
+    public void testCancellationStopsSchemaLoadsAfterSplitPlanningAndBetweenFiles() {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.rowType()).thenReturn(RowType.of(new DataType[] {DataTypes.INT()}, new String[] {"a"}));
+        PaimonSource source = Mockito.mock(PaimonSource.class);
+        Mockito.when(source.getPaimonTable()).thenReturn(table);
+        Mockito.when(source.getTargetTable()).thenReturn(Mockito.mock(PaimonExternalTable.class));
+        PaimonMvccSnapshot snapshot = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(snapshot.getSnapshotCacheValue()).thenReturn(
+                new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, new PaimonSnapshot(1, 0, table)));
+        Mockito.when(source.getPinnedSnapshot()).thenReturn(snapshot);
+        PaimonScanNode.SplitRequest request = newScan(1, source, "a").splitRequest();
+        PlanningDiagnostics.ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(null, "t");
+        ReadBuilder builder = Mockito.mock(ReadBuilder.class, Mockito.RETURNS_SELF);
+        TableScan scan = Mockito.mock(TableScan.class);
+        TableScan.Plan plan = Mockito.mock(TableScan.Plan.class);
+        Mockito.when(table.newReadBuilder()).thenReturn(builder);
+        Mockito.when(builder.newScan()).thenReturn(scan);
+        PlanningDeadline cancelledDuringScan = PlanningDeadline.withTimeout(30, TimeUnit.SECONDS);
+        Mockito.when(scan.plan()).thenAnswer(invocation -> {
+            cancelledDuringScan.cancel(Status.CANCELLED);
+            return plan;
+        }).thenReturn(plan);
+        Assert.assertThrows(PlanningDeadline.TerminalException.class,
+                () -> PaimonScanNode.prepareSplits(request, "parquet", profile, cancelledDuringScan));
+        Mockito.verify(snapshot, Mockito.never()).getPinnedSchema();
+
+        PlanningDeadline cancelledBetweenFiles = PlanningDeadline.withTimeout(30, TimeUnit.SECONDS);
+        DataSplit split = Mockito.mock(DataSplit.class);
+        Mockito.when(plan.splits()).thenReturn(Collections.singletonList(split));
+        RawFile first = new RawFile("a.parquet", 1, 0, 1, "parquet", 0, 1);
+        RawFile second = new RawFile("b.parquet", 1, 0, 1, "parquet", 1, 1);
+        Mockito.when(split.convertToRawFiles()).thenReturn(Optional.of(Arrays.asList(first, second)));
+        PaimonSchemaCacheValue schema = Mockito.mock(PaimonSchemaCacheValue.class);
+        TableSchema pinned = Mockito.mock(TableSchema.class);
+        Mockito.when(snapshot.getPinnedSchema()).thenReturn(schema);
+        Mockito.when(schema.getTableSchema()).thenReturn(pinned);
+        Mockito.when(pinned.id()).thenAnswer(invocation -> {
+            cancelledBetweenFiles.cancel(Status.CANCELLED);
+            return first.schemaId();
+        });
+        Assert.assertThrows(PlanningDeadline.TerminalException.class,
+                () -> PaimonScanNode.prepareSplits(request, "parquet", profile, cancelledBetweenFiles));
+        Mockito.verify(pinned).id();
     }
 
     private PaimonScanNode newScan(int id, PaimonSource source, String... columns) {

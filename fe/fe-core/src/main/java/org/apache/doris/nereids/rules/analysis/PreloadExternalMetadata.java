@@ -148,8 +148,11 @@ public class PreloadExternalMetadata {
         }
         PlanningDeadline deadline = PlanningDeadline.forContext(statementContext.getConnectContext());
         try {
-            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> table.preloadSnapshotMetadata(
-                    existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()))));
+            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> {
+                MvccSnapshot loaded = existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()));
+                deadline.check();
+                return table.preloadSnapshotMetadata(loaded, deadline);
+            });
             // A cancelled worker can finish warming shared caches but cannot change the statement's snapshot.
             statementContext.setSnapshot(new MvccTableInfo(table), snapshot);
         } catch (UserException e) {

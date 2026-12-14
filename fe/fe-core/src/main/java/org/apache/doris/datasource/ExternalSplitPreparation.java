@@ -66,7 +66,11 @@ public final class ExternalSplitPreparation {
 
     static <T> T run(PlanningDeadline deadline, Callable<T> action, ThreadPoolExecutor workers) throws UserException {
         deadline.check();
-        FutureTask<T> task = new FutureTask<>(action);
+        FutureTask<T> task = new FutureTask<>(() -> {
+            // The budget may have expired while this task waited for a worker.
+            deadline.check();
+            return action.call();
+        });
         // A cancellation while the task is queued should also free the queue slot.
         try (PlanningDeadline.Registration ignored = deadline.onCancel(() -> {
             task.cancel(true);

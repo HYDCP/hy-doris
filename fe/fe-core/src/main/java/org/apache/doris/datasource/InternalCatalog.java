@@ -1676,6 +1676,12 @@ public class InternalCatalog implements CatalogIf<Database> {
     public PartitionPersistInfo addPartition(Database db, String tableName, AddPartitionClause addPartitionClause,
                                              boolean isCreateTable, long generatedPartitionId,
                                              boolean writeEditLog) throws DdlException {
+        return addPartition(db, tableName, addPartitionClause, isCreateTable, generatedPartitionId, writeEditLog, null);
+    }
+
+    public PartitionPersistInfo addPartition(Database db, String tableName, AddPartitionClause addPartitionClause,
+            boolean isCreateTable, long generatedPartitionId, boolean writeEditLog, CtasRollbackGuard rollbackGuard)
+            throws DdlException {
         // in cloud mode, isCreateTable == true, create dynamic partition use, so partitionId must have been generated.
         // isCreateTable == false, other case, partitionId generate in below, must be set 0
         if (!FeConstants.runningUnitTest && Config.isCloudMode()
@@ -1905,6 +1911,10 @@ public class InternalCatalog implements CatalogIf<Database> {
             olapTable = db.getOlapTableOrDdlException(tableName);
             olapTable.writeLockOrDdlException();
             try {
+                if (rollbackGuard != null && (rollbackGuard.getTarget().getDbId() != db.getId()
+                        || rollbackGuard.getTarget().getTableId() != olapTable.getId())) {
+                    throw new DdlException("CTAS target changed during partition creation");
+                }
                 olapTable.checkNormalStateForAlter();
                 // check partition name
                 if (olapTable.checkPartitionNameExist(partitionName)) {
@@ -2002,6 +2012,11 @@ public class InternalCatalog implements CatalogIf<Database> {
                     LOG.info("succeed in creating partition[{}], temp: {}", partitionId, isTempPartition);
                 } else {
                     LOG.info("postpone creating partition[{}], temp: {}", partitionId, isTempPartition);
+                }
+                // Record only a newly persisted partition, never an IF NOT EXISTS hit. Rollback takes this
+                // same lock, so a concurrent abort cannot observe the addition without its ownership record.
+                if (rollbackGuard != null) {
+                    rollbackGuard.recordInitialPartition(info, singlePartitionDesc);
                 }
                 return info;
             } finally {
@@ -3407,8 +3422,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
                 LOG.info("successfully create table[{};{}]", tableName, tableId);
                 Env.getCurrentEnv().getDynamicPartitionScheduler()
-                        .executeDynamicPartitionFirstTime(db.getId(), olapTable.getId(),
-                                rollbackGuard == null ? null : rollbackGuard::recordInitialPartition);
+                        .executeDynamicPartitionFirstTime(db.getId(), olapTable.getId(), rollbackGuard);
                 // register or remove table from DynamicPartition after table created
                 DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), olapTable, false);
                 Env.getCurrentEnv().getDynamicPartitionScheduler()
@@ -3422,6 +3436,25 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
         } catch (DdlException e) {
             LOG.warn("create table failed {} - {}", tabletIdSet, e.getMessage());
+            // A synchronous partition failure can occur after registration. Other writers can
+            // already see the target, so check ownership before touching its tablets or colocate group.
+            boolean registeredCtas = hadLogEditCreateTable && rollbackGuard != null;
+            if (registeredCtas) {
+                CtasRollbackResult result;
+                try {
+                    result = tryRollbackCreatedOlapTable(rollbackGuard);
+                } catch (Exception cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                    result = CtasRollbackResult.FAILED;
+                }
+                if (result == CtasRollbackResult.NOT_FOUND) {
+                    throw e;
+                }
+                if (result != CtasRollbackResult.DROPPED) {
+                    throw new DdlException(e.getDetailMessage() + ". CTAS cleanup " + result
+                            + ". Check target dbId=" + db.getId() + ", tableId=" + tableId + " before retrying", e);
+                }
+            }
             for (Long tabletId : tabletIdSet) {
                 Env.getCurrentInvertedIndex().deleteTablet(tabletId);
             }
@@ -3429,6 +3462,10 @@ public class InternalCatalog implements CatalogIf<Database> {
             // but follow fe may need wait 30s (recycle bin mgr run every 30s).
             if (Env.getCurrentColocateIndex().isColocateTable(tableId)) {
                 Env.getCurrentColocateIndex().removeTable(tableId);
+            }
+            if (registeredCtas) {
+                // The guarded drop already wrote the drop edit log.
+                throw e;
             }
             try {
                 dropTable(db, tableId, true, false, 0L);

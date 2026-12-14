@@ -35,6 +35,7 @@ import org.apache.doris.backup.Snapshot;
 import org.apache.doris.binlog.BinlogLagInfo;
 import org.apache.doris.catalog.AutoIncrementGenerator;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -3910,9 +3911,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         //    if a BE crashes, the cache for the related transaction may remain in memory and cannot be cleaned up.
         //    So we skip caching for them.
         boolean needUseCache = false;
+        CtasRollbackGuard rollbackGuard = null;
         if (request.isSetQueryId()) {
             Coordinator coordinator = QeProcessorImpl.INSTANCE.getCoordinator(request.getQueryId());
             if (coordinator != null) {
+                if (request.isSetTxnId()) {
+                    rollbackGuard = coordinator.getCtasRollbackGuard(txnId);
+                }
                 // For single-instance imports (like stream load from FE), we don't need cache either
                 // Only multi-instance imports need to ensure consistent tablet replica information
                 // Coordinator may be null for stream load or other BE-initiated loads
@@ -3953,8 +3958,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         for (AddPartitionClause addPartitionClause : addPartitionClauseMap.values()) {
             try {
-                // here maybe check and limit created partitions num
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionClause, false, 0, true);
+                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionClause,
+                        false, 0, true, rollbackGuard);
             } catch (DdlException e) {
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(

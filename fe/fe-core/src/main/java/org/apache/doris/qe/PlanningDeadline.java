@@ -84,6 +84,14 @@ public final class PlanningDeadline {
         return deadlineNanos != null;
     }
 
+    // queryRetry resets the connection timer and restores session variables between attempts.
+    // Only disregard a shorter session timeout while both clocks are within the admitted budget.
+    boolean withinOriginalBudget(long elapsedMillis) {
+        Long deadline = deadlineNanos;
+        return deadline != null && deadline - System.nanoTime() > 0
+                && TimeUnit.MILLISECONDS.toNanos(elapsedMillis) < deadline - startedNanos;
+    }
+
     TerminalException getTerminal() {
         return terminal;
     }

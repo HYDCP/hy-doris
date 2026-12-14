@@ -30,7 +30,9 @@ import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -39,6 +41,7 @@ import org.mockito.Mockito;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 public class ExternalMetadataPreloadTest {
 
@@ -90,7 +93,7 @@ public class ExternalMetadataPreloadTest {
     }
 
     @Test
-    public void testPaimonSnapshotPinnedOnceAcrossCtasPreviewAndRetry() {
+    public void testPaimonSnapshotPinnedOnceAcrossCtasPreviewAndRetry() throws Exception {
         StatementContext statement = createStatementContext(true);
         PaimonExternalTable table = Mockito.mock(PaimonExternalTable.class);
         mockExternalTableBase(table, 6L, true);
@@ -99,7 +102,7 @@ public class ExternalMetadataPreloadTest {
         PaimonMvccSnapshot cached = Mockito.mock(PaimonMvccSnapshot.class);
         PaimonMvccSnapshot pinned = Mockito.mock(PaimonMvccSnapshot.class);
         Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(cached);
-        Mockito.when(table.preloadSnapshotMetadata(cached)).thenReturn(pinned);
+        Mockito.when(table.preloadSnapshotMetadata(Mockito.same(cached), Mockito.any())).thenReturn(pinned);
         Mockito.when(pinned.isPinnedForSplitPlanning()).thenReturn(true);
 
         PreloadExternalMetadata preload = new PreloadExternalMetadata();
@@ -112,14 +115,39 @@ public class ExternalMetadataPreloadTest {
         Assertions.assertTrue(preload.executePreload(statement, false, true).isExecuted());
         Assertions.assertSame(pinned, statement.getSnapshot(table).get());
         Mockito.verify(table).loadSnapshot(Optional.empty(), Optional.empty());
-        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any());
+        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any(), Mockito.any());
 
         StatementContext regular = createStatementContext(true);
         addInternalTable(regular, true);
         regular.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
         Assertions.assertTrue(preload.executePreload(regular).isExecuted());
         Assertions.assertSame(cached, regular.getSnapshot(table).get());
-        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any());
+        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testCancelledSnapshotLoadDoesNotStartMetadataPinning() throws Exception {
+        StatementContext statement = createStatementContext(true);
+        PlanningDeadline deadline = PlanningDeadline.withTimeout(30, TimeUnit.SECONDS);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getPlanningDeadline()).thenReturn(deadline);
+        statement.getConnectContext().setExecutor(executor);
+        PaimonExternalTable table = Mockito.mock(PaimonExternalTable.class);
+        mockExternalTableBase(table, 6L, true);
+        mockDatabase(table);
+        Mockito.when(table.supportsLatestSnapshotPreload()).thenReturn(true);
+        PaimonMvccSnapshot loaded = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty())).thenAnswer(invocation -> {
+            // Let the worker notice the interruption itself. Cancelling the Future here
+            // would let the caller verify the mock before the worker leaves loadSnapshot.
+            Thread.currentThread().interrupt();
+            return loaded;
+        });
+        statement.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        Assertions.assertThrows(PlanningDeadline.TerminalException.class,
+                () -> new PreloadExternalMetadata().executePreload(statement, true, true));
+        Assertions.assertFalse(statement.getSnapshot(table).isPresent());
+        Mockito.verify(table, Mockito.never()).preloadSnapshotMetadata(Mockito.any(), Mockito.any());
     }
 
     @Test

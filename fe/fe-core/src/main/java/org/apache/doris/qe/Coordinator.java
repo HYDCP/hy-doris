@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.StorageBackend;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.common.Config;
@@ -243,6 +244,7 @@ public class Coordinator implements CoordInterface {
     private String trackingUrl;
     // related txnId and label of group commit
     private long txnId;
+    private Pair<Long, CtasRollbackGuard> ctasRollback;
     private String label;
 
     // for export
@@ -479,6 +481,15 @@ public class Coordinator implements CoordInterface {
 
     public void setTxnId(long txnId) {
         this.txnId = txnId;
+    }
+
+    /** Capture the INSERT transaction before query registration. BE reports can later update txnId. */
+    public void setCtasRollbackGuard(CtasRollbackGuard guard) {
+        ctasRollback = Pair.of(txnId, guard);
+    }
+
+    public CtasRollbackGuard getCtasRollbackGuard(long requestTxnId) {
+        return ctasRollback != null && ctasRollback.first == requestTxnId ? ctasRollback.second : null;
     }
 
     public String getLabel() {

@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans.commands.insert;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InsertTargetSnapshot;
 import org.apache.doris.catalog.OlapTable;
@@ -104,6 +105,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
      */
     private long jobId;
     private long ctasTargetTableId;
+    private CtasRollbackGuard ctasRollbackGuard;
     private final Optional<InsertCommandContext> insertCtx;
     private final Optional<LogicalPlan> cte;
     private final boolean needNormalizePlan;
@@ -150,8 +152,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         this.labelName = labelName;
     }
 
-    public void setCtasTargetTableId(long tableId) {
+    public void setCtasTarget(long tableId, CtasRollbackGuard rollbackGuard) {
         ctasTargetTableId = tableId;
+        ctasRollbackGuard = rollbackGuard;
     }
 
     public void setJobId(long jobId) {
@@ -221,6 +224,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                 TableIf newestTargetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
                 readLockTarget(newestTargetTableIf, stmtExecutor, deadline.isActive());
                 try {
+                    verifyCtasTarget(newestTargetTableIf);
                     boolean splitPlanningAdmitted = buildResult.planner.wasExternalSplitPlanningAdmitted();
                     if (splitPlanningAdmitted) {
                         if (((PhysicalOlapTableSink<?>) buildResult.physicalSink).getTargetTable()
@@ -260,6 +264,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                 }
                 stmtExecutor.setProfileType(ProfileType.LOAD);
                 insertExecutor.getCoordinator().setTxnId(insertExecutor.getTxnId());
+                if (ctasRollbackGuard != null && insertExecutor.getTxnId() > 0) {
+                    insertExecutor.getCoordinator().setCtasRollbackGuard(ctasRollbackGuard);
+                }
                 stmtExecutor.setCoord(insertExecutor.getCoordinator());
                 deadline.check();
                 planAccepted = true;
@@ -279,6 +286,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         throw new AnalysisException("Insert plan failed. Could not get target table lock.");
     }
 
+    private void verifyCtasTarget(TableIf table) {
+        if (ctasRollbackGuard != null && !ctasRollbackGuard.matchesTarget(table.getDatabase(), table)) {
+            throw new AnalysisException("CTAS target metadata changed after table creation.");
+        }
+    }
+
     private static void readLockTarget(TableIf table, StmtExecutor executor, boolean bounded) {
         if (!bounded) {
             table.readLock();
@@ -296,6 +309,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         InsertTargetSnapshot targetSnapshot = null;
         readLockTarget(targetTableIf, stmtExecutor, candidate);
         try {
+            verifyCtasTarget(targetTableIf);
             if (candidate) {
                 // Normalization can turn a partial update into an upsert based on the current visible columns.
                 targetSnapshot = new InsertTargetSnapshot(

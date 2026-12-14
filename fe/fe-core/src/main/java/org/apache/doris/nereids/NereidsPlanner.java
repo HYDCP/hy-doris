@@ -545,7 +545,7 @@ public class NereidsPlanner extends Planner {
         }
         statementContext.verifyCtasSourceBindings();
         if (splitSourceBindings != null) {
-            verifyPaimonBindings(statementContext.getTables(), splitSourceBindings);
+            restorePaimonBindings(statementContext.getTables(), splitSourceBindings);
             statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
         }
         ExternalScanSplitOutsideLockMode mode = session.getExternalScanSplitOutsideLockMode();
@@ -678,7 +678,8 @@ public class NereidsPlanner extends Planner {
                 && !statementContext.getExternalTablePreloadInfos().isEmpty()
                 && statementContext.getExternalTablePreloadInfos().stream()
                         .allMatch(info -> info.getTable() instanceof PaimonExternalTable
-                                && info.shouldPreloadLatestSnapshot());
+                                && info.shouldPreloadLatestSnapshot()
+                                && !((PaimonExternalTable) info.getTable()).hasFallbackBranch());
     }
 
     private static boolean isPaimonRest(CatalogIf<?> catalog) {
@@ -810,7 +811,7 @@ public class NereidsPlanner extends Planner {
     static void verifySplitBindings(StatementContext state, Map<List<String>, TableIf> source,
             Map<List<String>, TableIf> target) {
         state.verifyCtasSourceBindings();
-        verifyPaimonBindings(state.getTables(), source);
+        restorePaimonBindings(state.getTables(), source);
         if (!sameSplitBindings(state.getInsertTargetTables(), target)) {
             throw new AnalysisException("Insert target changed during split preparation. Retry the statement.");
         }
@@ -827,12 +828,20 @@ public class NereidsPlanner extends Planner {
         }
     }
 
-    private static void verifyPaimonBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
+    private static void restorePaimonBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
         for (Map.Entry<List<String>, TableIf> entry : saved.entrySet()) {
-            if (entry.getValue() instanceof PaimonExternalTable && actual.get(entry.getKey()) != entry.getValue()) {
+            TableIf original = entry.getValue();
+            TableIf current = actual.get(entry.getKey());
+            if (!(original instanceof PaimonExternalTable) || current == original) {
+                continue;
+            }
+            if (!(current instanceof PaimonExternalTable)
+                    || !((PaimonExternalTable) original).sameSplitBinding((PaimonExternalTable) current)) {
                 throw new AnalysisException("Paimon table changed during split preparation. Retry the statement: "
                         + String.join(".", entry.getKey()));
             }
+            // BindRelation and SplitRequest must use the same object as the pinned statement snapshot.
+            actual.put(entry.getKey(), original);
         }
     }
 

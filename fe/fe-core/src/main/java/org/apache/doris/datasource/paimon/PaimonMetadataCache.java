@@ -29,6 +29,7 @@ import org.apache.doris.datasource.ExternalSchemaCache;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.qe.PlanningDeadline;
 
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.collect.Maps;
@@ -60,18 +61,24 @@ public class PaimonMetadataCache {
                 Config.max_external_table_cache_num,
                 true,
                 null);
-        this.snapshotCache = snapshotCacheFactory.buildCache(key -> loadSnapshot(key), executor);
+        // The shared loader can serve other statements. Only a statement-owned recheck
+        // should stop between connector calls when its planner is cancelled.
+        this.snapshotCache = snapshotCacheFactory.buildCache(key -> loadSnapshot(key, () -> { }), executor);
     }
 
     @NotNull
-    PaimonSnapshotCacheValue loadSnapshot(PaimonSnapshotCacheKey key) {
+    PaimonSnapshotCacheValue loadSnapshot(PaimonSnapshotCacheKey key, Runnable checkDeadline) {
         NameMapping nameMapping = key.getNameMapping();
         try {
-            PaimonSnapshot latestSnapshot = loadLatestSnapshot(key);
+            PaimonSnapshot latestSnapshot = loadLatestSnapshot(key, checkDeadline);
+            checkDeadline.run();
             List<Column> partitionColumns = getPaimonSchemaCacheValue(nameMapping,
                     latestSnapshot.getSchemaId()).getPartitionColumns();
+            checkDeadline.run();
             PaimonPartitionInfo partitionInfo = loadPartitionInfo(key, partitionColumns);
             return new PaimonSnapshotCacheValue(partitionInfo, latestSnapshot);
+        } catch (PlanningDeadline.TerminalException e) {
+            throw e;
         } catch (Exception e) {
             throw new CacheException("failed to load paimon snapshot %s.%s.%s or reason: %s",
                     e, nameMapping.getCtlId(), nameMapping.getLocalDbName(), nameMapping.getLocalTblName(),
@@ -109,20 +116,23 @@ public class PaimonMetadataCache {
         return PaimonUtil.generatePartitionInfo(partitionColumns, paimonPartitions);
     }
 
-    private PaimonSnapshot loadLatestSnapshot(PaimonSnapshotCacheKey key) throws IOException {
+    private PaimonSnapshot loadLatestSnapshot(PaimonSnapshotCacheKey key, Runnable checkDeadline) throws IOException {
         NameMapping nameMapping = key.getNameMapping();
         PaimonExternalCatalog externalCatalog = (PaimonExternalCatalog) Env.getCurrentEnv().getCatalogMgr()
                 .getCatalogOrException(nameMapping.getCtlId(), id -> new IOException("Catalog not found: " + id));
         Table table = externalCatalog.getPaimonTable(nameMapping);
+        checkDeadline.run();
         Table snapshotTable = table;
         // snapshotId and schemaId
         Long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
         Optional<Snapshot> optionalSnapshot = table.latestSnapshot();
+        checkDeadline.run();
         if (optionalSnapshot.isPresent()) {
             latestSnapshotId = optionalSnapshot.get().id();
             snapshotTable =
                     table.copy(
                             Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), latestSnapshotId.toString()));
+            checkDeadline.run();
         }
         DataTable dataTable = (DataTable) table;
         long latestSchemaId = dataTable.schemaManager().latest().map(TableSchema::id).orElse(0L);

@@ -516,28 +516,34 @@ public class PaimonScanNode extends FileQueryScanNode {
         ConnectContext context = ConnectContext.get();
         ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(context, splitTarget());
         String fallbackFileFormat = source.getFileFormatFromTableProperties();
-        return ExternalSplitPreparation.run(PlanningDeadline.forContext(context),
-                () -> prepareSplits(request, fallbackFileFormat, profile));
+        PlanningDeadline deadline = PlanningDeadline.forContext(context);
+        return ExternalSplitPreparation.run(deadline,
+                () -> prepareSplits(request, fallbackFileFormat, profile, deadline));
     }
 
-    private static PreparedSplits prepareSplits(SplitRequest request, String fallbackFileFormat,
-            ScanWorkerProfile profile) throws UserException {
+    @VisibleForTesting
+    static PreparedSplits prepareSplits(SplitRequest request, String fallbackFileFormat,
+            ScanWorkerProfile profile, PlanningDeadline deadline) throws UserException {
         Table table = request.snapshot.getSnapshotCacheValue().getSnapshot().getTable();
         List<org.apache.paimon.table.source.Split> splits = profile.measure("paimon_plan_splits", "outside_lock",
                 () -> planSplits(table, request.predicates, request.projection));
+        deadline.check();
         Map<Long, TableSchema> schemas = request.useNativeReader
                 ? profile.measure("paimon_load_history_schema", "outside_lock",
-                        () -> loadHistorySchemas(request, splits, fallbackFileFormat))
+                        () -> loadHistorySchemas(request, splits, fallbackFileFormat, deadline))
                 : ImmutableMap.of();
+        deadline.check();
         return new PreparedSplits(splits, schemas);
     }
 
     private static Map<Long, TableSchema> loadHistorySchemas(SplitRequest request,
-            List<org.apache.paimon.table.source.Split> splits, String fallbackFileFormat) throws UserException {
+            List<org.apache.paimon.table.source.Split> splits, String fallbackFileFormat, PlanningDeadline deadline)
+            throws UserException {
         PaimonExternalTable table = (PaimonExternalTable) request.target;
         TableSchema pinnedSchema = request.snapshot.getPinnedSchema().getTableSchema();
         Map<Long, TableSchema> schemas = new HashMap<>();
         for (org.apache.paimon.table.source.Split split : splits) {
+            deadline.check();
             if (!(split instanceof DataSplit)) {
                 throw new UserException("PaimonSplit type should be DataSplit but got: "
                         + split.getClass().getName());
@@ -549,8 +555,10 @@ public class PaimonScanNode extends FileQueryScanNode {
             Optional<List<RawFile>> files = dataSplit.convertToRawFiles();
             if (supportNativeReader(files, () -> fallbackFileFormat)) {
                 for (RawFile file : files.get()) {
-                    schemas.computeIfAbsent(file.schemaId(),
-                            id -> id == pinnedSchema.id() ? pinnedSchema : loadHistorySchema(table, id));
+                    schemas.computeIfAbsent(file.schemaId(), id -> {
+                        deadline.check();
+                        return id == pinnedSchema.id() ? pinnedSchema : loadHistorySchema(table, id);
+                    });
                 }
             }
         }

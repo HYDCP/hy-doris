@@ -35,6 +35,7 @@ import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.clone.DynamicPartitionScheduler;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
@@ -57,12 +58,15 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class CreateTableCommandTest extends TestWithFeService {
     @Override
@@ -168,6 +172,104 @@ public class CreateTableCommandTest extends TestWithFeService {
         Assertions.assertSame(table, db.getTableNullable("ctas_extended"));
     }
 
+    private CtasRollbackGuard createTargetWithExpiredPartition(String name) throws Exception {
+        String sql = "create table if not exists test." + name + " (dt date not null) duplicate key(dt) "
+                + "partition by range(dt) (partition p_old values less than ('2000-01-01')) "
+                + "distributed by hash(dt) buckets 1 properties('replication_num'='1',"
+                + "'dynamic_partition.enable'='true', 'dynamic_partition.time_unit'='DAY',"
+                + "'dynamic_partition.start'='-3', 'dynamic_partition.end'='1',"
+                + "'dynamic_partition.prefix'='p', 'dynamic_partition.buckets'='1')";
+        return createTarget(sql, true).getCtasRollbackGuard();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDynamicCtasFailureAfterRegistration(boolean published) throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbNullable("test");
+        String name = published ? "ctas_init_failed_written" : "ctas_init_failed_empty";
+        String injected = "injected initial partition failure";
+        AtomicLong tabletId = new AtomicLong();
+        new MockUp<DynamicPartitionScheduler>() {
+            @Mock
+            public void executeDynamicPartitionFirstTime(Invocation invocation, Long dbId, Long tableId,
+                    CtasRollbackGuard guard) throws DdlException {
+                OlapTable table = (OlapTable) db.getTableNullable(name);
+                if (guard == null || dbId != db.getId() || tabletId.get() != 0
+                        || table == null || table.getId() != tableId) {
+                    invocation.proceed(dbId, tableId, guard);
+                    return;
+                }
+                table.writeLock();
+                try {
+                    Partition partition = table.getPartition("p_old");
+                    tabletId.set(partition.getBaseIndex().getTabletIdsInOrder().get(0));
+                    Assertions.assertNotNull(Env.getCurrentInvertedIndex().getTabletMeta(tabletId.get()));
+                    if (published) {
+                        partition.setNextVersion(partition.getNextVersion() + 1);
+                        partition.updateVisibleVersion(partition.getCommittedVersion());
+                    }
+                } finally {
+                    table.writeUnlock();
+                }
+                throw new DdlException(injected);
+            }
+        };
+        DdlException failure = Assertions.assertThrows(DdlException.class,
+                () -> createTargetWithExpiredPartition(name));
+        Assertions.assertTrue(failure.getMessage().contains(injected), failure.getMessage());
+        TabletMeta meta = Env.getCurrentInvertedIndex().getTabletMeta(tabletId.get());
+        if (published) {
+            Assertions.assertTrue(failure.getMessage().contains("SKIPPED_CHANGED"), failure.getMessage());
+            Assertions.assertNotNull(meta);
+            Assertions.assertNotNull(db.getTableNullable(name));
+            Assertions.assertEquals(meta.getTableId(), db.getTableNullable(name).getId());
+        } else {
+            Assertions.assertNull(db.getTableNullable(name));
+            Assertions.assertNull(meta);
+            Assertions.assertNotNull(createTargetWithExpiredPartition(name));
+        }
+    }
+
+    @Test
+    public void testDynamicCtasRollbackTracksExpiredExplicitPartition() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            CtasRollbackGuard guard = createTargetWithExpiredPartition("ctas_expired");
+            OlapTable table = (OlapTable) db.getTableNullable("ctas_expired");
+            Assertions.assertNull(table.getPartition("p_old"));
+            Assertions.assertTrue(table.getPartitionNum() > 0);
+            Assertions.assertEquals(CtasRollbackResult.DROPPED, catalog.tryRollbackCreatedOlapTable(guard));
+            Assertions.assertNull(db.getTableNullable("ctas_expired"));
+        }
+    }
+
+    @Test
+    public void testDynamicCtasLeavesPublishedExpiredPartitionToNormalScheduling() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        new MockUp<DynamicPartitionScheduler>() {
+            @Mock
+            public void executeDynamicPartitionFirstTime(Invocation invocation, Long dbId, Long tableId,
+                    CtasRollbackGuard guard) {
+                OlapTable table = (OlapTable) db.getTableNullable(tableId);
+                table.writeLock();
+                try {
+                    Partition expired = table.getPartition("p_old");
+                    expired.setNextVersion(expired.getNextVersion() + 1);
+                    expired.updateVisibleVersion(expired.getCommittedVersion());
+                } finally {
+                    table.writeUnlock();
+                }
+                invocation.proceed(dbId, tableId, guard);
+                Assertions.assertNotNull(table.getPartition("p_old"));
+            }
+        };
+        CtasRollbackGuard guard = createTargetWithExpiredPartition("ctas_expired_written");
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertNotNull(db.getTableNullable("ctas_expired_written"));
+    }
+
     @Test
     public void testDynamicCtasDoesNotAdoptConcurrentCommitDuringInitialization() throws Exception {
         InternalCatalog catalog = Env.getCurrentInternalCatalog();
@@ -176,16 +278,13 @@ public class CreateTableCommandTest extends TestWithFeService {
             @Mock
             public void recordInitialPartition(Invocation invocation, PartitionPersistInfo info,
                     SinglePartitionDesc desc) {
-                // Simulate a commit and publish between addPartition releasing its lock and recording the ID.
+                // Recording and addition must be atomic with respect to rollback and other writers.
                 OlapTable table = (OlapTable) db.getTableNullable(info.getTableId());
-                table.writeLock();
-                try {
-                    Partition partition = info.getPartition();
-                    partition.setNextVersion(partition.getNextVersion() + 1);
-                    partition.updateVisibleVersion(partition.getCommittedVersion());
-                } finally {
-                    table.writeUnlock();
-                }
+                Assertions.assertTrue(table.isWriteLockHeldByCurrentThread());
+                // Even if the object has advanced, the expected version must come from the creation descriptor.
+                Partition partition = info.getPartition();
+                partition.setNextVersion(partition.getNextVersion() + 1);
+                partition.updateVisibleVersion(partition.getCommittedVersion());
                 invocation.proceed(info, desc);
             }
         };
