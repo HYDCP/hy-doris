@@ -18,19 +18,24 @@
 package org.apache.doris.datasource.paimon;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Status;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.qe.PlanningDeadline;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.Table;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -91,25 +96,38 @@ class PaimonExternalTableTest {
         }
     }
 
-    @Test
-    void lockedPassesKeepTheCompletedRowEstimateOrUnknown() throws Exception {
-        Table connector = Mockito.mock(Table.class);
+    @ParameterizedTest
+    @CsvSource({"42, 123, 42", "-1, 123, 123", "-1, , -1", "-1, 0, -1", "-1, -5, -1"})
+    void pinRowCountWithoutAnotherSnapshotReadOrScan(long cached, Long totalRecords, long expected) throws Exception {
+        DataTable connector = Mockito.mock(DataTable.class);
         PaimonExternalTable table = newTable(connector);
-        PaimonMvccSnapshot loaded = new PaimonMvccSnapshot(snapshotValue(connector, 1));
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.doReturn(table.getCatalog()).when(catalogs).getCatalogOrException(Mockito.eq(1L), Mockito.any());
+        Snapshot snapshot = Mockito.mock(Snapshot.class);
+        Mockito.when(snapshot.id()).thenReturn(1L);
+        Mockito.when(snapshot.totalRecordCount()).thenReturn(totalRecords);
+        Mockito.when(connector.latestSnapshot()).thenReturn(Optional.of(snapshot));
+        Mockito.when(connector.copy(Mockito.anyMap())).thenReturn(connector);
+        Mockito.when(connector.schemaManager()).thenReturn(Mockito.mock(SchemaManager.class));
+        Mockito.when(metadata.loadSnapshot(Mockito.any(), Mockito.any())).thenCallRealMethod();
         PaimonSchemaCacheValue schema = Mockito.mock(PaimonSchemaCacheValue.class);
         Mockito.when(metadata.getPaimonSchemaCacheValue(table.getOrBuildNameMapping(), 0L)).thenReturn(schema);
-        Mockito.when(rows.getCachedRowCountIfPresent(1L, 2L, 3L)).thenReturn(TableIf.UNKNOWN_ROW_COUNT, 42L);
+        Mockito.when(rows.getCachedRowCountIfPresent(1L, 2L, 3L)).thenReturn(cached);
         try (MockedStatic<Env> currentEnv = Mockito.mockStatic(Env.class);
                 MockedStatic<MvccUtil> currentSnapshot = Mockito.mockStatic(MvccUtil.class)) {
             currentEnv.when(Env::getCurrentEnv).thenReturn(env);
-            for (long estimate : new long[] {TableIf.UNKNOWN_ROW_COUNT, 42L}) {
-                PaimonMvccSnapshot pinned = table.preloadSnapshotMetadata(loaded,
-                        PlanningDeadline.withTimeout(30, TimeUnit.SECONDS));
-                currentSnapshot.when(() -> MvccUtil.getSnapshotFromContext(table)).thenReturn(Optional.of(pinned));
-                Assertions.assertEquals(estimate, table.getRowCount());
-                Assertions.assertEquals(estimate, table.getRowCount());
-            }
-            Mockito.verify(rows, Mockito.times(2)).getCachedRowCountIfPresent(1L, 2L, 3L);
+            PlanningDeadline deadline = PlanningDeadline.withTimeout(30, TimeUnit.SECONDS);
+            PaimonSnapshotCacheValue loaded = metadata.loadSnapshot(
+                    new PaimonSnapshotCacheKey(table.getOrBuildNameMapping()), deadline::check);
+            PaimonMvccSnapshot pinned = table.preloadSnapshotMetadata(new PaimonMvccSnapshot(loaded), deadline);
+            currentSnapshot.when(() -> MvccUtil.getSnapshotFromContext(table)).thenReturn(Optional.of(pinned));
+            Assertions.assertEquals(expected, table.getRowCount());
+            Assertions.assertEquals(expected, table.getRowCount());
+            Mockito.verify(connector).latestSnapshot();
+            Mockito.verify(connector, Mockito.never()).newReadBuilder();
+            Mockito.verify(connector, Mockito.never()).newScan();
+            Mockito.verify(rows).getCachedRowCountIfPresent(1L, 2L, 3L);
             Mockito.verifyNoMoreInteractions(rows);
         }
     }

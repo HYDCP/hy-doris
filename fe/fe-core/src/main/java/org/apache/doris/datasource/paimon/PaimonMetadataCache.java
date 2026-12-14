@@ -136,7 +136,9 @@ public class PaimonMetadataCache {
         }
         DataTable dataTable = (DataTable) table;
         long latestSchemaId = dataTable.schemaManager().latest().map(TableSchema::id).orElse(0L);
-        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable);
+        // Read the nullable field on the snapshot already loaded above. A scan to derive it would add I/O.
+        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable,
+                optionalSnapshot.map(Snapshot::totalRecordCount).orElse(null));
     }
 
     public void invalidateCatalogCache(long catalogId) {

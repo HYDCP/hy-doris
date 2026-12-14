@@ -19,17 +19,57 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.common.jmockit.Deencapsulation;
 
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.util.concurrent.MoreExecutors;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ExternalRowCountCacheTest {
+    @Test
+    public void testPeekDoesNotLoadOrRefreshRowCount() {
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger loads = new AtomicInteger();
+        ExecutorService executor = MoreExecutors.newDirectExecutorService();
+        try {
+            ExternalRowCountCache cache = new ExternalRowCountCache(executor);
+            AsyncLoadingCache<ExternalRowCountCache.RowCountKey, Optional<Long>> rows = Caffeine.newBuilder()
+                    .executor(executor).ticker(clock::get)
+                    .refreshAfterWrite(1, TimeUnit.MINUTES).expireAfterAccess(1, TimeUnit.HOURS)
+                    .buildAsync(key -> {
+                        loads.incrementAndGet();
+                        return Optional.of(99L);
+                    });
+            Deencapsulation.setField(cache, "rowCountCache", rows);
+            ExternalRowCountCache.RowCountKey key = new ExternalRowCountCache.RowCountKey(1, 2, 3);
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
+            CompletableFuture<Optional<Long>> pending = new CompletableFuture<>();
+            rows.put(key, pending);
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
+            pending.complete(Optional.of(42L));
+            clock.set(TimeUnit.MINUTES.toNanos(2));
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3));
+            Assertions.assertEquals(0, loads.get());
+            clock.set(TimeUnit.HOURS.toNanos(2));
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
+            Assertions.assertEquals(0, loads.get());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     public void testLoadWithException() throws Exception {
         ThreadPoolExecutor executor = ThreadPoolManager.newDaemonFixedThreadPool(

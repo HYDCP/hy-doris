@@ -935,6 +935,51 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     @Test
+    void coldRowCountCacheKeepsJoinReorderingWithoutLoadingStatistics() throws Exception {
+        String db = "paimon_cold_join";
+        createMixedQuery(db);
+        Options options = new Options();
+        options.set("warehouse", warehouse.toUri().toString());
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            appendRow(catalog, Identifier.create("external_db", "data"), GenericRow.of(3));
+        }
+        createTable("create table " + db + ".dim (id int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        for (String name : Arrays.asList("fact", "dim")) {
+            OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable(db).getTableNullable(name);
+            Partition partition = table.getPartitions().iterator().next();
+            setVisibleVersion(table, partition, partition.getVisibleVersion() + 1);
+            partition.getBaseIndex().setRowCount(name.equals("fact") ? 5000000 : 30000);
+            partition.getBaseIndex().setRowCountReported(true);
+        }
+        String sql = "select p.id, d.id, f.id from " + db + "_pa.external_db.data p "
+                + "join dim d on p.id = d.id join fact f on d.id = f.id";
+        // Exercise the production statistics check normally skipped by FE unit tests.
+        boolean internalSchema = FeConstants.enableInternalSchemaDb;
+        boolean unitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.enableInternalSchemaDb = true;
+            FeConstants.runningUnitTest = false;
+            NereidsPlanner planner = planQuery(sql);
+            Assertions.assertTrue(planner.wasExternalSplitPlanningAdmitted());
+            StatementContext statement = planner.getStatementContext();
+            Assertions.assertFalse(statement.getDisableJoinReorderReason().isPresent(),
+                    () -> statement.getDisableJoinReorderReason().toString());
+            Assertions.assertFalse(connectContext.getSessionVariable().isDisableJoinReorder());
+            TableIf paimon = statement.getTables().values().stream()
+                    .filter(PaimonExternalTable.class::isInstance).findFirst().get();
+            PaimonMvccSnapshot pinned = (PaimonMvccSnapshot) statement.getSnapshot(paimon).get();
+            Assertions.assertEquals(2L, pinned.getPinnedRowCount());
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, Env.getCurrentEnv().getExtMetaCacheMgr()
+                    .getRowCountCache().getCachedRowCountIfPresent(paimon.getDatabase().getCatalog().getId(),
+                            paimon.getDatabase().getId(), paimon.getId()));
+        } finally {
+            FeConstants.runningUnitTest = unitTest;
+            FeConstants.enableInternalSchemaDb = internalSchema;
+        }
+    }
+
+    @Test
     void pinnedPlansNeverStartASecondScanForRowCounts() throws Exception {
         String db = "paimon_row_count";
         String query = createMixedQuery(db) + "42";

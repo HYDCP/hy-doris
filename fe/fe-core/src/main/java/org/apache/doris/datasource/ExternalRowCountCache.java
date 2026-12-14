@@ -133,24 +133,11 @@ public class ExternalRowCountCache {
         return TableIf.UNKNOWN_ROW_COUNT;
     }
 
-    /**
-     * Get cached row count for the given table if present. Return -1 if cached not loaded.
-     * This method will not trigger async loading if cache is missing.
-     * @return Cached row count or -1 if not exist
-     */
+    /** Read only a completed estimate. Even getIfPresent can trigger a refresh and a remote scan. */
     public long getCachedRowCountIfPresent(long catalogId, long dbId, long tableId) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
-        try {
-            CompletableFuture<Optional<Long>> f = rowCountCache.getIfPresent(key);
-            if (f == null) {
-                return -1;
-            } else if (f.isDone()) {
-                return f.get().orElse(-1L);
-            }
-        } catch (Exception e) {
-            LOG.warn("Unexpected exception while returning row count if present", e);
-        }
-        return -1;
+        Optional<Long> count = rowCountCache.synchronous().policy().getIfPresentQuietly(key);
+        return count == null ? TableIf.UNKNOWN_ROW_COUNT : count.orElse(TableIf.UNKNOWN_ROW_COUNT);
     }
 
 }
