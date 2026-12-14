@@ -162,7 +162,8 @@ public class AnalysisManagerTest {
         };
         OlapAnalysisTask task = new OlapAnalysisTask();
         task.info = new AnalysisInfoBuilder(original).setTaskId(101).build();
-        manager.constructJob(original, Collections.singletonList(task));
+        original.statisticsPublication = manager.captureStatisticsPublication(original.tblId);
+        new AnalysisJob(original, Collections.singletonList(task));
         manager.registerSysJob(original, Collections.singletonMap(task.info.taskId, task));
         manager.replayCreateAnalysisJob(fallback);
 
@@ -212,7 +213,8 @@ public class AnalysisManagerTest {
         OlapAnalysisTask task = new OlapAnalysisTask();
         task.info = completedTask;
         Map<Long, BaseAnalysisTask> completedTasks = Collections.singletonMap(completedTask.taskId, task);
-        manager.constructJob(completed, completedTasks.values());
+        completed.statisticsPublication = manager.captureStatisticsPublication(completed.tblId);
+        new AnalysisJob(completed, completedTasks.values());
         manager.registerSysJob(completed, completedTasks);
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -245,7 +247,8 @@ public class AnalysisManagerTest {
         };
         cancellingTask.info = killedTask;
         tasks.put(killedTask.taskId, cancellingTask);
-        manager.constructJob(killed, tasks.values());
+        killed.statisticsPublication = manager.captureStatisticsPublication(killed.tblId);
+        new AnalysisJob(killed, tasks.values());
         manager.registerSysJob(killed, tasks);
         ConnectContext previous = ConnectContext.get();
         ConnectContext context = new ConnectContext();
@@ -275,6 +278,7 @@ public class AnalysisManagerTest {
         AnalysisManager manager = new AnalysisManager() {
             @Override
             public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt stmt) {
+                info.statisticsPublication = captureStatisticsPublication(info.tblId);
                 return info;
             }
 
@@ -345,6 +349,7 @@ public class AnalysisManagerTest {
         AnalysisManager manager = new AnalysisManager() {
             @Override
             public AnalysisInfo buildAnalysisJobInfo(AnalyzeTblStmt ignored) {
+                jobInfo.statisticsPublication = captureStatisticsPublication(jobInfo.tblId);
                 return jobInfo;
             }
 
@@ -462,6 +467,7 @@ public class AnalysisManagerTest {
             }
         }));
         AnalysisManager analysisManager = new AnalysisManager();
+        analysisInfo.statisticsPublication = analysisManager.captureStatisticsPublication(analysisInfo.tblId);
         analysisInfo.jobColumns.add(Pair.of("index1", "c1"));
         analysisManager.buildAndAssignJob(analyzeTblStmt);
         new Expectations() {

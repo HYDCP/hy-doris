@@ -80,8 +80,14 @@ public class HMSAnalysisTask extends ExternalAnalysisTask {
             super.doExecute();
             return;
         }
-        // Query and publication failures (including concurrent DROP) cannot be fixed by a metadata fallback.
-        runQuery(sql);
+        try {
+            runQuery(sql);
+        } catch (InvalidColumnStatisticsException e) {
+            // Only invalid metadata can be repaired by scanning. Query and publication failures must propagate.
+            LOG.info("Falling back to SQL for column {} after invalid HMS statistics: {}",
+                    col.getName(), e.getMessage());
+            super.doExecute();
+        }
     }
 
     // Collect the partition column stats through HMS metadata.

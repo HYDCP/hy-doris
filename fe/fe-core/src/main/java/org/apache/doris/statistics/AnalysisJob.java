@@ -41,10 +41,10 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.concurrent.locks.Lock;
 
 public class AnalysisJob {
 
@@ -74,6 +74,9 @@ public class AnalysisJob {
     protected AnalysisManager analysisManager;
 
     public AnalysisJob(AnalysisInfo jobInfo, Collection<? extends BaseAnalysisTask> queryingTask) {
+        // Recapturing here could accept a baseline read before a concurrent DROP.
+        this.statisticsPublication = Objects.requireNonNull(jobInfo.statisticsPublication);
+        jobInfo.statisticsPublication = null;
         for (BaseAnalysisTask task : queryingTask) {
             task.job = this;
         }
@@ -83,10 +86,6 @@ public class AnalysisJob {
         start = System.currentTimeMillis();
         this.jobInfo = jobInfo;
         this.analysisManager = Env.getCurrentEnv().getAnalysisManager();
-        // Preserve the generation captured before reading the baseline, including while the job was queued.
-        this.statisticsPublication = jobInfo.statisticsPublication != null
-                ? jobInfo.statisticsPublication : analysisManager.captureStatisticsPublication(jobInfo.tblId);
-        jobInfo.statisticsPublication = null;
     }
 
     public void taskDoneWithoutData(BaseAnalysisTask task) {
@@ -229,26 +228,17 @@ public class AnalysisJob {
     }
 
     void flushBuffer(BatchPublication publication) {
-        if (killed) {
-            clearBuffer();
-            return;
-        }
-        // Check and publish under the same table lock as DROP STATS.
-        Lock publishLock = analysisManager.getStatisticsPublishLock(jobInfo.tblId);
-        publishLock.lock();
         try {
-            statisticsPublication.checkCurrent();
-            publishBufferedStats(publication);
-        } finally {
-            publishLock.unlock();
+            if (!statisticsPublication.publish(() -> killed, () -> publishBufferedStats(publication))) {
+                clearBuffer();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while waiting to publish column statistics.", e);
         }
     }
 
     private void publishBufferedStats(BatchPublication publication) {
-        if (killed) {
-            clearBuffer();
-            return;
-        }
         if (jobInfo.sampleRepair != null && !canPublishSampleRepair()) {
             clearFinishedTasks();
             clearBuffer();
@@ -436,7 +426,6 @@ public class AnalysisJob {
     }
 
     public void deregisterJob() {
-        analysisManager.removeJob(jobInfo.jobId);
         List<BaseAnalysisTask> tasks;
         synchronized (taskStateLock) {
             jobInfo.sampleRepairSources = null;

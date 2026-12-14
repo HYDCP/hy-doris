@@ -27,11 +27,14 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.Comparator;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class AnalysisTaskExecutor {
 
@@ -69,7 +72,7 @@ public class AnalysisTaskExecutor {
     }
 
     private void doCancelExpiredJob() {
-        for (;;) {
+        while (!Thread.currentThread().isInterrupted()) {
             tryToCancel();
         }
     }
@@ -81,9 +84,13 @@ public class AnalysisTaskExecutor {
                 long timeout = TimeUnit.SECONDS.toMillis(StatisticsUtil.getAnalyzeTimeout())
                         - (System.currentTimeMillis() - taskWrapper.getStartTime());
                 taskWrapper.get(timeout < 0 ? 0 : timeout, TimeUnit.MILLISECONDS);
-            } catch (Exception e) {
+            } catch (TimeoutException e) {
                 taskWrapper.cancel(e.getMessage());
+            } catch (ExecutionException | CancellationException ignored) {
+                // The worker owns failure reporting, including other tasks buffered in the same batch.
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (Throwable throwable) {
             LOG.warn("cancel analysis task failed", throwable);
         }

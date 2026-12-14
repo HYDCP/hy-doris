@@ -50,6 +50,7 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -184,6 +185,43 @@ class StatisticsDropPublicationTest {
     }
 
     @Test
+    void catalogFailureAfterPartialDeleteKeepsOriginalErrorAndJournalsRemainingColumns() throws Exception {
+        Fixture fixture = new Fixture(true);
+        TableStatsMeta metadata = fixture.populateStatistics();
+        Mockito.when(fixture.drop.getColumnNames()).thenReturn(DROP_COLUMNS);
+        Mockito.when(fixture.table.getPartitionNames()).thenThrow(new IllegalStateException("catalog unavailable"));
+        fixture.failOnDelete = 2;
+
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> fixture.manager.dropStats(fixture.drop));
+
+        Assertions.assertSame(fixture.deleteError, error.getCause());
+        Assertions.assertEquals(17, metadata.updatedRows.get());
+        fixture.assertColumnDropKeptOtherMetadata();
+    }
+
+    @Test
+    void partitionDropWithoutCatalogPreservesTableAndUnrelatedColumnBaselines() throws Exception {
+        Fixture fixture = new Fixture(true);
+        TableStatsMeta metadata = fixture.populateStatistics();
+        ColStatsMeta first = metadata.findColumnStatsMeta(INDEX_NAME, "c1");
+        ColStatsMeta second = metadata.findColumnStatsMeta(INDEX_NAME, "c2");
+        first.partitionUpdateRows.put(1L, 11L);
+        second.partitionUpdateRows.put(1L, 12L);
+        Mockito.when(fixture.drop.getColumnNames()).thenReturn(DROP_COLUMNS);
+        Mockito.when(fixture.drop.getPartitionNames())
+                .thenReturn(new PartitionNames(false, Collections.singletonList("p1")));
+        Mockito.when(fixture.table.isPartitionedTable()).thenThrow(new IllegalStateException("catalog unavailable"));
+
+        fixture.manager.dropStats(fixture.drop);
+
+        Assertions.assertEquals(1, fixture.deletes);
+        Assertions.assertTrue(first.partitionUpdateRows.isEmpty());
+        Assertions.assertEquals(Collections.singletonMap(1L, 12L), second.partitionUpdateRows);
+        Assertions.assertEquals(ImmutableList.of(ANALYZE_COLUMNS, ANALYZE_COLUMNS), fixture.journaledColumns);
+        Assertions.assertEquals(17, metadata.updatedRows.get());
+    }
+
+    @Test
     void firstDeleteFailureKeepsCurrentPublicationAndCaches() {
         Fixture fixture = new Fixture(true);
         fixture.failOnDelete = 1;
@@ -196,9 +234,10 @@ class StatisticsDropPublicationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void dropBetweenAsyncBatchesCannotRestoreDeletedColumns(boolean sample) throws Exception {
+    @CsvSource({"false, 1", "true, 1", "false, 200", "true, 200"})
+    void dropDuringAsyncAnalysisFailsAllUnpublishedTasks(boolean sample, int mergeCount) throws Exception {
         Fixture fixture = new Fixture(false);
+        fixture.mergeCount = mergeCount;
         Mockito.when(fixture.analyze.isSync()).thenReturn(false);
         Mockito.when(fixture.analyze.getScheduleType()).thenReturn(AnalysisInfo.ScheduleType.ONCE);
         Mockito.when(fixture.analyze.getSampleRows()).thenReturn(sample ? 5 : 0);
@@ -228,25 +267,46 @@ class StatisticsDropPublicationTest {
             }
         };
         fixture.manager.registerSysJob(info, tasks);
-        // With a batch size of one, the first column has been written but the job is still running.
-        AnalysisTaskExecutor executor = Mockito.mock(AnalysisTaskExecutor.class);
-        AnalysisTaskWrapper first = new AnalysisTaskWrapper(executor, tasks.get(1L));
-        first.run();
-        first.get();
-        Assertions.assertEquals(1, inserts.size());
-        Assertions.assertTrue(inserts.get(0).contains("'c1'"));
+        tasks.get(1L).execute();
+        boolean firstPublished = mergeCount == 1;
+        List<String> expected = firstPublished ? Collections.singletonList("c1") : Collections.emptyList();
+        Assertions.assertEquals(expected.size(), inserts.size());
+        if (firstPublished) {
+            Assertions.assertTrue(inserts.get(0).contains("'c1'"));
+        }
         Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
 
         fixture.manager.dropStats(fixture.drop);
         Assertions.assertEquals(2, fixture.deletes);
-        AnalysisTaskWrapper last = new AnalysisTaskWrapper(executor, tasks.get(2L));
+        CountDownLatch monitorDone = new CountDownLatch(1);
+        AnalysisTaskExecutor executor = new AnalysisTaskExecutor(1) {
+            @Override
+            protected void tryToCancel() {
+                super.tryToCancel();
+                monitorDone.countDown();
+                Thread.currentThread().interrupt();
+            }
+        };
+        AnalysisTaskWrapper last = new AnalysisTaskWrapper(executor, tasks.get(2L)) {
+            @Override
+            protected void done() {
+                // The timeout monitor observes the failed Future before the worker reports the batch failure.
+                await(monitorDone);
+            }
+        };
         last.run();
         ExecutionException failure = Assertions.assertThrows(ExecutionException.class, last::get);
         Assertions.assertInstanceOf(AnalysisManager.StatisticsPublicationConflictException.class, failure.getCause());
+        Assertions.assertFalse(last.cancel("late timeout"));
+        Assertions.assertFalse(tasks.get(2L).killed);
+        Assertions.assertEquals(firstPublished ? AnalysisState.FINISHED : AnalysisState.FAILED,
+                tasks.get(1L).info.state);
+        Assertions.assertEquals(AnalysisState.FAILED, tasks.get(2L).info.state);
         Assertions.assertEquals(AnalysisState.FAILED, info.state);
-        Assertions.assertEquals(1, inserts.size());
-        Assertions.assertEquals(Collections.singletonList("c1"), fixture.localColumnUpdates);
-        Assertions.assertEquals(Collections.singletonList("c1"), fixture.columnsSentToFollowers);
+        Assertions.assertFalse(fixture.manager.analysisJobIdToTaskMap.containsKey(info.jobId));
+        Assertions.assertEquals(expected.size(), inserts.size());
+        Assertions.assertEquals(expected, fixture.localColumnUpdates);
+        Assertions.assertEquals(expected, fixture.columnsSentToFollowers);
         Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
         Assertions.assertTrue(fixture.journaledColumns.isEmpty());
     }
@@ -261,7 +321,7 @@ class StatisticsDropPublicationTest {
         OlapAnalysisTask task = new OlapAnalysisTask();
         task.tbl = fixture.table;
         task.info = new AnalysisInfoBuilder(info).setColName("c1").setTaskId(1).build();
-        AnalysisJob job = fixture.manager.constructJob(info, Collections.singletonList(task));
+        AnalysisJob job = new AnalysisJob(info, Collections.singletonList(task));
         Assertions.assertNull(info.statisticsPublication);
         Assertions.assertThrows(AnalysisManager.StatisticsPublicationConflictException.class,
                 () -> job.taskDoneWithoutData(task));
@@ -388,6 +448,7 @@ class StatisticsDropPublicationTest {
         private final List<String> columnsSentToFollowers = new ArrayList<>();
         private final CountDownLatch followerInvalidated = new CountDownLatch(1);
         private final DdlException deleteError = new DdlException("injected DELETE failure");
+        private int mergeCount = 1;
         private int failOnDelete;
         private int deletes;
         private int localInvalidations;
@@ -498,7 +559,7 @@ class StatisticsDropPublicationTest {
                 @Mock
                 protected SessionVariable findConfigFromGlobalSessionVar(String varName) {
                     SessionVariable variables = new SessionVariable();
-                    variables.statsInsertMergeItemCount = 1;
+                    variables.statsInsertMergeItemCount = mergeCount;
                     variables.enablePartitionAnalyze = enablePartitionAnalyze;
                     return variables;
                 }

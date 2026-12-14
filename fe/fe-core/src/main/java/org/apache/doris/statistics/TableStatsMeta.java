@@ -157,6 +157,20 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         colToColStatsMeta.remove(Pair.of(indexName, colName));
     }
 
+    void invalidateWithoutCatalog(Set<String> columns, boolean partitionsOnly) {
+        userInjected = false;
+        if (!partitionsOnly) {
+            colToColStatsMeta.keySet().removeIf(key -> columns == null || columns.contains(key.second));
+            return;
+        }
+        // Partition IDs cannot be resolved. Force a refresh of these columns' partition baselines only.
+        colToColStatsMeta.forEach((key, meta) -> {
+            if ((columns == null || columns.contains(key.second)) && meta.partitionUpdateRows != null) {
+                meta.partitionUpdateRows.clear();
+            }
+        });
+    }
+
     public Set<Pair<String, String>> analyzeColumns() {
         return colToColStatsMeta.keySet();
     }

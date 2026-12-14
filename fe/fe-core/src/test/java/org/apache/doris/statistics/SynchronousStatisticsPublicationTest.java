@@ -39,11 +39,14 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.TableStatsDeletionLog;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.util.StatisticsUtil;
+import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.ImmutableList;
 import mockit.Mock;
@@ -55,10 +58,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.io.StringReader;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -206,6 +211,36 @@ class SynchronousStatisticsPublicationTest {
     }
 
     @ParameterizedTest
+    @EnumSource(value = AbortReason.class, names = {"CANCEL", "TIMEOUT"})
+    void abortDuringBatchLockWaitDoesNotWaitForUnlock(AbortReason reason) throws Exception {
+        Fixture fixture = new Fixture(false);
+        fixture.context.setExecutor(new StmtExecutor(fixture.context,
+                new AnalyzeDBStmt("internal", "db", fixture.properties)));
+        ReentrantLock lock = (ReentrantLock) fixture.manager.getStatisticsPublishLock(TABLE_ID);
+        FutureTask<Void> execution = fixture.abortedAnalyze(reason);
+        Thread requester = new Thread(execution, "sync-analyze-waiting-for-batch");
+        requester.setDaemon(true);
+        lock.lock();
+        try {
+            requester.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+            while (!lock.hasQueuedThreads() && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            Assertions.assertTrue(lock.hasQueuedThreads());
+            Assertions.assertFalse(lock.hasQueuedThread(requester));
+            fixture.context.cancelQuery(reason == AbortReason.TIMEOUT ? Status.TIMEOUT : Status.CANCELLED);
+            execution.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Assertions.assertFalse(lock.hasQueuedThreads());
+            Assertions.assertEquals(Collections.singletonList(TABLE_ID), fixture.visited);
+            Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        } finally {
+            lock.unlock();
+            execution.cancel(true);
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"CANCEL, false", "TIMEOUT, false", "INTERRUPT, false",
             "CANCEL, true", "TIMEOUT, true", "INTERRUPT, true"})
     void abortDuringFinalPublishLockWaitStopsDatabaseAnalyze(AbortReason reason, boolean drop) throws Exception {
@@ -317,6 +352,94 @@ class SynchronousStatisticsPublicationTest {
 
         fixture.manager.buildAndAssignJob(fixture.statement(table));
         Assertions.assertEquals(Collections.singletonList(enabled ? "partition" : "metadata"), paths);
+    }
+
+    @Test
+    void committedDropStillLogsDeletionWhenHmsCannotListPartitions() throws Exception {
+        Fixture fixture = new Fixture(true);
+        HMSExternalTable table = (HMSExternalTable) fixture.tables.get(0);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        fixture.manager.buildAndAssignJob(fixture.statement(table));
+        TableStatsMeta previous = fixture.manager.findTableStatsStatus(TABLE_ID);
+        Assertions.assertFalse(previous.analyzeColumns().isEmpty());
+        AnalysisManager.StatisticsPublication baseline = fixture.manager.captureStatisticsPublication(TABLE_ID);
+        Mockito.when(table.getPartitionNames()).thenThrow(new IllegalStateException("HMS unavailable"));
+
+        fixture.manager.dropStats(fixture.drop);
+
+        Assertions.assertEquals(2, fixture.deletes.size());
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertTrue(previous.analyzeColumns().isEmpty());
+        Mockito.verify(Env.getCurrentEnv().getEditLog()).logDeleteTableStats(Mockito.any(TableStatsDeletionLog.class));
+        Assertions.assertThrows(AnalysisManager.StatisticsPublicationConflictException.class, baseline::checkCurrent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1})
+    void invalidHmsStatisticsFallBackToOneTableScan(long rowCount) throws Exception {
+        HMSAnalysisTask task = hmsPartitionTask(rowCount);
+        List<String> queries = new ArrayList<>();
+        try (MockedConstruction<StmtExecutor> ignored = mockHmsQueries(queries, rowCount, null)) {
+            task.doExecute();
+        }
+        Assertions.assertEquals(2, queries.size());
+        Assertions.assertFalse(queries.get(0).contains(" FROM "));
+        Assertions.assertTrue(queries.get(1).contains(" FROM `hive`.`db`.`t1`"));
+        Mockito.verify(task.job).appendColumnStats(Mockito.same(task),
+                Mockito.argThat(data -> data.count == 10 && data.ndv == 1), Mockito.eq(false));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void hmsQueryOrPublicationFailureDoesNotStartAnotherScan(boolean queryFailure) throws Exception {
+        HMSAnalysisTask task = hmsPartitionTask(10);
+        RuntimeException error = new IllegalStateException("injected failure");
+        if (!queryFailure) {
+            Mockito.doThrow(error).when(task.job)
+                    .appendColumnStats(Mockito.same(task), Mockito.any(), Mockito.eq(false));
+        }
+        List<String> queries = new ArrayList<>();
+        try (MockedConstruction<StmtExecutor> ignored = mockHmsQueries(queries, 10, queryFailure ? error : null)) {
+            Assertions.assertSame(error, Assertions.assertThrows(IllegalStateException.class, task::doExecute));
+        }
+        Assertions.assertEquals(1, queries.size());
+        Assertions.assertFalse(queries.get(0).contains(" FROM "));
+    }
+
+    private HMSAnalysisTask hmsPartitionTask(long rowCount) throws Exception {
+        Fixture fixture = new Fixture(true);
+        HMSExternalTable table = (HMSExternalTable) fixture.tables.get(0);
+        Column column = new Column("c1", Type.INT);
+        Mockito.when(table.getPartitionColumns()).thenReturn(Collections.singletonList(column));
+        Mockito.when(table.getPartitionNames()).thenReturn(Collections.singleton("c1=10"));
+        Mockito.when(table.getRowCount()).thenReturn(rowCount);
+        Mockito.when(table.fetchRowCount()).thenReturn(rowCount);
+        HMSAnalysisTask task = new HMSAnalysisTask();
+        task.setTable(table);
+        task.tbl = table;
+        task.col = column;
+        task.db = fixture.database;
+        task.catalog = fixture.catalog;
+        task.job = Mockito.mock(AnalysisJob.class);
+        task.info = new AnalysisInfoBuilder().setColName("c1").setUsingSqlForExternalTable(false).build();
+        return task;
+    }
+
+    private MockedConstruction<StmtExecutor> mockHmsQueries(List<String> queries, long rowCount,
+            RuntimeException error) {
+        return Mockito.mockConstruction(StmtExecutor.class, (executor, context) -> {
+            String sql = (String) context.arguments().get(1);
+            queries.add(sql);
+            if (error != null) {
+                Mockito.when(executor.executeInternalQuery()).thenThrow(error);
+                return;
+            }
+            long count = sql.contains(" FROM ") ? 10 : rowCount;
+            ResultRow row = new ResultRow(Arrays.asList("101--1-c1", "9", "7", "101", "-1", "c1", null,
+                    Long.toString(count), "1", "0", "10", "10", Long.toString(4 * count), "2026-12-14 00:00:00"));
+            Mockito.when(executor.executeInternalQuery()).thenReturn(Collections.singletonList(row));
+            Mockito.when(executor.getContext()).thenReturn((ConnectContext) context.arguments().get(0));
+        });
     }
 
     @Test
@@ -487,6 +610,13 @@ class SynchronousStatisticsPublicationTest {
                 }
             };
             new MockUp<StatisticsUtil>() {
+                @Mock
+                public AutoCloseConnectContext buildConnectContext(boolean useFileCache) {
+                    ConnectContext ctx = new ConnectContext();
+                    ctx.setQueryId(new TUniqueId(1, 2));
+                    return new AutoCloseConnectContext(ctx);
+                }
+
                 @Mock
                 public TableIf findTable(long catalogId, long dbId, long tableId) {
                     return tables.get((int) (tableId - TABLE_ID));

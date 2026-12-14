@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableSample;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -148,6 +149,8 @@ public class OlapAnalysisTaskTest {
         task.info = builder.setJobType(JobType.MANUAL).setAnalysisMethod(AnalysisMethod.FULL).build();
         task.tbl = table;
         task.col = new Column("v", PrimitiveType.INT);
+        task.info.statisticsPublication = Env.getCurrentEnv().getAnalysisManager()
+                .captureStatisticsPublication(task.info.tblId);
         task.job = new AnalysisJob(task.info, Collections.emptyList());
         task.doFull();
         Assertions.assertEquals(1, partitionScans.size());

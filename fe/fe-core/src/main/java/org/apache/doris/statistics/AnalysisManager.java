@@ -123,10 +123,11 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
-    private static final long SYNC_CANCEL_CHECK_INTERVAL_MS = 100;
+    private static final long PUBLISH_CANCEL_CHECK_INTERVAL_MS = 100;
     private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
     private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL = TimeUnit.MINUTES.toNanos(1);
     private final SampleRepairQueue sampleRepairQueue = new SampleRepairQueue(
@@ -154,6 +155,25 @@ public class AnalysisManager implements Writable {
         private StatisticsPublication(StatisticsPublishLock lock) {
             this.lock = lock;
             this.dropGeneration = lock.dropGeneration;
+        }
+
+        // KILL QUERY and timeout set a flag without interrupting workers or metadata writes.
+        boolean publish(BooleanSupplier cancelled, Runnable action) throws InterruptedException {
+            while (!cancelled.getAsBoolean()) {
+                if (lock.tryLock(PUBLISH_CANCEL_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
+                    try {
+                        if (cancelled.getAsBoolean()) {
+                            return false;
+                        }
+                        checkCurrent();
+                        action.run();
+                        return true;
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+            }
+            return false;
         }
 
         void checkCurrent() {
@@ -246,8 +266,6 @@ public class AnalysisManager implements Writable {
     private final ConcurrentMap<ConnectContext, SyncAnalyze> syncAnalyses = new ConcurrentHashMap<>();
 
     private final Map<Long, TableStatsMeta> idToTblStats = new ConcurrentHashMap<>();
-
-    private final Map<Long, AnalysisJob> idToAnalysisJob = new ConcurrentHashMap<>();
 
     private final String progressDisplayTemplate = "%d Finished  |  %d Failed  |  %d In Progress  |  %d Total";
 
@@ -377,7 +395,7 @@ public class AnalysisManager implements Writable {
 
         Map<Long, BaseAnalysisTask> analysisTaskInfos = new HashMap<>();
         createTaskForEachColumns(jobInfo, analysisTaskInfos, sync != null);
-        AnalysisJob job = constructJob(jobInfo, analysisTaskInfos.values());
+        AnalysisJob job = new AnalysisJob(jobInfo, analysisTaskInfos.values());
         if (sync != null) {
             try {
                 sync.execute(job, analysisTaskInfos.values());
@@ -385,8 +403,6 @@ public class AnalysisManager implements Writable {
                 // Only a DROP conflict is recoverable at the database loop's per-table boundary.
                 sync.checkCancelled();
                 throw new DdlException(e.getMessage(), e);
-            } finally {
-                removeJob(jobInfo.jobId);
             }
             return null;
         }
@@ -813,9 +829,7 @@ public class AnalysisManager implements Writable {
 
     private void dropStatisticsOnMaster(long catalogId, long dbId, long tableId, Set<String> columns,
             PartitionNames partitionNames, boolean backgroundCleanup) throws DdlException {
-        Set<String> partitions = partitionNames == null || partitionNames.isStar()
-                || partitionNames.getPartitionNames() == null
-                ? null : new HashSet<>(partitionNames.getPartitionNames());
+        Set<String> partitions = requestedPartitions(partitionNames);
         StatisticsPublishLock publishLock = getStatisticsPublishState(tableId);
         StatisticsCache.FollowerUpdate followerUpdate = null;
         StatisticsRepository.DropStatisticsResult result;
@@ -832,12 +846,7 @@ public class AnalysisManager implements Writable {
                     if (!backgroundCleanup && columns == null && partitions == null && result.failure() == null) {
                         removeTableStats(tableId);
                     }
-                    TableStatsMeta tableStats = findTableStatsStatus(tableId);
-                    if (tableStats == null) {
-                        Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
-                    } else {
-                        logCreateTableStats(tableStats);
-                    }
+                    logCurrentTableStats(tableId);
                 } finally {
                     // Publish the generation after the metadata changes so new jobs read the current baseline.
                     publishLock.dropGeneration++;
@@ -941,8 +950,29 @@ public class AnalysisManager implements Writable {
         }
     }
 
+    private static Set<String> requestedPartitions(PartitionNames names) {
+        return names == null || names.isStar() || names.getPartitionNames() == null
+                ? null : new HashSet<>(names.getPartitionNames());
+    }
+
     public void invalidateLocalStats(long catalogId, long dbId, long tableId, Set<String> columns,
                                      TableStatsMeta tableStats, PartitionNames partitionNames) {
+        Set<String> partitions = requestedPartitions(partitionNames);
+        try {
+            invalidateStatsFromCatalog(catalogId, dbId, tableId, columns, tableStats, partitions);
+        } catch (RuntimeException e) {
+            // A committed DELETE must still invalidate local state and reach the journal if HMS is unavailable.
+            LOG.warn("Cannot resolve statistics for table {}.{}.{}, invalidating by cache key",
+                    catalogId, dbId, tableId, e);
+            if (tableStats != null) {
+                tableStats.invalidateWithoutCatalog(columns, partitions != null);
+            }
+            Env.getCurrentEnv().getStatisticsCache().invalidateByKey(catalogId, dbId, tableId, columns, partitions);
+        }
+    }
+
+    private void invalidateStatsFromCatalog(long catalogId, long dbId, long tableId, Set<String> columns,
+            TableStatsMeta tableStats, Set<String> partitions) {
         TableIf table = StatisticsUtil.findTable(catalogId, dbId, tableId);
         StatisticsCache statsCache = Env.getCurrentEnv().getStatisticsCache();
         if (columns == null) {
@@ -950,18 +980,10 @@ public class AnalysisManager implements Writable {
                 .stream().map(Column::getName).collect(Collectors.toSet());
         }
 
-        Set<String> partNames = new HashSet<>();
-        boolean allPartition = false;
-        if (table.isPartitionedTable()) {
-            if (partitionNames == null || partitionNames.isStar() || partitionNames.getPartitionNames() == null) {
-                partNames = table.getPartitionNames();
-                allPartition = true;
-            } else {
-                partNames = new HashSet<>(partitionNames.getPartitionNames());
-            }
-        } else {
-            allPartition = true;
-        }
+        boolean partitioned = table.isPartitionedTable();
+        boolean allPartition = !partitioned || partitions == null;
+        Set<String> partNames = partitioned
+                ? (allPartition ? table.getPartitionNames() : partitions) : Collections.emptySet();
 
         for (String column : columns) {
             List<Long> indexIds = Lists.newArrayList();
@@ -1007,6 +1029,15 @@ public class AnalysisManager implements Writable {
         }
     }
 
+    private void logCurrentTableStats(long tableId) {
+        TableStatsMeta current = findTableStatsStatus(tableId);
+        if (current == null) {
+            Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
+        } else {
+            logCreateTableStats(current);
+        }
+    }
+
     private StatisticsCache.FollowerUpdate orderFollowerInvalidation(long catalogId, long dbId, long tableId,
             Set<String> columns, Set<String> partitions) {
         InvalidateStatsTarget target = new InvalidateStatsTarget(
@@ -1021,12 +1052,7 @@ public class AnalysisManager implements Writable {
                     if (!Env.getCurrentEnv().isMaster()) {
                         return;
                     }
-                    TableStatsMeta current = findTableStatsStatus(tableId);
-                    if (current == null) {
-                        Env.getCurrentEnv().getEditLog().logDeleteTableStats(new TableStatsDeletionLog(tableId));
-                    } else {
-                        logCreateTableStats(current);
-                    }
+                    logCurrentTableStats(tableId);
                 } finally {
                     publishLock.unlock();
                 }
@@ -1268,19 +1294,13 @@ public class AnalysisManager implements Writable {
         }
 
         private void publish(AnalysisJob job) throws InterruptedException {
-            StatisticsPublication publication = job.statisticsPublication;
-            // KILL QUERY and timeout signal cancellation without interrupting the requesting thread.
-            while (!publication.lock.tryLock(SYNC_CANCEL_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS)) {
-                checkCancelled();
-            }
-            try {
-                checkCancelled();
-                publication.checkCurrent();
+            boolean published = job.statisticsPublication.publish(() -> cancelled, () -> {
                 AnalysisInfo jobInfo = job.getJobInfo();
                 jobInfo.state = AnalysisState.FINISHED;
                 updateTableStats(jobInfo);
-            } finally {
-                publication.lock.unlock();
+            });
+            if (!published) {
+                checkCancelled();
             }
         }
 
@@ -1683,16 +1703,6 @@ public class AnalysisManager implements Writable {
 
     public AnalysisInfo findJobInfo(long id) {
         return analysisJobInfoMap.get(id);
-    }
-
-    public AnalysisJob constructJob(AnalysisInfo jobInfo, Collection<? extends BaseAnalysisTask> tasks) {
-        AnalysisJob job = new AnalysisJob(jobInfo, tasks);
-        idToAnalysisJob.put(jobInfo.jobId, job);
-        return job;
-    }
-
-    public void removeJob(long id) {
-        idToAnalysisJob.remove(id);
     }
 
     /**

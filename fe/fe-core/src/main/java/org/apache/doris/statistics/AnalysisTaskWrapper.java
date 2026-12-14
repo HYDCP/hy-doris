@@ -53,7 +53,6 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
     @Override
     public void run() {
         startTime = System.currentTimeMillis();
-        Throwable except = null;
         try {
             if (task.killed) {
                 return;
@@ -67,23 +66,20 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
             }
             executor.putJob(this);
             super.run();
-            Object result = get();
-            if (result instanceof Throwable) {
-                except = (Throwable) result;
-            }
+            get();
         } catch (Exception e) {
-            except = e;
-        } finally {
-            if (!task.killed) {
-                if (except != null) {
-                    LOG.warn("Analyze {} failed.", task.toString(), except);
-                    task.job.taskFailed(task, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(except)));
-                }
+            if (!task.killed && !isCancelled()) {
+                LOG.warn("Analyze {} failed.", task, e);
+                task.job.taskFailed(task, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)));
             }
         }
     }
 
     public boolean cancel(String msg) {
+        // A task can complete just after the timed wait expires. Never interrupt a metadata write.
+        if (!super.cancel(false)) {
+            return false;
+        }
         try {
             LOG.warn("{} cancelled, cost time:{}", task.toString(), System.currentTimeMillis() - startTime);
             task.cancel();
@@ -91,8 +87,7 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
             LOG.warn("Cancel job failed job info: {}, cause: {}",
                     msg, appendStatisticsAnalyzeOOMHint(Util.getRootCauseMessage(e)), e);
         }
-        // Interrupt thread when it's writing metadata would cause FE crush.
-        return super.cancel(false);
+        return true;
     }
 
     private String appendStatisticsAnalyzeOOMHint(String msg) {

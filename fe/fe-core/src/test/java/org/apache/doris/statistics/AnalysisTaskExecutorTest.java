@@ -44,7 +44,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class AnalysisTaskExecutorTest extends TestWithFeService {
 
@@ -66,48 +67,28 @@ public class AnalysisTaskExecutorTest extends TestWithFeService {
     }
 
     @Test
-    public void testExpiredJobCancellation(@Mocked InternalCatalog catalog, @Mocked Database database,
-            @Mocked OlapTable olapTable) throws Exception {
-        new MockUp<StatisticsUtil>() {
+    public void testExpiredJobCancellation() throws Exception {
+        CountDownLatch cancelled = new CountDownLatch(1);
+        OlapAnalysisTask task = new OlapAnalysisTask() {
+            @Override
+            public void cancel() {
+                killed = true;
+                cancelled.countDown();
+            }
 
-            @Mock
-            public DBObjects convertIdToObjects(long catalogId, long dbId, long tblId) {
-                return new DBObjects(catalog, database, olapTable);
+            @Override
+            public String toString() {
+                return "expired task";
             }
         };
-        new MockUp<OlapTable>() {
-
-            @Mock
-            public Column getColumn(String name) {
-                return new Column("col1", PrimitiveType.INT);
-            }
-        };
-        final AtomicBoolean cancelled = new AtomicBoolean();
-        new MockUp<AnalysisTaskWrapper>() {
-
-            @Mock
-            public boolean cancel(String msg) {
-                cancelled.set(true);
-                return true;
-            }
-        };
-        AnalysisInfo analysisJobInfo = new AnalysisInfoBuilder().setJobId(0).setTaskId(0)
-                .setCatalogId(0)
-                .setDBId(0)
-                .setTblId(0)
-                .setColName("col1").setJobType(JobType.MANUAL)
-                .setAnalysisMethod(AnalysisMethod.FULL)
-                .setAnalysisType(AnalysisType.FUNDAMENTALS)
-                .build();
-        OlapAnalysisTask analysisJob = new OlapAnalysisTask(analysisJobInfo);
-
-        AnalysisTaskExecutor analysisTaskExecutor = new AnalysisTaskExecutor(1);
-        AnalysisTaskWrapper analysisTaskWrapper = new AnalysisTaskWrapper(analysisTaskExecutor, analysisJob);
-        Deencapsulation.setField(analysisTaskWrapper, "startTime", 5);
-        analysisTaskExecutor.putJob(analysisTaskWrapper);
-        analysisTaskExecutor.tryToCancel();
-        Assertions.assertTrue(cancelled.get());
-        Assertions.assertEquals(0, analysisTaskExecutor.getTaskQueue().size());
+        AnalysisTaskExecutor executor = new AnalysisTaskExecutor(1);
+        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(executor, task);
+        // The default start time is zero. Only the actual timeout monitor should consume this entry.
+        executor.putJob(wrapper);
+        Assertions.assertTrue(cancelled.await(10, TimeUnit.SECONDS));
+        Assertions.assertTrue(wrapper.isCancelled());
+        Assertions.assertTrue(task.killed);
+        Assertions.assertTrue(executor.getTaskQueue().isEmpty());
     }
 
     @Test

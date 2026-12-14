@@ -435,7 +435,7 @@ public class StatisticsAutoCollector extends MasterDaemon {
         Map<Long, BaseAnalysisTask> analysisTasks = new HashMap<>();
         AnalysisManager analysisManager = Env.getCurrentEnv().getAnalysisManager();
         analysisManager.createTaskForEachColumns(jobInfo, analysisTasks, false);
-        analysisManager.constructJob(jobInfo, analysisTasks.values());
+        new AnalysisJob(jobInfo, analysisTasks.values());
         analysisManager.registerSysJob(jobInfo, analysisTasks);
         Future<?>[] futures = new Future[analysisTasks.values().size()];
         int i = 0;

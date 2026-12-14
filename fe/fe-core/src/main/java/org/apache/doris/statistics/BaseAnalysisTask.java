@@ -483,6 +483,12 @@ public abstract class BaseAnalysisTask {
         }
     }
 
+    static final class InvalidColumnStatisticsException extends RuntimeException {
+        InvalidColumnStatisticsException(ColStatsData data) {
+            super("ColStatsData is invalid, skip analyzing. " + data.toSQL(true));
+        }
+    }
+
     protected void runQuery(String sql) {
         runQuery(sql, false);
     }
@@ -495,9 +501,7 @@ public abstract class BaseAnalysisTask {
             stmtExecutor = new StmtExecutor(a.connectContext, sql);
             ColStatsData colStatsData = new ColStatsData(stmtExecutor.executeInternalQuery().get(0));
             if (!colStatsData.isValid()) {
-                String message = String.format("ColStatsData is invalid, skip analyzing. %s", colStatsData.toSQL(true));
-                LOG.warn(message);
-                throw new RuntimeException(message);
+                throw new InvalidColumnStatisticsException(colStatsData);
             }
             // Update index row count after analyze.
             if (this instanceof OlapAnalysisTask) {
