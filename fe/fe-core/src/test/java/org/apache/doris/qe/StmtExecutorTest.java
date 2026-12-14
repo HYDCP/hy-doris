@@ -119,13 +119,15 @@ public class StmtExecutorTest extends TestWithFeService {
             session.setMaxExecutionTimeMS(90000);
             session.setQueryTimeoutS(5);
             session.setInsertTimeoutS(5);
+            String controls = "external_scan_split_outside_lock_mode='PAIMON',"
+                    + "enable_preload_external_metadata=true,insert_timeout=2,";
             Map<String, Integer> cases = ImmutableMap.of(
                     "query_timeout=60,max_execution_time=12000", 12,
                     "max_execution_time=12000,query_timeout=60", 60,
                     "max_execution_time=3000", 3);
             for (Map.Entry<String, Integer> hint : cases.entrySet()) {
                 sent.set(null);
-                forwardCteInsert(sender, hint.getKey());
+                forwardCteInsert(sender, controls + hint.getKey());
                 TMasterOpRequest request = sent.get();
                 Assertions.assertNotNull(request, sender.getState().getErrorMessage());
                 int timeout = hint.getValue();
@@ -141,17 +143,42 @@ public class StmtExecutorTest extends TestWithFeService {
                         session.getExternalScanSplitOutsideLockMode());
             }
             Assertions.assertThrows(AnalysisException.class,
-                    () -> forwardCteInsert(sender, "max_execution_time=3000,query_timeout=0"));
+                    () -> forwardCteInsert(sender, controls + "max_execution_time=3000,query_timeout=0"));
             Assertions.assertEquals(5, session.getQueryTimeoutS());
             Assertions.assertEquals(90000, session.getMaxExecutionTimeMS());
+
+            session.setEnablePreloadExternalMetadata(false);
+            sent.set(null);
+            forwardCteInsert(sender, "experimental_external_scan_split_outside_lock_mode='PAIMON',"
+                    + "experimental_enable_preload_external_metadata=true");
+            TMasterOpRequest enabled = sent.get();
+            Assertions.assertTrue(enabled.isSetPlanningRemainingMs());
+            Assertions.assertEquals("PAIMON",
+                    enabled.getSessionVariables().get(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE));
+            Assertions.assertEquals("true",
+                    enabled.getSessionVariables().get(SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA));
+            Assertions.assertFalse(session.isEnablePreloadExternalMetadata());
+            Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.OFF,
+                    session.getExternalScanSplitOutsideLockMode());
+
+            session.setEnablePreloadExternalMetadata(true);
+            session.setForwardedSessionVariables(
+                    Collections.singletonMap(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE, "PAIMON"));
+            sent.set(null);
+            forwardCteInsert(sender, "experimental_external_scan_split_outside_lock_mode='OFF'");
+            TMasterOpRequest disabled = sent.get();
+            Assertions.assertFalse(disabled.isSetPlanningRemainingMs());
+            Assertions.assertEquals("OFF",
+                    disabled.getSessionVariables().get(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE));
+            Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.PAIMON,
+                    session.getExternalScanSplitOutsideLockMode());
         } finally {
             connectContext.setThreadLocalInfo();
         }
     }
 
     private static void forwardCteInsert(ConnectContext sender, String hint) throws Exception {
-        String sql = "with s as (select /*+ SET_VAR(external_scan_split_outside_lock_mode='PAIMON',"
-                + "enable_preload_external_metadata=true,insert_timeout=2," + hint + ") */ id from pa.db.src) "
+        String sql = "with s as (select /*+ SET_VAR(" + hint + ") */ id from pa.db.src) "
                 + "insert into internal.testDb.dst select id from s";
         new StmtExecutor(sender, sql) {
             @Override

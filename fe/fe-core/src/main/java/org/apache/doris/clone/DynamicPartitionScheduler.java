@@ -78,6 +78,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -112,8 +113,14 @@ public class DynamicPartitionScheduler extends MasterDaemon {
     }
 
     public void executeDynamicPartitionFirstTime(Long dbId, Long tableId) throws DdlException {
+        executeDynamicPartitionFirstTime(dbId, tableId, null);
+    }
+
+    /** Report only partitions created by this synchronous initialization, never by periodic scheduling. */
+    public void executeDynamicPartitionFirstTime(Long dbId, Long tableId,
+            BiConsumer<PartitionPersistInfo, SinglePartitionDesc> onCreated) throws DdlException {
         List<Pair<Long, Long>> tempDynamicPartitionTableInfo = Lists.newArrayList(Pair.of(dbId, tableId));
-        executeDynamicPartition(tempDynamicPartitionTableInfo, true);
+        executeDynamicPartition(tempDynamicPartitionTableInfo, true, onCreated);
     }
 
     public void registerDynamicPartitionTable(Long dbId, Long tableId) {
@@ -612,6 +619,12 @@ public class DynamicPartitionScheduler extends MasterDaemon {
     // make public just for fe ut
     public void executeDynamicPartition(Collection<Pair<Long, Long>> dynamicPartitionTableInfoCol,
             boolean executeFirstTime) throws DdlException {
+        executeDynamicPartition(dynamicPartitionTableInfoCol, executeFirstTime, null);
+    }
+
+    private void executeDynamicPartition(Collection<Pair<Long, Long>> dynamicPartitionTableInfoCol,
+            boolean executeFirstTime, BiConsumer<PartitionPersistInfo, SinglePartitionDesc> onCreated)
+            throws DdlException {
         Iterator<Pair<Long, Long>> iterator = dynamicPartitionTableInfoCol.iterator();
         while (iterator.hasNext()) {
             Pair<Long, Long> tableInfo = iterator.next();
@@ -730,6 +743,9 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                             throw new Exception("null persisted partition returned");
                         }
                         partsInfo.add(info);
+                        if (onCreated != null) {
+                            onCreated.accept(info, addPartitionClauses.get(i).getSingeRangePartitionDesc());
+                        }
                         clearCreatePartitionFailedMsg(olapTable.getId());
                     } catch (Exception e) {
                         recordCreatePartitionFailedMsg(db.getFullName(), tableName, e.getMessage(), olapTable.getId());

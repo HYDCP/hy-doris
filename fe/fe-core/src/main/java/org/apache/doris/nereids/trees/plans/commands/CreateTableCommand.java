@@ -23,6 +23,7 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.InternalCatalog.CtasRollbackResult;
@@ -167,7 +168,8 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         }
         createTableInfo.validateCreateTableAsSelect(qualifierTableName, columnsOfQuery.build(), ctx);
         CreateTableStmt createTableStmt = createTableInfo.translateToLegacyStmt();
-        if (olapTarget && deadline.isActive()) {
+        // An internal CTAS can race a rename or another writer even with split preparation disabled.
+        if (olapTarget && Config.isNotCloudMode()) {
             createTableStmt.enableCtasRollbackGuard();
         }
         if (LOG.isDebugEnabled()) {
@@ -219,8 +221,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 result = stmt.getCtasRollbackGuard() == null ? CtasRollbackResult.FAILED
                         : Env.getCurrentInternalCatalog().tryRollbackCreatedOlapTable(stmt.getCtasRollbackGuard());
             } else if (tableId != 0) {
-                Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(dbId, tableId);
-                return "";
+                result = Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(stmt);
             } else {
                 Env.getCurrentEnv().dropTable(new DropTableStmt(false, false,
                         new TableName(createTableInfo.getCtlName(),
@@ -229,7 +230,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             }
         } catch (Exception e) {
             LOG.warn("Failed to roll back CTAS target {} after the insert failed", createTableInfo.getTableName(), e);
-            if (!stmt.shouldGuardCtasRollback()) {
+            if (!stmt.shouldGuardCtasRollback() && tableId == 0) {
                 return "";
             }
             result = CtasRollbackResult.FAILED;

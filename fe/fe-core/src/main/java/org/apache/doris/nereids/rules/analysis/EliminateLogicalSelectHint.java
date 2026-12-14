@@ -36,6 +36,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.rewrite.OneRewriteRuleFactory;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -88,6 +89,11 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         }).toRule(RuleType.ELIMINATE_LOGICAL_SELECT_HINT);
     }
 
+    private static String canonicalVariableName(String key) {
+        VariableMgr.VarContext variable = VariableMgr.getVarContext(key);
+        return variable == null ? key : variable.getField().getAnnotation(VariableMgr.VarAttr.class).name();
+    }
+
     private static boolean isPlanningKey(String name) {
         return SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE.equalsIgnoreCase(name)
                 || SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equalsIgnoreCase(name)
@@ -106,11 +112,13 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         SessionVariable session = context.getConnectContext().getSessionVariable();
         if (session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.OFF
                 && hints.stream().noneMatch(hint -> hint.getParameters().keySet().stream()
+                        .map(EliminateLogicalSelectHint::canonicalVariableName)
                         .anyMatch(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE::equalsIgnoreCase))) {
             return;
         }
         StmtExecutor executor = context.getConnectContext().getExecutor();
         if (executor != null && hints.stream().anyMatch(hint -> hint.getParameters().keySet().stream()
+                .map(EliminateLogicalSelectHint::canonicalVariableName)
                 .anyMatch(SessionVariable.MAX_EXECUTION_TIME::equalsIgnoreCase))) {
             // Capture before any hint mutates either timeout alias.
             executor.preserveSplitQueryTimeout();
@@ -127,10 +135,14 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             ((LogicalSelectHint<?>) plan).getHints().values().stream()
                     .filter(SelectHintSetVar.class::isInstance).map(SelectHintSetVar.class::cast)
                     .filter(h -> h.getParameters().keySet().stream()
+                            .map(EliminateLogicalSelectHint::canonicalVariableName)
                             .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
                     .forEach(hints::add);
         }
-        plan.extraPlans().forEach(child -> collectPlanningHints(child, hints));
+        // Filter subqueries are already reached through their expressions.
+        if (plan instanceof LogicalCTE) {
+            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
+        }
         plan.getExpressions().forEach(expr -> expr.foreach(node -> {
             if (node instanceof SubqueryExpr) {
                 collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), hints);
@@ -147,14 +159,15 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         try {
             for (Entry<String, Optional<String>> kv : selectHint.getParameters().entrySet()) {
                 String key = kv.getKey();
-                if (appliedEarly && early != isPlanningKey(key)) {
+                String name = appliedEarly ? canonicalVariableName(key) : key;
+                if (appliedEarly && early != isPlanningKey(name)) {
                     continue;
                 }
                 Optional<String> value = kv.getValue();
                 if (value.isPresent()) {
                     try {
                         VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(value.get())));
-                        context.invalidCache(key);
+                        context.invalidCache(name);
                     } catch (Throwable t) {
                         throw new AnalysisException("Can not set session variable '"
                             + key + "' = '" + value.get() + "'", t);

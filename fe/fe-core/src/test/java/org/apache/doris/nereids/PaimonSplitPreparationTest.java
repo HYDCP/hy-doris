@@ -18,10 +18,14 @@
 package org.apache.doris.nereids;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeAcquire;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TQueryGlobals;
 
 import org.junit.jupiter.api.Assertions;
@@ -37,6 +41,29 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 class PaimonSplitPreparationTest {
+    @Test
+    void nestedSubqueriesVisitEachSourceAndPlanningHintOnce() {
+        String inner = "select /*+ SET_VAR(enable_preload_external_metadata=true,"
+                + "external_scan_split_outside_lock_mode='PAIMON') */ max(k) from pa.db.t";
+        for (int depth : Arrays.asList(2, 5, 8, 10)) {
+            String source = inner;
+            for (int i = 0; i < depth; i++) {
+                source = "select max(k) from pa.db.t where k = (" + source + ")";
+            }
+            ConnectContext connection = Mockito.mock(ConnectContext.class);
+            Mockito.when(connection.getSessionVariable()).thenReturn(new SessionVariable());
+            Mockito.when(connection.getExecutor()).thenReturn(Mockito.mock(StmtExecutor.class));
+            Mockito.when(connection.getCatalog("pa")).thenReturn(Mockito.mock(PaimonExternalCatalog.class));
+            StatementContext statement = Mockito.spy(new StatementContext(connection, null));
+            String sql = "with s as (" + source + "), s2 as (select * from s) select * from s2";
+            Assertions.assertTrue(NereidsPlanner.preparePaimonInsert(statement, new NereidsParser().parseSingle(sql)));
+            Mockito.verify(connection, Mockito.times(depth + 1)).getCatalog("pa");
+            Mockito.verify(connection, Mockito.never()).getCatalog(null);
+            // Count discovery attempts, including duplicates that would have been ignored by markEarlySplitHint.
+            Mockito.verify(statement).markEarlySplitHint(Mockito.any());
+        }
+    }
+
     @Test
     void statementClockSurvivesRetryAcrossMidnightAndKeepsMicroseconds() {
         ConnectContext previous = ConnectContext.get();

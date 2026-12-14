@@ -73,6 +73,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
@@ -238,6 +239,7 @@ public class StatementContext implements Closeable {
     private boolean privChecked;
 
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
+    private Map<List<String>, CtasSourceSnapshot> ctasSources = Collections.emptyMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
@@ -334,6 +336,7 @@ public class StatementContext implements Closeable {
     StatementContext newExternalSplitPreview() {
         StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
         preview.snapshots.putAll(snapshots);
+        preview.ctasSources = ctasSources;
         preview.statementInstant = statementInstant;
         preview.earlySplitHints = earlySplitHints;
         preview.parsedStatement = parsedStatement;
@@ -410,6 +413,53 @@ public class StatementContext implements Closeable {
         });
     }
 
+    // CTAS expands SELECT * before creating the target. Its INSERT binds those columns positionally.
+    // Capture the original schema under the source locks and keep it across recollection and retries.
+    void pinCtasSources() {
+        ImmutableMap.Builder<List<String>, CtasSourceSnapshot> sources = ImmutableMap.builder();
+        tables.forEach((name, table) -> {
+            if (table instanceof OlapTable) {
+                sources.put(ImmutableList.copyOf(name), new CtasSourceSnapshot((OlapTable) table));
+            }
+        });
+        ctasSources = sources.build();
+        // A source can be replaced between initial collection and acquiring its read lock.
+        verifyOlapBindings(tables);
+    }
+
+    private static final class CtasSourceSnapshot {
+        private final OlapTable table;
+        private final long tableId;
+        private final long baseIndexId;
+        private final int schemaVersion;
+
+        private CtasSourceSnapshot(OlapTable table) {
+            this.table = table;
+            tableId = table.getId();
+            baseIndexId = table.getBaseIndexId();
+            schemaVersion = table.getBaseSchemaVersion();
+        }
+
+        private boolean matches(TableIf current) {
+            return table == current && tableId == table.getId() && baseIndexId == table.getBaseIndexId()
+                    && schemaVersion == table.getBaseSchemaVersion();
+        }
+    }
+
+    // Before acquiring locks only compare object identity. Check the schema once the locks are held.
+    void verifyCtasSourceBindings() {
+        ctasSources.forEach((name, source) -> {
+            if (tables.get(name) != source.table) {
+                throw ctasSourceChanged(name);
+            }
+        });
+    }
+
+    private static AnalysisException ctasSourceChanged(List<String> name) {
+        return new AnalysisException("CTAS source table metadata changed after schema inference. Retry the statement: "
+                + String.join(".", name));
+    }
+
     void verifyCollectedOlapBindings() {
         verifyOlapBindings(tables);
         verifyOlapBindings(mtmvRelatedTables);
@@ -419,12 +469,19 @@ public class StatementContext implements Closeable {
         for (Map.Entry<List<String>, TableIf> binding : bindings.entrySet()) {
             if (binding.getValue() instanceof OlapTable) {
                 List<String> name = binding.getKey();
+                CtasSourceSnapshot source = ctasSources.get(name);
                 TableIf current;
                 try {
                     current = RelationUtil.getTable(name, connectContext.getEnv());
                 } catch (AnalysisException e) {
+                    if (source != null) {
+                        throw ctasSourceChanged(name);
+                    }
                     throw new NereidsPlanner.RetryPaimonPlanning(
                             "OLAP table disappeared during split planning: " + String.join(".", name));
+                }
+                if (source != null && (current != binding.getValue() || !source.matches(current))) {
+                    throw ctasSourceChanged(name);
                 }
                 if (current != binding.getValue()) {
                     throw new NereidsPlanner.RetryPaimonPlanning(

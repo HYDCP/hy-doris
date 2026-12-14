@@ -49,6 +49,7 @@ import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.PreparedSplits;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.SplitRequest;
+import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
@@ -542,6 +543,7 @@ public class NereidsPlanner extends Planner {
                 candidate = isPaimonSplitCandidate();
             }
         }
+        statementContext.verifyCtasSourceBindings();
         if (splitSourceBindings != null) {
             verifyPaimonBindings(statementContext.getTables(), splitSourceBindings);
             statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
@@ -619,7 +621,9 @@ public class NereidsPlanner extends Planner {
             splitPlanningDeadline.check();
             PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES,
                     () -> statementContext.lock(splitPlanningDeadline));
-            if (eligible) {
+            if (ctasSchema) {
+                statementContext.pinCtasSources();
+            } else if (eligible) {
                 verifyLockedBindings(statementContext);
             }
         } else {
@@ -655,8 +659,14 @@ public class NereidsPlanner extends Planner {
                 && (ctasSchema || statementContext.hasAnyPlanReadLockTable())
                 && statementContext.getInsertTargetTables().values().stream()
                         .allMatch(table -> table.getClass() == OlapTable.class)
-                && statementContext.getTables().values().stream().allMatch(table -> table.getClass() == OlapTable.class
-                        || table instanceof PaimonExternalTable);
+                && statementContext.getTables().entrySet().stream().allMatch(entry ->
+                        entry.getValue().getClass() == OlapTable.class
+                                || (entry.getValue() instanceof PaimonExternalTable && !isSystemTable(entry.getKey())));
+    }
+
+    // A system table resolves to the base table during collection, then becomes a TVF during binding.
+    private static boolean isSystemTable(List<String> name) {
+        return !SysTable.getTableNameWithSysTableName(name.get(name.size() - 1)).second.isEmpty();
     }
 
     private boolean canPrepareExternalSplits() {
@@ -693,7 +703,8 @@ public class NereidsPlanner extends Planner {
             List<String> name = source.getNameParts();
             CatalogIf<?> catalog = connection.getCatalog(name.size() == 3 ? name.get(0) : null);
             if (catalog instanceof PaimonExternalCatalog) {
-                if (isPaimonRest(catalog) || source.getTableSnapshot().isPresent() || source.getScanParams() != null) {
+                if (isSystemTable(name) || isPaimonRest(catalog)
+                        || source.getTableSnapshot().isPresent() || source.getScanParams() != null) {
                     return false;
                 }
                 paimon = true;
@@ -726,17 +737,21 @@ public class NereidsPlanner extends Planner {
 
     // Before normalization only, distinguish physical sources from CTE references using collector visibility rules.
     private static boolean hasUnsupportedSplitInput(Plan plan, InsertInputs inputs, CTEContext scope) {
-        if (inputs != null) {
-            if (plan instanceof LogicalCTE) {
-                CTEContext visible = scope;
-                for (LogicalSubQueryAlias<Plan> alias : ((LogicalCTE<?>) plan).getAliasQueries()) {
-                    if (hasUnsupportedSplitInput(alias.child(), inputs, visible)) {
-                        return true;
-                    }
+        // Only CTE definitions need a separate traversal. LogicalFilter.extraPlans() repeats
+        // the scalar subqueries already visited through the filter expressions below.
+        if (plan instanceof LogicalCTE) {
+            CTEContext visible = scope;
+            for (LogicalSubQueryAlias<Plan> alias : ((LogicalCTE<?>) plan).getAliasQueries()) {
+                if (hasUnsupportedSplitInput(alias.child(), inputs, visible)) {
+                    return true;
+                }
+                if (inputs != null) {
                     visible = new CTEContext(CTEId.DEFAULT, alias, visible);
                 }
-                return hasUnsupportedSplitInput(plan.child(0), inputs, visible);
             }
+            return hasUnsupportedSplitInput(plan.child(0), inputs, visible);
+        }
+        if (inputs != null) {
             if (plan instanceof UnboundRelation) {
                 UnboundRelation relation = (UnboundRelation) plan;
                 List<String> name = relation.getNameParts();
@@ -748,7 +763,6 @@ public class NereidsPlanner extends Planner {
         }
         // TVFs have no catalog binding. Volatile functions may change the request on every pass.
         return plan instanceof UnboundTVFRelation
-                || plan.extraPlans().stream().anyMatch(child -> hasUnsupportedSplitInput(child, inputs, scope))
                 || plan.children().stream().anyMatch(child -> hasUnsupportedSplitInput(child, inputs, scope))
                 || plan.getExpressions().stream().anyMatch(expr -> expr.anyMatch(node -> {
                     if (node instanceof SubqueryExpr) {
@@ -795,6 +809,7 @@ public class NereidsPlanner extends Planner {
 
     static void verifySplitBindings(StatementContext state, Map<List<String>, TableIf> source,
             Map<List<String>, TableIf> target) {
+        state.verifyCtasSourceBindings();
         verifyPaimonBindings(state.getTables(), source);
         if (!sameSplitBindings(state.getInsertTargetTables(), target)) {
             throw new AnalysisException("Insert target changed during split preparation. Retry the statement.");

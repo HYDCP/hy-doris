@@ -56,6 +56,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableMultiset;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.data.BinaryRow;
@@ -144,6 +145,7 @@ public class PaimonScanNode extends FileQueryScanNode {
         private final TableIf target;
         private final PaimonMvccSnapshot snapshot;
         private final List<Predicate> predicates;
+        private final ImmutableMultiset<Predicate> predicateKey;
         private final int[] projection;
         private final boolean useNativeReader;
         private final boolean countPushdown;
@@ -153,6 +155,8 @@ public class PaimonScanNode extends FileQueryScanNode {
             this.target = target;
             this.snapshot = snapshot;
             this.predicates = ImmutableList.copyOf(predicates);
+            // ReadBuilder combines the list with AND. Planning passes can reorder these conjuncts.
+            this.predicateKey = ImmutableMultiset.copyOf(this.predicates);
             this.projection = projection;
             this.useNativeReader = useNativeReader;
             this.countPushdown = countPushdown;
@@ -166,13 +170,13 @@ public class PaimonScanNode extends FileQueryScanNode {
             SplitRequest request = (SplitRequest) other;
             return target == request.target && snapshot == request.snapshot
                     && useNativeReader == request.useNativeReader
-                    && countPushdown == request.countPushdown && predicates.equals(request.predicates)
+                    && countPushdown == request.countPushdown && predicateKey.equals(request.predicateKey)
                     && Arrays.equals(projection, request.projection);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(System.identityHashCode(target), System.identityHashCode(snapshot), predicates,
+            return Objects.hash(System.identityHashCode(target), System.identityHashCode(snapshot), predicateKey,
                     Arrays.hashCode(projection), useNativeReader, countPushdown);
         }
     }

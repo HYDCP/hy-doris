@@ -1005,17 +1005,23 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
     }
 
-    /** Drop the table created by this CTAS, even if its original name now names another table. */
-    public void rollbackCreatedOlapTable(long dbId, long tableId) throws DdlException {
-        Database db = getDbNullable(dbId);
+    /** Cloud CTAS uses the original name and ID together, without reading remote partition versions. */
+    public CtasRollbackResult rollbackCreatedOlapTable(CreateTableStmt stmt) throws DdlException {
+        Database db = getDbNullable(stmt.getCreatedOlapTableDbId());
         if (db == null || !db.writeLockIfExist()) {
-            return;
+            return CtasRollbackResult.NOT_FOUND;
         }
         try {
-            Table table = db.getTableNullable(tableId);
-            if (table != null) {
-                dropTableWithoutCheckUnderDbLock(db, table, false, true);
+            Table table = db.getTableNullable(stmt.getCreatedOlapTableId());
+            if (table == null) {
+                return CtasRollbackResult.NOT_FOUND;
             }
+            if (!db.getName().equals(ClusterNamespace.getNameFromFullName(stmt.getDbName()))
+                    || db.getTableNullable(stmt.getTableName()) != table) {
+                return CtasRollbackResult.SKIPPED_CHANGED;
+            }
+            dropTableWithoutCheckUnderDbLock(db, table, false, true);
+            return CtasRollbackResult.DROPPED;
         } finally {
             db.writeUnlock();
         }
@@ -3401,7 +3407,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
                 LOG.info("successfully create table[{};{}]", tableName, tableId);
                 Env.getCurrentEnv().getDynamicPartitionScheduler()
-                        .executeDynamicPartitionFirstTime(db.getId(), olapTable.getId());
+                        .executeDynamicPartitionFirstTime(db.getId(), olapTable.getId(),
+                                rollbackGuard == null ? null : rollbackGuard::recordInitialPartition);
                 // register or remove table from DynamicPartition after table created
                 DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), olapTable, false);
                 Env.getCurrentEnv().getDynamicPartitionScheduler()

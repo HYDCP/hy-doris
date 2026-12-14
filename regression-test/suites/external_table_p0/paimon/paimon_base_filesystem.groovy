@@ -174,6 +174,16 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
             where p.c1 < unix_timestamp()
             order by i.id, p.c13
         """
+        // Pushing conjuncts through a window can change their order between planning passes.
+        def windowQuery = """
+            select p.c1, p.c2, p.c3, p.rn, i.id
+            from (
+                select c1, c2, c3, row_number() over (partition by c1, c2, c3 order by c4) as rn
+                from ${catalog_oss}.db1.all_table
+            ) p left join internal.paimon_unlocked_split_test.ids i on p.c1 = i.id
+            where p.c1 > 0 and p.c1 < 50 and p.c2 > 0 and p.c2 < 30 and p.c3 > -11 and p.c3 < 10
+            order by p.c1, p.c2, p.c3, p.rn, i.id
+        """
         sql "set enable_preload_external_metadata = true"
         sql "set enable_profile = true"
         def profileAction = new ProfileAction(context)
@@ -195,13 +205,16 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
         }
         for (boolean useJni : [false, true]) {
             sql "set force_jni_scanner = ${useJni}"
-            sql "set external_scan_split_outside_lock_mode = 'OFF'"
-            def expected = sql mixedQuery
-            sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
-            def token = "external_split_" + UUID.randomUUID().toString()
-            def profiledQuery = mixedQuery.replaceFirst("select", "select /* " + token + " */")
-            assertEquals(expected, sql(profiledQuery))
-            assertOutsideLockProfile(token)
+            for (String query : [mixedQuery, windowQuery]) {
+                sql "set external_scan_split_outside_lock_mode = 'OFF'"
+                def expected = sql query
+                assertFalse(expected.isEmpty())
+                sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
+                def token = "external_split_" + UUID.randomUUID().toString()
+                def profiledQuery = query.replaceFirst("select", "select /* " + token + " */")
+                assertEquals(expected, sql(profiledQuery))
+                assertOutsideLockProfile(token)
+            }
         }
 
         // Force recollection after SET_VAR enables preload. The CTE shadows the real table in its own body.

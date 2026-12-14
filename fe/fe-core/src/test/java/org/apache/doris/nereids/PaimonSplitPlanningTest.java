@@ -30,6 +30,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.hive.HiveMetaStoreCache;
 import org.apache.doris.datasource.hive.HiveMetaStoreCache.FileCacheValue;
@@ -50,6 +51,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.OlapInsertExecutor;
 import org.apache.doris.planner.OlapScanNode;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.PlanningDeadline;
@@ -85,6 +87,8 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -285,6 +289,98 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     @Test
+    void windowConjunctOrderDoesNotInvalidatePreparedSplits() throws Exception {
+        createMixedQuery("paimon_window");
+        Options options = new Options();
+        options.set("warehouse", warehouse.toUri().toString());
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            Identifier id = Identifier.create("external_db", "window_data");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("a", DataTypes.INT()).column("b", DataTypes.INT()).build(), false);
+            appendRow(catalog, id, GenericRow.of(2, 3, 4));
+        }
+        // Pushing conjuncts through a window can yield different iteration orders on successive passes.
+        for (String mode : Arrays.asList("OFF", "PAIMON")) {
+            setVariable("external_scan_split_outside_lock_mode", mode);
+            for (int i = 1; i <= 16; i++) {
+                String sql = "select p.id, p.rn, f.id from (select id, a, b, "
+                        + "row_number() over(partition by a,b,id order by b) as rn "
+                        + "from paimon_window_pa.external_db.window_data) p left join fact f on p.id=f.id "
+                        + "where p.a>0 and p.a<30 and p.b>" + (i - 12) + " and p.b<" + (i + 9)
+                        + " and p.id>" + (1 - i) + " and p.id<50";
+                NereidsPlanner planner = planQuery(sql);
+                Assertions.assertEquals(mode.equals("PAIMON"), planner.wasExternalSplitPlanningAdmitted(), sql);
+                if (planner.wasExternalSplitPlanningAdmitted()) {
+                    JsonObject details = connectContext.getExecutor().getSummaryProfile().getPlanningDetails();
+                    Assertions.assertEquals(1, details.get("passes").getAsInt(), sql);
+                    assertPaimonSplitPreparedOnce(details);
+                }
+            }
+        }
+    }
+
+    @Test
+    void experimentalHintAliasesControlActualSplitAdmission() throws Exception {
+        String query = createMixedQuery("paimon_alias") + "42";
+        for (String prefix : Arrays.asList("", "experimental_")) {
+            for (boolean enable : Arrays.asList(true, false)) {
+                setVariable("external_scan_split_outside_lock_mode", enable ? "OFF" : "PAIMON");
+                setVariable("enable_preload_external_metadata", Boolean.toString(!enable));
+                String hint = "select /*+ SET_VAR(" + prefix + "enable_preload_external_metadata=true,"
+                        + prefix + "external_scan_split_outside_lock_mode='" + (enable ? "PAIMON" : "OFF") + "') */ ";
+                NereidsPlanner planner = planQuery(query.replace("select ", hint));
+                Assertions.assertEquals(enable, planner.wasExternalSplitPlanningAdmitted(), hint);
+                Assertions.assertEquals(enable, connectContext.getExecutor().getPlanningDeadline().isActive());
+            }
+        }
+        String invalid = "deprecated_external_scan_split_outside_lock_mode";
+        String sql = query.replace("select ", "select /*+ SET_VAR(" + invalid + "='PAIMON') */ ");
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> planQuery(sql));
+        Assertions.assertTrue(error.getMessage().contains(invalid), error.getMessage());
+    }
+
+    @Test
+    void systemTableSuffixDoesNotTriggerAdditionalCatalogLookups() throws Exception {
+        String db = "paimon_sys";
+        createMixedQuery(db);
+        OlapTable fact = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable(db).getTableNullable("fact");
+        setVisibleVersion(fact, fact.getPartitions().iterator().next(), 2);
+        AtomicInteger lookups = new AtomicInteger();
+        new MockUp<PaimonExternalCatalog>() {
+            @Mock
+            public org.apache.paimon.table.Table getPaimonTable(Invocation invocation, NameMapping mapping,
+                    String branch, String type) {
+                if (type != null) {
+                    lookups.incrementAndGet();
+                }
+                return invocation.proceed(mapping, branch, type);
+            }
+        };
+        String base = "paimon_sys_pa.external_db.data";
+        String query = "select f.id, p.snapshot_id from " + base + "$snapshots p join fact f on f.id=p.snapshot_id";
+        for (boolean distributed : Arrays.asList(false, true)) {
+            connectContext.getSessionVariable().setEnableNereidsDistributePlanner(distributed);
+            for (String mode : Arrays.asList("OFF", "PAIMON")) {
+                setVariable("external_scan_split_outside_lock_mode", mode);
+                connectContext.setQueryId(new TUniqueId(System.nanoTime(), System.nanoTime()));
+                lookups.set(0);
+                Assertions.assertFalse(planQuery(query).wasExternalSplitPlanningAdmitted());
+                Assertions.assertEquals(1, lookups.get());
+            }
+        }
+        connectContext.getSessionVariable().setEnableNereidsDistributePlanner(false);
+        Assertions.assertFalse(planQuery("select f.id from " + base + "$files p cross join fact f")
+                .wasExternalSplitPlanningAdmitted());
+        Assertions.assertFalse(planQuery(query + " join " + base + " t on t.id=f.id")
+                .wasExternalSplitPlanningAdmitted());
+        Assertions.assertFalse(candidateInsert("insert into fact select 1 from " + base + "$files"));
+        AtomicBoolean began = stopBeforeTransaction();
+        StmtExecutor executor = execute(ctas(db, query), true);
+        Assertions.assertTrue(began.get(), connectContext.getState().getErrorMessage());
+        Assertions.assertFalse(executor.getPlanningDeadline().isActive());
+    }
+
+    @Test
     void recollectionDoesNotShadowAnOlapTableWithItsOwnCte() throws Exception {
         String db = "paimon_shadow";
         createMixedQuery(db);
@@ -461,6 +557,182 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     @Test
+    void ctasRejectsReorderedSourceReplacement() throws Exception {
+        String db = "paimon_ctas_reorder";
+        createMixedQuery(db);
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        for (String name : Arrays.asList("src", "replacement")) {
+            String cols = name.equals("src") ? "debit int, credit int" : "credit int, debit int";
+            createTable("create table " + db + "." + name + " (id int, " + cols + ") duplicate key(id) "
+                    + "distributed by hash(id) buckets 1 properties('replication_num'='1')");
+            OlapTable table = (OlapTable) database.getTableNullable(name);
+            setVisibleVersion(table, table.getPartitions().iterator().next(), 2);
+        }
+        OlapTable src = (OlapTable) database.getTableNullable("src");
+        OlapTable replacement = (OlapTable) database.getTableNullable("replacement");
+        AtomicBoolean began = stopBeforeTransaction();
+        new MockUp<PaimonScanNode>() {
+            @Mock
+            PreparedSplits prepareSplits(Invocation invocation, SplitRequest request) throws UserException {
+                Env.getCurrentEnv().getAlterInstance().processReplaceTable(database, src, "replacement", true);
+                return invocation.proceed(request);
+            }
+        };
+        execute(ctas(db, "select f.* from src f join paimon_ctas_reorder_pa.external_db.data p "
+                + "on f.id=p.id where p.id=2"), true);
+        String error = connectContext.getState().getErrorMessage();
+        Assertions.assertSame(replacement, database.getTableNullable("src"));
+        Assertions.assertTrue(error.contains("CTAS source table metadata changed"), error);
+        Assertions.assertFalse(began.get());
+        Assertions.assertNull(database.getTableNullable("ct"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ctasRejectsSourceSchemaChangeEvenAfterRetry(boolean retry) throws Exception {
+        String db = "paimon_ctas_source_" + retry;
+        String sql = ctas(db, createMixedQuery(db) + "42");
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        OlapTable fact = (OlapTable) database.getTableNullable("fact");
+        AtomicBoolean began = stopBeforeTransaction();
+        AtomicInteger attempts = new AtomicInteger();
+        new MockUp<PaimonScanNode>() {
+            @Mock
+            PreparedSplits prepareSplits(Invocation invocation, SplitRequest request) throws UserException {
+                if (attempts.incrementAndGet() == 1) {
+                    Assertions.assertTrue(fact.tryWriteLock(1, TimeUnit.SECONDS));
+                    try {
+                        MaterializedIndexMeta meta = fact.getIndexIdToMeta().get(fact.getBaseIndexId());
+                        meta.setSchemaVersion(meta.getSchemaVersion() + 1);
+                    } finally {
+                        fact.writeUnlock();
+                    }
+                    if (retry) {
+                        // The next preview must still compare against the original CTAS schema.
+                        throw new NereidsPlanner.RetryPaimonPlanning("injected retry");
+                    }
+                }
+                return invocation.proceed(request);
+            }
+        };
+        execute(sql, true);
+        String error = connectContext.getState().getErrorMessage();
+        Assertions.assertTrue(error.contains("CTAS source table metadata changed"), error);
+        Assertions.assertFalse(began.get());
+        Assertions.assertEquals(1, attempts.get());
+        Assertions.assertNull(database.getTableNullable("ct"));
+    }
+
+    @Test
+    void ctasAllowsSourcePublishes() throws Exception {
+        String db = "paimon_ctas_publish";
+        String sql = ctas(db, createMixedQuery(db) + "42");
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        OlapTable fact = (OlapTable) database.getTableNullable("fact");
+        AtomicBoolean began = stopBeforeTransaction();
+        new MockUp<PaimonScanNode>() {
+            @Mock
+            PreparedSplits prepareSplits(Invocation invocation, SplitRequest request) throws UserException {
+                Partition part = fact.getPartitions().iterator().next();
+                for (int i = 0; i < 3; ++i) {
+                    setVisibleVersion(fact, part, part.getVisibleVersion() + 1);
+                }
+                return invocation.proceed(request);
+            }
+        };
+        StmtExecutor executor = execute(sql, true);
+        Assertions.assertTrue(began.get(), connectContext.getState().getErrorMessage());
+        assertPaimonSplitPreparedOnce(executor.getSummaryProfile().getPlanningDetails());
+        Assertions.assertNull(database.getTableNullable("ct"));
+    }
+
+    private AtomicBoolean stopBeforeTransaction() {
+        AtomicBoolean began = new AtomicBoolean();
+        new MockUp<OlapInsertExecutor>() {
+            @Mock
+            public void beginTransaction() {
+                began.set(true);
+                throw new IllegalStateException("stop before opening test transaction");
+            }
+        };
+        return began;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"untouched", "renamed", "committed"})
+    void disabledCtasOnlyDropsUntouchedTarget(String change) throws Exception {
+        String db = "paimon_ctas_off_" + change;
+        String sql = ctas(db, createMixedQuery(db) + "42");
+        setVariable("external_scan_split_outside_lock_mode", "OFF");
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        AtomicReference<OlapTable> created = new AtomicReference<>();
+        new MockUp<InsertIntoTableCommand>() {
+            @Mock
+            public void run(ConnectContext context, StmtExecutor executor) throws Exception {
+                OlapTable target = (OlapTable) database.getTableNullable("ct");
+                created.set(target);
+                if (change.equals("renamed")) {
+                    Env.getCurrentEnv().renameTable(database, target, "renamed");
+                } else if (change.equals("committed")) {
+                    target.writeLock();
+                    try {
+                        Partition part = target.getPartitions().iterator().next();
+                        part.setNextVersion(part.getNextVersion() + 1);
+                    } finally {
+                        target.writeUnlock();
+                    }
+                }
+                throw new IllegalStateException("injected insert failure");
+            }
+        };
+        execute(sql, true);
+        String error = connectContext.getState().getErrorMessage();
+        Assertions.assertTrue(error.contains("injected insert failure"), error);
+        Assertions.assertNotNull(created.get());
+        if (change.equals("untouched")) {
+            Assertions.assertNull(database.getTableNullable("ct"), error);
+        } else {
+            Assertions.assertTrue(error.contains("SKIPPED_CHANGED"), error);
+            String name = change.equals("renamed") ? "renamed" : "ct";
+            Assertions.assertSame(created.get(), database.getTableNullable(name));
+        }
+    }
+
+    @Test
+    void failedDynamicCtasCanRetryWithIfNotExists() throws Exception {
+        String db = "paimon_ctas_dynamic";
+        String query = (createMixedQuery(db) + "42").replace("p.id as id", "current_date() as dt, p.id as id");
+        String sql = "create table if not exists " + db + ".ct partition by range(dt) () "
+                + "distributed by hash(id) buckets 1 properties ('replication_num'='1',"
+                + "'dynamic_partition.enable'='true','dynamic_partition.time_unit'='DAY',"
+                + "'dynamic_partition.end'='1','dynamic_partition.prefix'='p','dynamic_partition.buckets'='1') as "
+                + query;
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        AtomicBoolean began = stopBeforeTransaction();
+        AtomicInteger preparations = new AtomicInteger();
+        new MockUp<PaimonScanNode>() {
+            @Mock
+            PreparedSplits prepareSplits(Invocation invocation, SplitRequest request) throws UserException {
+                OlapTable target = (OlapTable) database.getTableNullable("ct");
+                Assertions.assertTrue(target.getPartitionNum() > 0);
+                if (preparations.incrementAndGet() == 1) {
+                    throw new UserException("injected split failure");
+                }
+                return invocation.proceed(request);
+            }
+        };
+        execute(sql, true);
+        String error = connectContext.getState().getErrorMessage();
+        Assertions.assertTrue(error.contains("injected split failure"), error);
+        Assertions.assertNull(database.getTableNullable("ct"), error);
+        Assertions.assertFalse(began.get());
+        execute(sql, true);
+        Assertions.assertTrue(began.get(), connectContext.getState().getErrorMessage());
+        Assertions.assertEquals(2, preparations.get());
+        Assertions.assertNull(database.getTableNullable("ct"));
+    }
+
+    @Test
     void failedCtasRetainsAConcurrentCommitAndExplainsWhy() throws Exception {
         String db = "paimon_ctas_committed";
         String query = createMixedQuery(db) + "42";
@@ -568,7 +840,7 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         String query = createMixedQuery(db) + "unix_timestamp()";
         Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
         AtomicInteger preparations = new AtomicInteger();
-        AtomicBoolean beforeTransaction = new AtomicBoolean();
+        AtomicBoolean beforeTransaction = stopBeforeTransaction();
         new MockUp<PaimonScanNode>() {
             @Mock
             PreparedSplits prepareSplits(Invocation invocation, SplitRequest request) throws Exception {
@@ -581,13 +853,6 @@ class PaimonSplitPlanningTest extends TestWithFeService {
                 // Cross a wall-clock second after the preview folded unix_timestamp().
                 Thread.sleep(1100);
                 return invocation.proceed(request);
-            }
-        };
-        new MockUp<OlapInsertExecutor>() {
-            @Mock
-            public void beginTransaction() {
-                beforeTransaction.set(true);
-                throw new IllegalStateException("stop before opening test transaction");
             }
         };
         for (boolean jni : Arrays.asList(false, true)) {
@@ -999,9 +1264,13 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     private static void appendRow(Catalog catalog, Identifier id) throws Exception {
+        appendRow(catalog, id, GenericRow.of(2));
+    }
+
+    private static void appendRow(Catalog catalog, Identifier id, GenericRow row) throws Exception {
         BatchWriteBuilder builder = catalog.getTable(id).newBatchWriteBuilder();
         try (BatchTableWrite writer = builder.newWrite(); BatchTableCommit committer = builder.newCommit()) {
-            writer.write(GenericRow.of(2));
+            writer.write(row);
             committer.commit(writer.prepareCommit());
         }
     }

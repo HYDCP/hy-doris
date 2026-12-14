@@ -21,6 +21,7 @@ import org.apache.doris.analysis.CreateTableStmt;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.PartitionDesc;
+import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.AggregateType;
@@ -45,10 +46,14 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.PartitionPersistInfo;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -85,16 +90,17 @@ public class CreateTableCommandTest extends TestWithFeService {
     public void testRollbackCreatedOlapTablePreservesReplacement() throws Exception {
         String sql = "create table test.ctas_replaced (id int) duplicate key(id) "
                 + "distributed by hash(id) buckets 1 properties('replication_num' = '1')";
-        createTable(sql);
+        CreateTableStmt stmt = createTarget(sql, true);
         Database database = Env.getCurrentInternalCatalog().getDbNullable("test");
         OlapTable original = (OlapTable) database.getTableNullable("ctas_replaced");
-        CtasRollbackGuard guard = new CtasRollbackGuard(database, original);
+        CtasRollbackGuard guard = stmt.getCtasRollbackGuard();
         Env.getCurrentInternalCatalog().dropTableWithoutCheck(database, original, false, true);
         createTable(sql);
         OlapTable replacement = (OlapTable) database.getTableNullable("ctas_replaced");
         Assertions.assertNotEquals(original.getId(), replacement.getId());
 
-        Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(database.getId(), original.getId());
+        Assertions.assertEquals(CtasRollbackResult.NOT_FOUND,
+                Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(stmt));
         Assertions.assertEquals(CtasRollbackResult.NOT_FOUND,
                 Env.getCurrentInternalCatalog().tryRollbackCreatedOlapTable(guard));
 
@@ -104,12 +110,91 @@ public class CreateTableCommandTest extends TestWithFeService {
     private CtasRollbackGuard createGuardedTable(String name) throws Exception {
         String sql = "create table test." + name + " (id int) duplicate key(id) "
                 + "distributed by hash(id) buckets 1 properties('replication_num' = '1')";
+        return createTarget(sql, true).getCtasRollbackGuard();
+    }
+
+    private CreateTableStmt createTarget(String sql, boolean guard) throws Exception {
         CreateTableInfo info = ((CreateTableCommand) new NereidsParser().parseSingle(sql)).getCreateTableInfo();
         info.validate(connectContext);
         CreateTableStmt stmt = info.translateToLegacyStmt();
-        stmt.enableCtasRollbackGuard();
+        if (guard) {
+            stmt.enableCtasRollbackGuard();
+        }
         Assertions.assertFalse(Env.getCurrentEnv().createTable(stmt));
-        return stmt.getCtasRollbackGuard();
+        return stmt;
+    }
+
+    @Test
+    public void testCtasCompatibilityRollbackChecksNameAndId() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        String sql = "create table test.ctas_compat (id int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')";
+        CreateTableStmt original = createTarget(sql, false);
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_compat");
+        Env.getCurrentEnv().renameTable(db, table, "ctas_compat_renamed");
+        CreateTableStmt replacement = createTarget(sql, false);
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.rollbackCreatedOlapTable(original));
+        Assertions.assertSame(table, db.getTableNullable("ctas_compat_renamed"));
+        Assertions.assertEquals(replacement.getCreatedOlapTableId(), db.getTableNullable("ctas_compat").getId());
+        Assertions.assertEquals(CtasRollbackResult.DROPPED, catalog.rollbackCreatedOlapTable(replacement));
+    }
+
+    private CtasRollbackGuard createDynamicTarget(String name) throws Exception {
+        String sql = "create table test." + name + " (dt date not null) duplicate key(dt) "
+                + "partition by range(dt) () distributed by hash(dt) buckets 1 properties("
+                + "'replication_num'='1', 'dynamic_partition.enable'='true', 'dynamic_partition.time_unit'='DAY',"
+                + "'dynamic_partition.end'='1', 'dynamic_partition.prefix'='p', 'dynamic_partition.buckets'='1')";
+        CtasRollbackGuard guard = createTarget(sql, true).getCtasRollbackGuard();
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("test").getTableNullable(name);
+        Assertions.assertEquals(2, table.getPartitionNum());
+        return guard;
+    }
+
+    @Test
+    public void testDynamicCtasRollbackOnlyAcceptsInitialPartitions() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard untouched = createDynamicTarget("ctas_initial");
+        Assertions.assertEquals(CtasRollbackResult.DROPPED, catalog.tryRollbackCreatedOlapTable(untouched));
+        Assertions.assertNull(db.getTableNullable("ctas_initial"));
+
+        CtasRollbackGuard guard = createDynamicTarget("ctas_extended");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_extended");
+        executeNereidsSql("alter table test.ctas_extended set ('dynamic_partition.end'='2')");
+        Env.getCurrentEnv().getDynamicPartitionScheduler().executeDynamicPartitionFirstTime(db.getId(), table.getId());
+        Assertions.assertTrue(table.getPartitionNum() > 2);
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertSame(table, db.getTableNullable("ctas_extended"));
+    }
+
+    @Test
+    public void testDynamicCtasDoesNotAdoptConcurrentCommitDuringInitialization() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        new MockUp<CtasRollbackGuard>() {
+            @Mock
+            public void recordInitialPartition(Invocation invocation, PartitionPersistInfo info,
+                    SinglePartitionDesc desc) {
+                // Simulate a commit and publish between addPartition releasing its lock and recording the ID.
+                OlapTable table = (OlapTable) db.getTableNullable(info.getTableId());
+                table.writeLock();
+                try {
+                    Partition partition = info.getPartition();
+                    partition.setNextVersion(partition.getNextVersion() + 1);
+                    partition.updateVisibleVersion(partition.getCommittedVersion());
+                } finally {
+                    table.writeUnlock();
+                }
+                invocation.proceed(info, desc);
+            }
+        };
+        CtasRollbackGuard guard = createDynamicTarget("ctas_initial_write");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_initial_write");
+        Assertions.assertTrue(table.getPartitions().stream()
+                .allMatch(p -> p.getVisibleVersion() > Partition.PARTITION_INIT_VERSION));
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertSame(table, db.getTableNullable("ctas_initial_write"));
     }
 
     @Test

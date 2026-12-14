@@ -53,16 +53,18 @@ public final class InsertTargetSnapshot {
         return tableId;
     }
 
-    public boolean matches(long currentDbId, TableIf current) {
+    boolean matchesIdentityAndSchema(long currentDbId, TableIf current) {
         if (dbId != currentDbId || table != current || tableId != current.getId() || !name.equals(current.getName())) {
             return false;
         }
         Map<Long, MaterializedIndexMeta> indexes = table.getIndexIdToMeta();
-        if (schemaVersions.size() != indexes.size() || !indexes.entrySet().stream().allMatch(entry ->
-                Objects.equals(schemaVersions.get(entry.getKey()), entry.getValue().getSchemaVersion()))) {
-            return false;
-        }
-        return partitions.size() == table.getPartitionNum() + table.getAllTempPartitions().size()
+        return schemaVersions.size() == indexes.size() && indexes.entrySet().stream().allMatch(entry ->
+                Objects.equals(schemaVersions.get(entry.getKey()), entry.getValue().getSchemaVersion()));
+    }
+
+    public boolean matches(long currentDbId, TableIf current) {
+        return matchesIdentityAndSchema(currentDbId, current)
+                && partitions.size() == table.getPartitionNum() + table.getAllTempPartitions().size()
                 && table.getPartitions().stream().allMatch(this::matchesPartition)
                 && table.getAllTempPartitions().stream().allMatch(this::matchesPartition);
     }
