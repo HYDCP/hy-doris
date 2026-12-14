@@ -34,15 +34,20 @@ import org.apache.doris.nereids.properties.SelectHintUseCboRule;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.rewrite.OneRewriteRuleFactory;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -60,7 +65,7 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             for (Entry<String, SelectHint> hint : selectHintPlan.getHints().entrySet()) {
                 String hintName = hint.getKey();
                 if (hintName.equalsIgnoreCase("SET_VAR")) {
-                    setVar((SelectHintSetVar) hint.getValue(), ctx.statementContext);
+                    setVar((SelectHintSetVar) hint.getValue(), ctx.statementContext, false);
                 } else if (hintName.equalsIgnoreCase("ORDERED")) {
                     if (!ctx.cascadesContext.getConnectContext().getSessionVariable()
                                 .setVarOnce(SessionVariable.DISABLE_JOIN_REORDER, "true")) {
@@ -83,13 +88,68 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         }).toRule(RuleType.ELIMINATE_LOGICAL_SELECT_HINT);
     }
 
-    private void setVar(SelectHintSetVar selectHint, StatementContext context) {
+    private static boolean isPlanningKey(String name) {
+        return SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE.equalsIgnoreCase(name)
+                || SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equalsIgnoreCase(name)
+                || SessionVariable.QUERY_TIMEOUT.equalsIgnoreCase(name)
+                || SessionVariable.MAX_EXECUTION_TIME.equalsIgnoreCase(name)
+                || SessionVariable.INSERT_TIMEOUT.equalsIgnoreCase(name);
+    }
+
+    /** Apply only planning controls before acquiring locks, without replaying them on each pass. */
+    public static void applySplitPlanningHints(Plan plan, StatementContext context) {
+        List<SelectHintSetVar> hints = new ArrayList<>();
+        collectPlanningHints(plan, hints);
+        if (hints.isEmpty()) {
+            return;
+        }
+        SessionVariable session = context.getConnectContext().getSessionVariable();
+        if (session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.OFF
+                && hints.stream().noneMatch(hint -> hint.getParameters().keySet().stream()
+                        .anyMatch(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE::equalsIgnoreCase))) {
+            return;
+        }
+        StmtExecutor executor = context.getConnectContext().getExecutor();
+        if (executor != null && hints.stream().anyMatch(hint -> hint.getParameters().keySet().stream()
+                .anyMatch(SessionVariable.MAX_EXECUTION_TIME::equalsIgnoreCase))) {
+            // Capture before any hint mutates either timeout alias.
+            executor.preserveSplitQueryTimeout();
+        }
+        for (SelectHintSetVar hint : hints) {
+            if (context.markEarlySplitHint(hint)) {
+                setVar(hint, context, true);
+            }
+        }
+    }
+
+    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints) {
+        if (plan instanceof LogicalSelectHint) {
+            ((LogicalSelectHint<?>) plan).getHints().values().stream()
+                    .filter(SelectHintSetVar.class::isInstance).map(SelectHintSetVar.class::cast)
+                    .filter(h -> h.getParameters().keySet().stream()
+                            .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
+                    .forEach(hints::add);
+        }
+        plan.extraPlans().forEach(child -> collectPlanningHints(child, hints));
+        plan.getExpressions().forEach(expr -> expr.foreach(node -> {
+            if (node instanceof SubqueryExpr) {
+                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), hints);
+            }
+        }));
+        plan.children().forEach(child -> collectPlanningHints(child, hints));
+    }
+
+    private static void setVar(SelectHintSetVar selectHint, StatementContext context, boolean early) {
         SessionVariable sessionVariable = context.getConnectContext().getSessionVariable();
         // set temporary session value, and then revert value in the 'finally block' of StmtExecutor#execute
         sessionVariable.setIsSingleSetVar(true);
+        boolean appliedEarly = context.hasEarlySplitHint(selectHint);
         try {
             for (Entry<String, Optional<String>> kv : selectHint.getParameters().entrySet()) {
                 String key = kv.getKey();
+                if (appliedEarly && early != isPlanningKey(key)) {
+                    continue;
+                }
                 Optional<String> value = kv.getValue();
                 if (value.isPresent()) {
                     try {

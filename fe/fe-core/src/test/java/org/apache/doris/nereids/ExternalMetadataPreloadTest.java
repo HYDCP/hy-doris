@@ -26,6 +26,8 @@ import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -85,6 +87,39 @@ public class ExternalMetadataPreloadTest {
         Assertions.assertEquals(1, result.getPreloadedTableCount());
         Mockito.verify(mvccTable).loadSnapshot(Optional.empty(), Optional.empty());
         Mockito.verify(externalTable).getBaseSchema();
+    }
+
+    @Test
+    public void testPaimonSnapshotPinnedOnceAcrossCtasPreviewAndRetry() {
+        StatementContext statement = createStatementContext(true);
+        PaimonExternalTable table = Mockito.mock(PaimonExternalTable.class);
+        mockExternalTableBase(table, 6L, true);
+        mockDatabase(table);
+        Mockito.when(table.supportsLatestSnapshotPreload()).thenReturn(true);
+        PaimonMvccSnapshot cached = Mockito.mock(PaimonMvccSnapshot.class);
+        PaimonMvccSnapshot pinned = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(cached);
+        Mockito.when(table.preloadSnapshotMetadata(cached)).thenReturn(pinned);
+        Mockito.when(pinned.isPinnedForSplitPlanning()).thenReturn(true);
+
+        PreloadExternalMetadata preload = new PreloadExternalMetadata();
+        statement.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        Assertions.assertTrue(preload.executePreload(statement, true, true).isExecuted());
+        Assertions.assertSame(pinned, statement.newExternalSplitPreview().getSnapshot(table).get());
+        statement.resetForPlanRetry();
+        addInternalTable(statement, true);
+        statement.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        Assertions.assertTrue(preload.executePreload(statement, false, true).isExecuted());
+        Assertions.assertSame(pinned, statement.getSnapshot(table).get());
+        Mockito.verify(table).loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any());
+
+        StatementContext regular = createStatementContext(true);
+        addInternalTable(regular, true);
+        regular.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        Assertions.assertTrue(preload.executePreload(regular).isExecuted());
+        Assertions.assertSame(cached, regular.getSnapshot(table).get());
+        Mockito.verify(table).preloadSnapshotMetadata(Mockito.any());
     }
 
     @Test

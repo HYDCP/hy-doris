@@ -26,13 +26,13 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.PlanningDeadline;
-import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -49,8 +49,14 @@ public class PreloadExternalMetadata {
      * Execute external metadata preload after relation collection and before internal table locks.
      */
     public ExternalMetadataPreloadResult executePreload(StatementContext statementContext) {
+        return executePreload(statementContext, false, false);
+    }
+
+    /** An admitted CTAS can have a Paimon-only source before its OLAP target exists. */
+    public ExternalMetadataPreloadResult executePreload(StatementContext statementContext, boolean pendingOlapTarget,
+            boolean pinPaimonSnapshots) {
         long preloadStartTime = TimeUtils.getStartTimeMs();
-        Optional<String> skipReason = getSkipReason(statementContext);
+        Optional<String> skipReason = getSkipReason(statementContext, pendingOlapTarget);
         if (skipReason.isPresent()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("{} skip external metadata preload before lock: {}",
@@ -61,13 +67,14 @@ public class PreloadExternalMetadata {
         }
 
         return PlanningDiagnostics.phase(statementContext.getConnectContext(), Phase.PRELOAD_METADATA,
-                () -> preloadTables(statementContext, preloadStartTime));
+                () -> preloadTables(statementContext, preloadStartTime, pinPaimonSnapshots));
     }
 
-    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, long preloadStartTime) {
+    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, long preloadStartTime,
+            boolean pinPaimonSnapshots) {
         int preloadedTableCount = 0;
         for (ExternalTablePreloadInfo preloadInfo : statementContext.getExternalTablePreloadInfos()) {
-            if (preloadExternalTable(statementContext, preloadInfo)) {
+            if (preloadExternalTable(statementContext, preloadInfo, pinPaimonSnapshots)) {
                 preloadedTableCount++;
             }
         }
@@ -77,7 +84,7 @@ public class PreloadExternalMetadata {
                 TimeUtils.getElapsedTimeMs(preloadStartTime));
     }
 
-    private Optional<String> getSkipReason(StatementContext statementContext) {
+    private Optional<String> getSkipReason(StatementContext statementContext, boolean pendingOlapTarget) {
         ConnectContext connectContext = statementContext.getConnectContext();
         if (connectContext == null || connectContext.getSessionVariable() == null
                 || !connectContext.getSessionVariable().isEnablePreloadExternalMetadata()) {
@@ -86,13 +93,14 @@ public class PreloadExternalMetadata {
         if (statementContext.getExternalTablePreloadCandidateCount() == 0) {
             return Optional.of("no external preload candidates were collected");
         }
-        if (!statementContext.hasAnyPlanReadLockTable()) {
+        if (!pendingOlapTarget && !statementContext.hasAnyPlanReadLockTable()) {
             return Optional.of("no internal tables require plan-time read lock");
         }
         return Optional.empty();
     }
 
-    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo) {
+    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo,
+            boolean pinPaimonSnapshots) {
         ExternalTable table = preloadInfo.getTable();
         if (!table.supportsExternalMetadataPreload()) {
             if (LOG.isDebugEnabled()) {
@@ -109,12 +117,8 @@ public class PreloadExternalMetadata {
         // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
-        ConnectContext context = statementContext.getConnectContext();
-        ExternalScanSplitOutsideLockMode mode = context.getSessionVariable().getExternalScanSplitOutsideLockMode();
-        PlanningDeadline deadline = PlanningDeadline.forContext(context);
-        if (preloadLatestSnapshot && table instanceof PaimonExternalTable && deadline.isActive()
-                && mode.includesPaimon()) {
-            preloadPaimon(statementContext, (PaimonExternalTable) table, deadline);
+        if (pinPaimonSnapshots && preloadLatestSnapshot && table instanceof PaimonExternalTable) {
+            preloadPaimon(statementContext, (PaimonExternalTable) table);
         } else {
             if (preloadLatestSnapshot) {
                 statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
@@ -137,15 +141,15 @@ public class PreloadExternalMetadata {
         return preloadLatestSnapshot || preloadSchema || preloadPartition;
     }
 
-    private void preloadPaimon(StatementContext statementContext, PaimonExternalTable table,
-            PlanningDeadline deadline) {
+    private void preloadPaimon(StatementContext statementContext, PaimonExternalTable table) {
         Optional<MvccSnapshot> existing = statementContext.getSnapshot(table);
+        if (existing.isPresent() && ((PaimonMvccSnapshot) existing.get()).isPinnedForSplitPlanning()) {
+            return;
+        }
+        PlanningDeadline deadline = PlanningDeadline.forContext(statementContext.getConnectContext());
         try {
-            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> {
-                MvccSnapshot pinned = existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()));
-                table.preloadSnapshotMetadata(pinned);
-                return pinned;
-            });
+            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> table.preloadSnapshotMetadata(
+                    existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()))));
             // A cancelled worker can finish warming shared caches but cannot change the statement's snapshot.
             statementContext.setSnapshot(new MvccTableInfo(table), snapshot);
         } catch (UserException e) {

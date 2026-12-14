@@ -322,14 +322,25 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     }
 
-    /** Warm the caches for an explicitly captured snapshot without consulting the query thread. */
-    public void preloadSnapshotMetadata(MvccSnapshot snapshot) {
-        Optional<MvccSnapshot> pinned = Optional.of(snapshot);
-        getPaimonSchemaCacheValue(pinned);
-        initSelectedPartitions(pinned);
+    /** Capture the latest-only scan inputs on a worker without consulting the query thread. */
+    public PaimonMvccSnapshot preloadSnapshotMetadata(MvccSnapshot snapshot) {
+        PaimonMetadataCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache();
+        PaimonSnapshotCacheValue value = ((PaimonMvccSnapshot) snapshot).getSnapshotCacheValue();
+        if (value.getSnapshot().getSnapshotId() == PaimonSnapshot.INVALID_SNAPSHOT_ID) {
+            // A shared negative entry may predate the first commit. Recheck once for this
+            // statement without invalidating other queries' cached snapshots.
+            value = cache.loadSnapshot(new PaimonSnapshotCacheKey(getOrBuildNameMapping()));
+        }
+        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(value,
+                cache.getPaimonSchemaCacheValue(getOrBuildNameMapping(), value.getSnapshot().getSchemaId()));
+        initSelectedPartitions(Optional.of(pinned));
+        return pinned;
     }
 
     private PaimonSchemaCacheValue getPaimonSchemaCacheValue(Optional<MvccSnapshot> snapshot) {
+        if (snapshot.isPresent() && ((PaimonMvccSnapshot) snapshot.get()).isPinnedForSplitPlanning()) {
+            return ((PaimonMvccSnapshot) snapshot.get()).getPinnedSchema();
+        }
         PaimonSnapshotCacheValue snapshotCacheValue = getOrFetchSnapshotCacheValue(snapshot);
         return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                 .getPaimonSchemaCacheValue(getOrBuildNameMapping(), snapshotCacheValue.getSnapshot().getSchemaId());

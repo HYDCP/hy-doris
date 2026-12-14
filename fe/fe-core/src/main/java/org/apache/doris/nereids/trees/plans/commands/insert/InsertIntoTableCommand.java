@@ -21,7 +21,7 @@ import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.InsertTargetSnapshot;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.algebra.InlineTable;
 import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
@@ -63,7 +64,6 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.planner.DataSink;
-import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.Coordinator;
@@ -72,19 +72,14 @@ import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -136,6 +131,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     public LogicalPlan getLogicalQuery() {
         return logicalQuery.orElse(originLogicalQuery);
+    }
+
+    /** Include a leading WITH even before normalization, on both the sending and receiving FE. */
+    public LogicalPlan getPlanningInput() {
+        return withCte(originLogicalQuery);
+    }
+
+    private LogicalPlan withCte(LogicalPlan plan) {
+        return cte.isPresent() ? (LogicalPlan) cte.get().withChildren(plan) : plan;
     }
 
     public Optional<String> getLabelName() {
@@ -215,29 +219,24 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             try {
                 // Reacquire only the target lock after planning has released the locks in table ID order.
                 TableIf newestTargetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
-                readLockTarget(newestTargetTableIf, deadline);
+                readLockTarget(newestTargetTableIf, stmtExecutor, deadline.isActive());
                 try {
                     boolean splitPlanningAdmitted = buildResult.planner.wasExternalSplitPlanningAdmitted();
-                    if (ctasTargetTableId != 0 && (newestTargetTableIf.getId() != ctasTargetTableId
+                    if (splitPlanningAdmitted) {
+                        if (((PhysicalOlapTableSink<?>) buildResult.physicalSink).getTargetTable()
+                                != newestTargetTableIf) {
+                            throw new AnalysisException("Insert sink no longer matches the target table.");
+                        }
+                        buildResult.planner.verifyInsertTarget(qualifiedTargetTableName, newestTargetTableIf);
+                    } else if (ctasTargetTableId != 0 && (newestTargetTableIf.getId() != ctasTargetTableId
                             || RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv()) != newestTargetTableIf)) {
                         throw new AnalysisException("CTAS target table was replaced during planning");
-                    }
-                    if (targetTableIf.getId() != newestTargetTableIf.getId()
-                            || (splitPlanningAdmitted && targetTableIf != newestTargetTableIf)) {
-                        if (splitPlanningAdmitted) {
-                            throw new AnalysisException("Insert target table was replaced during planning. Retry the "
-                                    + "statement.");
-                        }
+                    } else if (targetTableIf.getId() != newestTargetTableIf.getId()) {
                         LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
                                 retryTimes, DebugUtil.printId(ctx.queryId()),
                                 targetTableIf.getId(), newestTargetTableIf.getId());
                         continue;
                     }
-                    if (splitPlanningAdmitted && buildResult.ctasTargetChanged(newestTargetTableIf)) {
-                        throw new AnalysisException(
-                                "CTAS target metadata changed during planning. Retry the statement.");
-                    }
-                    // Keep the existing schema check for ordinary inserts and non-admitted CTAS.
                     List<Column> plannedSchema = ctx.getStatementContext().getInsertTargetSchema();
                     if (!plannedSchema.equals(newestTargetTableIf.getFullSchema())) {
                         if (splitPlanningAdmitted) {
@@ -280,36 +279,35 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         throw new AnalysisException("Insert plan failed. Could not get target table lock.");
     }
 
-    private static void readLockTarget(TableIf table, PlanningDeadline deadline) {
-        if (!deadline.isActive()) {
+    private static void readLockTarget(TableIf table, StmtExecutor executor, boolean bounded) {
+        if (!bounded) {
             table.readLock();
-        } else if (!deadline.tryReadLock(table, 1, TimeUnit.MINUTES)) {
+        } else if (!executor.tryReadLockPaimonTarget(table)) {
             throw new AnalysisException("Failed to get read lock on insert target table: " + table.getName());
         }
     }
 
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
             StmtExecutor stmtExecutor, TableIf targetTableIf, PlanningDeadline deadline) throws Throwable {
-        CtasTargetSchema ctasTargetSchema = null;
-        readLockTarget(targetTableIf, deadline);
+        boolean candidate = targetTableIf.getClass() == OlapTable.class
+                && !(originLogicalQuery.child(0) instanceof InlineTable)
+                && (deadline.isActive() || NereidsPlanner.preparePaimonInsert(ctx.getStatementContext(),
+                        getPlanningInput()));
+        InsertTargetSnapshot targetSnapshot = null;
+        readLockTarget(targetTableIf, stmtExecutor, candidate);
         try {
-            if (deadline.isActive() && ctasTargetTableId != 0) {
-                ctasTargetSchema = new CtasTargetSchema((OlapTable) targetTableIf);
+            if (candidate) {
+                // Normalization can turn a partial update into an upsert based on the current visible columns.
+                targetSnapshot = new InsertTargetSnapshot(
+                        targetTableIf.getDatabase().getId(), (OlapTable) targetTableIf);
             }
             Optional<CascadesContext> analyzeContext = Optional.of(
                     CascadesContext.initContext(ctx.getStatementContext(), originLogicalQuery, PhysicalProperties.ANY)
             );
             // process inline table (default values, empty values)
-            if (needNormalizePlan) {
-                this.logicalQuery = Optional.of((LogicalPlan) InsertUtils.normalizePlan(
-                        originLogicalQuery, targetTableIf, analyzeContext, insertCtx
-                ));
-            } else {
-                this.logicalQuery = Optional.of(originLogicalQuery);
-            }
-            if (cte.isPresent()) {
-                this.logicalQuery = Optional.of((LogicalPlan) cte.get().withChildren(logicalQuery.get()));
-            }
+            LogicalPlan normalized = needNormalizePlan ? (LogicalPlan) InsertUtils.normalizePlan(
+                    originLogicalQuery, targetTableIf, analyzeContext, insertCtx) : originLogicalQuery;
+            this.logicalQuery = Optional.of(withCte(normalized));
             OlapGroupCommitInsertExecutor.analyzeGroupCommit(
                     ctx, targetTableIf, this.logicalQuery.get(), this.insertCtx);
         } finally {
@@ -318,7 +316,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
         deadline.check();
         LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, ctasTargetSchema);
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, targetSnapshot);
     }
 
     // we should select the factory type first, but we can not initial InsertExecutor at this time,
@@ -450,28 +448,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
-            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf, CtasTargetSchema ctasTargetSchema)
+            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf, InsertTargetSnapshot snapshot)
             throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
         boolean supportFastInsertIntoValues = InsertUtils.supportFastInsertIntoValues(logicalPlan, targetTableIf, ctx);
         FastInsertIntoValuesPlanner planner = new FastInsertIntoValuesPlanner(
                 ctx.getStatementContext(), supportFastInsertIntoValues);
+        planner.setInsertTargetSnapshot(snapshot);
         planner.plan(logicalPlanAdapter, ctx.getSessionVariable().toThrift());
-        try {
-            return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf).build(ctasTargetSchema);
-        } catch (Throwable failure) {
-            // The coordinator owns the prepared scans only after the factory returns successfully.
-            if (planner.wasExternalSplitPlanningAdmitted()) {
-                for (ScanNode scan : planner.getScanNodes()) {
-                    try {
-                        scan.stop();
-                    } catch (RuntimeException cleanupFailure) {
-                        failure.addSuppressed(cleanupFailure);
-                    }
-                }
-            }
-            throw failure;
-        }
+        return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf).build();
     }
 
     private void runInternal(ConnectContext ctx, StmtExecutor executor) throws Exception {
@@ -602,12 +587,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             return this;
         }
 
-        public BuildInsertExecutorResult build(CtasTargetSchema ctasTargetSchema) {
+        public BuildInsertExecutorResult build() {
             AbstractInsertExecutor executor = executorSupplier.get();
             for (Consumer<AbstractInsertExecutor> callback : createCallback) {
                 callback.accept(executor);
             }
-            return new BuildInsertExecutorResult(planner, executor, dataSink, physicalSink, ctasTargetSchema);
+            return new BuildInsertExecutorResult(planner, executor, dataSink, physicalSink);
         }
     }
 
@@ -616,41 +601,13 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         private final AbstractInsertExecutor executor;
         private final DataSink dataSink;
         private final PhysicalSink<?> physicalSink;
-        private final CtasTargetSchema ctasTargetSchema;
 
         public BuildInsertExecutorResult(NereidsPlanner planner, AbstractInsertExecutor executor, DataSink dataSink,
-                PhysicalSink<?> physicalSink, CtasTargetSchema ctasTargetSchema) {
+                PhysicalSink<?> physicalSink) {
             this.planner = planner;
             this.executor = executor;
             this.dataSink = dataSink;
             this.physicalSink = physicalSink;
-            this.ctasTargetSchema = ctasTargetSchema;
-        }
-
-        private boolean ctasTargetChanged(TableIf current) {
-            return ctasTargetSchema != null
-                    && (((PhysicalOlapTableSink<?>) physicalSink).getTargetTable() != current
-                        || !ctasTargetSchema.matches((OlapTable) current));
-        }
-    }
-
-    // Capture schema and partition identities before normalizing the CTAS insert. Publishing rows does not change them.
-    private static class CtasTargetSchema {
-        private final Map<Long, Integer> indexSchemaVersions;
-        private final Set<Long> partitionIds;
-
-        private CtasTargetSchema(OlapTable table) {
-            indexSchemaVersions = table.getIndexIdToMeta().entrySet().stream().collect(ImmutableMap.toImmutableMap(
-                    Map.Entry::getKey, entry -> entry.getValue().getSchemaVersion()));
-            partitionIds = ImmutableSet.copyOf(table.getPartitionIds());
-        }
-
-        private boolean matches(OlapTable table) {
-            Map<Long, MaterializedIndexMeta> indexes = table.getIndexIdToMeta();
-            return partitionIds.equals(ImmutableSet.copyOf(table.getPartitionIds()))
-                    && indexSchemaVersions.size() == indexes.size()
-                    && indexes.entrySet().stream().allMatch(entry -> Objects.equals(
-                            indexSchemaVersions.get(entry.getKey()), entry.getValue().getSchemaVersion()));
         }
     }
 

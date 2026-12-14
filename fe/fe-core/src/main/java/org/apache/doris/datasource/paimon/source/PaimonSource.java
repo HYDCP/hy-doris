@@ -21,17 +21,22 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.thrift.TFileAttributes;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import org.apache.paimon.table.Table;
 
+import java.util.Optional;
 
 public class PaimonSource {
     private final PaimonExternalTable paimonExtTable;
     private final Table originTable;
+    private final PaimonMvccSnapshot snapshot;
     private final TupleDescriptor desc;
 
     @VisibleForTesting
@@ -39,12 +44,21 @@ public class PaimonSource {
         this.desc = null;
         this.paimonExtTable = null;
         this.originTable = null;
+        this.snapshot = null;
     }
 
     public PaimonSource(TupleDescriptor desc) {
         this.desc = desc;
         this.paimonExtTable = (PaimonExternalTable) desc.getTable();
-        this.originTable = paimonExtTable.getPaimonTable(MvccUtil.getSnapshotFromContext(paimonExtTable));
+        Optional<MvccSnapshot> captured = MvccUtil.getSnapshotFromContext(paimonExtTable);
+        this.originTable = paimonExtTable.getPaimonTable(captured);
+        this.snapshot = (PaimonMvccSnapshot) captured.orElse(null);
+    }
+
+    PaimonMvccSnapshot getPinnedSnapshot() {
+        Preconditions.checkState(snapshot != null && snapshot.isPinnedForSplitPlanning(),
+                "Paimon split planning requires a pinned statement snapshot");
+        return snapshot;
     }
 
     public TupleDescriptor getDesc() {

@@ -27,6 +27,10 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.paimon.PaimonFileExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
+import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
+import org.apache.doris.datasource.paimon.PaimonSnapshot;
+import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.SessionVariable;
 
@@ -70,6 +74,10 @@ public class PaimonScanNodeTest {
                 new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"a", "b"}));
         PaimonSource source = Mockito.mock(PaimonSource.class);
         Mockito.when(source.getPaimonTable()).thenReturn(table);
+        PaimonMvccSnapshot snapshot = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(snapshot.getSnapshotCacheValue()).thenReturn(
+                new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, new PaimonSnapshot(1, 0, table)));
+        Mockito.when(source.getPinnedSnapshot()).thenReturn(snapshot);
         Mockito.when(source.getTargetTable()).thenReturn(Mockito.mock(TableIf.class));
         Mockito.when(sv.isForceJniScanner()).thenReturn(true);
         Mockito.when(sv.getIgnoreSplitType()).thenReturn("NONE");
@@ -93,11 +101,29 @@ public class PaimonScanNodeTest {
         Assert.assertTrue(execution.getSplits(1).isEmpty());
         Mockito.verify(scan).plan();
 
-        Table newSnapshot = Mockito.mock(Table.class);
-        Mockito.when(newSnapshot.rowType()).thenReturn(RowType.of(
-                new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"a", "b"}));
-        Mockito.when(source.getPaimonTable()).thenReturn(newSnapshot);
+        // Even the same connector Table can represent a different statement snapshot.
+        Mockito.when(source.getPinnedSnapshot()).thenReturn(Mockito.mock(PaimonMvccSnapshot.class));
         Assert.assertNotEquals(request, execution.splitRequest());
+    }
+
+    @Test
+    public void testConfirmedEmptySkipsLatestLookupForEveryProjection() throws UserException {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.rowType()).thenReturn(RowType.of(
+                new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"a", "b"}));
+        PaimonMvccSnapshot snapshot = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(snapshot.isConfirmedEmpty()).thenReturn(true);
+        PaimonSource source = Mockito.mock(PaimonSource.class);
+        Mockito.when(source.getPaimonTable()).thenReturn(table);
+        Mockito.when(source.getPinnedSnapshot()).thenReturn(snapshot);
+        Mockito.when(sv.getIgnoreSplitType()).thenReturn("NONE");
+
+        for (String column : new String[] {"a", "b"}) {
+            PaimonScanNode node = newScan(column, 1, source);
+            node.usePreparedSplits(node.prepareSplits(node.splitRequest()));
+            Assert.assertTrue(node.getSplits(1).isEmpty());
+        }
+        Mockito.verify(table, Mockito.never()).newReadBuilder();
     }
 
     private PaimonScanNode newScan(String column, int id, PaimonSource source) {

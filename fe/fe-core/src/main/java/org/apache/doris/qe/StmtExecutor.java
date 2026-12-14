@@ -149,6 +149,7 @@ import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.minidump.MinidumpUtils;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.analysis.EliminateLogicalSelectHint;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -279,7 +280,7 @@ public class StmtExecutor {
 
     private static final Pattern beIpPattern = Pattern.compile("\\[(\\d+):");
     private ConnectContext context;
-    private final StatementContext statementContext;
+    private StatementContext statementContext;
     private MysqlSerializer serializer;
     private OriginStatement originStmt;
     private StatementBase parsedStmt;
@@ -289,6 +290,7 @@ public class StmtExecutor {
     private volatile Coordinator coord = null;
     private final PlanningDeadline planningDeadline = new PlanningDeadline();
     private Long forwardedPlanningDeadlineNanos;
+    private Integer queryTimeoutBeforeSplitHints;
     private volatile MasterOpExecutor masterOpExecutor = null;
     private RedirectStatus redirectStatus = null;
     private Planner planner;
@@ -353,20 +355,23 @@ public class StmtExecutor {
             this.serializer = null;
         }
         this.isProxy = false;
-        if (parsedStmt instanceof LogicalPlanAdapter) {
-            this.statementContext = ((LogicalPlanAdapter) parsedStmt).getStatementContext();
-            this.statementContext.setConnectContext(ctx);
-            this.statementContext.setOriginStatement(originStmt);
-            this.statementContext.setParsedStatement(parsedStmt);
-        } else {
-            this.statementContext = new StatementContext(ctx, originStmt);
-            this.statementContext.setParsedStatement(parsedStmt);
-        }
-        this.context.setStatementContext(statementContext);
+        bindStatementContext();
         this.profile = new Profile(
-                            context.getSessionVariable().enableProfile(),
-                            context.getSessionVariable().getProfileLevel(),
-                            context.getSessionVariable().getAutoProfileThresholdMs());
+                this.context.getSessionVariable().enableProfile(),
+                this.context.getSessionVariable().getProfileLevel(),
+                this.context.getSessionVariable().getAutoProfileThresholdMs());
+    }
+
+    private void bindStatementContext() {
+        if (parsedStmt instanceof LogicalPlanAdapter) {
+            statementContext = ((LogicalPlanAdapter) parsedStmt).getStatementContext();
+            statementContext.setConnectContext(context);
+            statementContext.setOriginStatement(originStmt);
+        } else {
+            statementContext = new StatementContext(context, originStmt);
+        }
+        statementContext.setParsedStatement(parsedStmt);
+        context.setStatementContext(statementContext);
     }
 
     public boolean isProxy() {
@@ -529,26 +534,28 @@ public class StmtExecutor {
         return masterOpExecutor.getErrMsg();
     }
 
-    private boolean externalPlanningDeadlineEnabled() {
-        return !Config.isCloudMode()
-                && context.getSessionVariable().isEnablePreloadExternalMetadata()
-                && context.getSessionVariable().getExternalScanSplitOutsideLockMode()
-                        != SessionVariable.ExternalScanSplitOutsideLockMode.OFF;
+    public PlanningDeadline getPlanningDeadline() {
+        return planningDeadline;
     }
 
-    public PlanningDeadline getPlanningDeadline() {
-        if (planningDeadline.isActive()) {
-            return planningDeadline;
-        }
-        if (!externalPlanningDeadlineEnabled()) {
-            return PlanningDeadline.inactive();
-        }
+    /** Start enforcing the original statement budget only after table collection admits this plan. */
+    public void startPaimonPlanning() {
+        planningDeadline.initialize(planningBudgetNanos(), forwardedPlanningDeadlineNanos);
+    }
+
+    public boolean tryReadLockPaimonTarget(TableIf table) {
+        return planningDeadline.tryReadLockPaimonTarget(table, planningBudgetNanos(), forwardedPlanningDeadlineNanos);
+    }
+
+    private long planningBudgetNanos() {
         int timeout = context.getExecTimeout();
-        if (timeout > 0 || forwardedPlanningDeadlineNanos != null) {
-            planningDeadline.initialize(timeout > 0 ? TimeUnit.SECONDS.toNanos(timeout) : Long.MAX_VALUE,
-                    forwardedPlanningDeadlineNanos);
+        return timeout > 0 ? TimeUnit.SECONDS.toNanos(timeout) : Long.MAX_VALUE;
+    }
+
+    public void preserveSplitQueryTimeout() {
+        if (queryTimeoutBeforeSplitHints == null) {
+            queryTimeoutBeforeSplitHints = context.getSessionVariable().getQueryTimeoutS();
         }
-        return planningDeadline;
     }
 
     void setForwardedPlanningDeadline(long receivedNanos, long remainingMillis) {
@@ -563,11 +570,14 @@ public class StmtExecutor {
         LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         boolean supportsPlanning = isQuery() || plan instanceof InsertIntoTableCommand
                 || (plan instanceof CreateTableCommand && ((CreateTableCommand) plan).isCtasCommand());
-        if (!supportsPlanning) {
+        if (!supportsPlanning || Config.isCloudMode()
+                || !context.getSessionVariable().isEnablePreloadExternalMetadata()
+                || context.getSessionVariable().getExternalScanSplitOutsideLockMode()
+                        != SessionVariable.ExternalScanSplitOutsideLockMode.PAIMON) {
             return null;
         }
-        PlanningDeadline deadline = getPlanningDeadline();
-        return deadline.isActive() ? Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline.remainingNanos())) : null;
+        // Only the receiving FE knows the table bindings. Send a cap, not an admission decision.
+        return planningDeadline.forwardingBudgetMillis(context.getExecTimeout());
     }
 
     private boolean reportPlanningTermination(Throwable cause) {
@@ -757,6 +767,12 @@ public class StmtExecutor {
             } catch (DdlException e) {
                 LOG.warn("failed to revert Session value. {}", context.getQueryIdentifier(), e);
                 context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            } finally {
+                // Restoring max_execution_time also overwrites query_timeout, in unspecified map order.
+                if (queryTimeoutBeforeSplitHints != null) {
+                    sessionVariable.setQueryTimeoutS(queryTimeoutBeforeSplitHints);
+                    queryTimeoutBeforeSplitHints = null;
+                }
             }
         }
     }
@@ -821,10 +837,7 @@ public class StmtExecutor {
             long stmtId = Config.prepared_stmt_start_id > 0
                     ? Config.prepared_stmt_start_id : context.getPreparedStmtId();
             this.prepareStmtName = String.valueOf(stmtId);
-            // When proxy executing, this.statementContext is created in constructor.
-            // But context.statementContext is created in LogicalPlanBuilder.
-            List<Placeholder> placeholders = context == null
-                    ? statementContext.getPlaceholders() : context.getStatementContext().getPlaceholders();
+            List<Placeholder> placeholders = statementContext.getPlaceholders();
             logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt);
         }
         // when we in transaction mode, we only support insert into command and transaction command
@@ -947,6 +960,10 @@ public class StmtExecutor {
                 LOG.warn("Nereids plan query failed:\n{}", originStmt.originStmt, e);
                 throw new NereidsException("Command(" + originStmt.originStmt + ") process failed.", e);
             } catch (Exception e) {
+                PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+                if (terminal != null) {
+                    throw terminal;
+                }
                 LOG.warn("Nereids plan query failed:\n{}", originStmt.originStmt, e);
                 throw new NereidsException(new AnalysisException(e.getMessage(), e));
             } finally {
@@ -996,6 +1013,8 @@ public class StmtExecutor {
             }
             parsedStmt = statements.get(originStmt.idx);
         }
+        // Parsing can leave the last statement bound to the connection instead of the selected one.
+        bindStatementContext();
     }
 
     public void finalizeQuery() {
@@ -1385,6 +1404,19 @@ public class StmtExecutor {
     }
 
     private void forwardToMaster() throws Exception {
+        if (parsedStmt instanceof LogicalPlanAdapter && !Config.isCloudMode()) {
+            LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+            if (plan instanceof CreateTableCommand) {
+                ((CreateTableCommand) plan).getCtasQuery()
+                        .ifPresent(query -> EliminateLogicalSelectHint.applySplitPlanningHints(
+                                query, statementContext));
+            } else if (plan instanceof InsertIntoTableCommand) {
+                EliminateLogicalSelectHint.applySplitPlanningHints(
+                        ((InsertIntoTableCommand) plan).getPlanningInput(), statementContext);
+            } else if (isQuery() && !(plan instanceof Command)) {
+                EliminateLogicalSelectHint.applySplitPlanningHints(plan, statementContext);
+            }
+        }
         masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, isQuery());
         if (LOG.isDebugEnabled()) {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
@@ -1793,7 +1825,10 @@ public class StmtExecutor {
         }
         if (masterOpExecutor != null) {
             try {
-                masterOpExecutor.cancel(planningDeadline.isActive() ? cancelReason : null);
+                boolean forwardPlanning = context.getSessionVariable().getExternalScanSplitOutsideLockMode()
+                        == SessionVariable.ExternalScanSplitOutsideLockMode.PAIMON
+                        && context.getSessionVariable().isEnablePreloadExternalMetadata() && !Config.isCloudMode();
+                masterOpExecutor.cancel(forwardPlanning ? terminal.getStatus() : null);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }

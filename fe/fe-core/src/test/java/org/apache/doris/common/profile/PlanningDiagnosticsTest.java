@@ -127,12 +127,12 @@ public class PlanningDiagnosticsTest {
     public void externalSplitWaitIdentifiesOperationAndLockScopeBeforeItCompletes() {
         try (TestLogAppender appender = TestLogAppender.attach(PlanningDiagnostics.class, Level.WARN)) {
             run(() -> PlanningDiagnostics.runPhase(context, Phase.PREPARE_EXTERNAL_SPLITS,
-                    () -> PlanningDiagnostics.scanOperation(context, "hive_wait_first_split",
-                            () -> "catalog.db.hive [scan 0]", "outside_lock", () -> {
+                    () -> PlanningDiagnostics.scanOperation(context, "paimon_plan_splits",
+                            () -> "catalog.db.paimon [scan 0]", "outside_lock", () -> {
                                 advance(6000);
                                 CompletableFuture.runAsync(context.getPlanningDiagnostics()::reportIfSlow).join();
                                 JsonObject progress = eventJson(events(appender).get(0));
-                                Assertions.assertEquals("hive_wait_first_split",
+                                Assertions.assertEquals("paimon_plan_splits",
                                         progress.get("operation").getAsString());
                                 Assertions.assertEquals("outside_lock", progress.get("path").getAsString());
                                 Assertions.assertEquals(0L, progress.get("held_locks").getAsLong());
@@ -140,7 +140,7 @@ public class PlanningDiagnosticsTest {
                                 return null;
                             })));
             JsonObject metric = summary.getPlanningDetails().getAsJsonObject("external_scan_split_metrics")
-                    .getAsJsonObject("hive_wait_first_split/outside_lock");
+                    .getAsJsonObject("paimon_plan_splits/outside_lock");
             Assertions.assertEquals(6000L, metric.get("total_ms").getAsLong());
             Assertions.assertEquals(1L, metric.get("calls").getAsLong());
         }

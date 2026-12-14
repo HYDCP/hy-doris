@@ -34,6 +34,37 @@ import java.util.concurrent.atomic.AtomicInteger;
 class PlanningDeadlineTest {
 
     @Test
+    void forwardingPreservesElapsedTimeAndDoesNotActivateUnrelatedPlans() {
+        PlanningDeadline sender = new PlanningDeadline();
+        long budget = sender.forwardingBudgetMillis(5);
+        Assertions.assertTrue(budget > 0 && budget <= 5000);
+        Assertions.assertTrue(sender.forwardingBudgetMillis(5) <= budget);
+        Assertions.assertFalse(sender.isActive());
+        PlanningDeadline receiver = new PlanningDeadline();
+        receiver.initialize(TimeUnit.MINUTES.toNanos(2), System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget));
+        Assertions.assertTrue(receiver.remainingNanos() <= TimeUnit.MILLISECONDS.toNanos(budget));
+        sender.cancel(Status.CANCELLED);
+        Assertions.assertThrows(PlanningDeadline.TerminalException.class, () -> sender.forwardingBudgetMillis(5));
+    }
+
+    @Test
+    void initialTargetLockRespectsForwardedBudgetWithoutAdmittingStatement() {
+        PlanningDeadline deadline = new PlanningDeadline();
+        OlapTable table = new OlapTable();
+        Assertions.assertTrue(deadline.tryReadLockPaimonTarget(table, TimeUnit.MINUTES.toNanos(1), null));
+        table.readUnlock();
+        Assertions.assertFalse(deadline.isActive());
+        PlanningDeadline.TerminalException stopped = Assertions.assertThrows(
+                PlanningDeadline.TerminalException.class, () -> deadline.tryReadLockPaimonTarget(
+                        table, TimeUnit.MINUTES.toNanos(1), System.nanoTime()));
+        Assertions.assertEquals(TStatusCode.TIMEOUT, stopped.getStatus().getErrorCode());
+        Assertions.assertFalse(deadline.isActive());
+        deadline.initialize(TimeUnit.MINUTES.toNanos(1), null);
+        Assertions.assertSame(stopped, Assertions.assertThrows(PlanningDeadline.TerminalException.class,
+                deadline::check));
+    }
+
+    @Test
     void cancellationIsStickyAndReachesLateRegistration() {
         PlanningDeadline deadline = new PlanningDeadline();
         deadline.cancel(new Status(TStatusCode.CANCELLED, "cancelled before planning began"));

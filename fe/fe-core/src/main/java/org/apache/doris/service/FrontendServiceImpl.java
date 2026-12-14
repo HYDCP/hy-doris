@@ -291,6 +291,8 @@ import org.apache.doris.transaction.TxnCommitAttachment;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
@@ -342,8 +344,41 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     private ConcurrentHashMap<Long, AtomicInteger> multiTableFragmentInstanceIdIndexMap =
             new ConcurrentHashMap<>(64);
 
-    private final Map<TUniqueId, ConnectContext> proxyQueryIdToConnCtx =
-            new ConcurrentHashMap<>(64);
+    private final ForwardedQueries forwardedQueries = new ForwardedQueries();
+
+    // A cancellation can overtake the original RPC in the Thrift queue. Bound pending entries
+    // independently of active queries. Never call an executor while holding the registry monitor.
+    static final class ForwardedQueries {
+        private final Map<TUniqueId, ConnectContext> active = new HashMap<>();
+        private final Cache<TUniqueId, Status> pending = CacheBuilder.newBuilder()
+                .maximumSize(4096).expireAfterWrite(1, TimeUnit.MINUTES).build();
+
+        synchronized void register(TUniqueId id, ConnectContext context) {
+            Status earlier = pending.asMap().remove(id);
+            if (earlier != null) {
+                // Registration always precedes construction of the proxy StmtExecutor.
+                context.cancelForwardedQuery(earlier);
+            }
+            active.put(id, context);
+        }
+
+        void cancel(TUniqueId id, Status status, boolean remember) {
+            ConnectContext context;
+            synchronized (this) {
+                context = active.get(id);
+                if (context == null && remember) {
+                    pending.asMap().putIfAbsent(id, status);
+                }
+            }
+            if (context != null) {
+                context.cancelForwardedQuery(status);
+            }
+        }
+
+        synchronized void remove(TUniqueId id, ConnectContext context) {
+            active.remove(id, context);
+        }
+    }
 
     private static TNetworkAddress getMasterAddress() {
         Env env = Env.getCurrentEnv();
@@ -1221,13 +1256,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 throw new TException("a query id is needed to cancel a query");
             }
             TUniqueId queryId = params.getQueryId();
-            ConnectContext ctx = proxyQueryIdToConnCtx.get(queryId);
-            if (ctx != null) {
-                boolean timedOut = params.isSetPlanningCancelStatus()
-                        && params.getPlanningCancelStatus() == TStatusCode.TIMEOUT;
-                ctx.cancelForwardedQuery(new Status(timedOut ? TStatusCode.TIMEOUT : TStatusCode.CANCELLED,
-                        timedOut ? "query timed out on forwarding FE" : "cancel query by forward request."));
-            }
+            boolean timedOut = params.isSetPlanningCancelStatus()
+                    && params.getPlanningCancelStatus() == TStatusCode.TIMEOUT;
+            Status reason = new Status(timedOut ? TStatusCode.TIMEOUT : TStatusCode.CANCELLED,
+                    timedOut ? "query timed out on forwarding FE" : "cancel query by forward request.");
+            forwardedQueries.cancel(queryId, reason, params.isSetPlanningCancelStatus());
             final TMasterOpResult result = new TMasterOpResult();
             result.setStatusCode(0);
             result.setMaxJournalId(Env.getCurrentEnv().getMaxJournalId());
@@ -1257,7 +1290,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             throw new TException("unknown ConnectType: " + context.getConnectType());
         }
         if (params.isSetQueryId()) {
-            proxyQueryIdToConnCtx.put(params.getQueryId(), context);
+            forwardedQueries.register(params.getQueryId(), context);
         }
         try {
             TMasterOpResult result = processor.proxyExecute(params);
@@ -1270,7 +1303,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } finally {
             ConnectContext.remove();
             if (params.isSetQueryId()) {
-                proxyQueryIdToConnCtx.remove(params.getQueryId(), context);
+                forwardedQueries.remove(params.getQueryId(), context);
             }
         }
     }

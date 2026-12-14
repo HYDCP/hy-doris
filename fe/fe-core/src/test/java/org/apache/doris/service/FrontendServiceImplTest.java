@@ -29,6 +29,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.ha.FrontendNodeType;
@@ -75,6 +76,7 @@ import org.apache.doris.thrift.TShowUserRequest;
 import org.apache.doris.thrift.TShowUserResult;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTableStatus;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.UtFrameUtils;
 
@@ -129,6 +131,24 @@ public class FrontendServiceImplTest {
     private static void createTable(String sql) throws Exception {
         CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
         Env.getCurrentEnv().createTable(createTableStmt);
+    }
+
+    @Test
+    public void testCancellationBeforeForwardRegistration() {
+        FrontendServiceImpl.ForwardedQueries queries = new FrontendServiceImpl.ForwardedQueries();
+        TUniqueId id = new TUniqueId(1, 2);
+        ConnectContext first = Mockito.mock(ConnectContext.class);
+        queries.cancel(id, Status.TIMEOUT, true);
+        queries.cancel(id, Status.CANCELLED, true);
+        queries.register(id, first);
+        Mockito.verify(first).cancelForwardedQuery(Status.TIMEOUT);
+        queries.remove(id, first);
+
+        ConnectContext next = Mockito.mock(ConnectContext.class);
+        queries.register(id, next);
+        Mockito.verify(next, Mockito.never()).cancelForwardedQuery(Mockito.any());
+        queries.cancel(id, Status.CANCELLED, true);
+        Mockito.verify(next).cancelForwardedQuery(Status.CANCELLED);
     }
 
     @Test

@@ -82,6 +82,7 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2418,6 +2419,18 @@ public class DatabaseTransactionMgr {
             readUnlock();
         }
         return unFishedTxns;
+    }
+
+    boolean tryConfirmNoRunningTransactions(long tableId) {
+        if (!transactionLock.readLock().tryLock()) {
+            return false;
+        }
+        try {
+            // The read lock is reentrant. Reuse the same check, including transactions with unknown tables.
+            return isPreviousTransactionsFinished(Long.MAX_VALUE, Collections.singletonList(tableId));
+        } finally {
+            readUnlock();
+        }
     }
 
     public boolean isPreviousTransactionsFinished(long endTransactionId, List<Long> tableIdList) {

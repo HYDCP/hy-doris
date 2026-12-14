@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans;
 
+import org.apache.doris.analysis.CreateTableStmt;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.PartitionDesc;
@@ -24,9 +25,11 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TabletMeta;
@@ -34,18 +37,24 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.InternalCatalog.CtasRollbackResult;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
+import java.time.Duration;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -79,14 +88,125 @@ public class CreateTableCommandTest extends TestWithFeService {
         createTable(sql);
         Database database = Env.getCurrentInternalCatalog().getDbNullable("test");
         OlapTable original = (OlapTable) database.getTableNullable("ctas_replaced");
+        CtasRollbackGuard guard = new CtasRollbackGuard(database, original);
         Env.getCurrentInternalCatalog().dropTableWithoutCheck(database, original, false, true);
         createTable(sql);
         OlapTable replacement = (OlapTable) database.getTableNullable("ctas_replaced");
         Assertions.assertNotEquals(original.getId(), replacement.getId());
 
         Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(database.getId(), original.getId());
+        Assertions.assertEquals(CtasRollbackResult.NOT_FOUND,
+                Env.getCurrentInternalCatalog().tryRollbackCreatedOlapTable(guard));
 
         Assertions.assertSame(replacement, database.getTableNullable("ctas_replaced"));
+    }
+
+    private CtasRollbackGuard createGuardedTable(String name) throws Exception {
+        String sql = "create table test." + name + " (id int) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')";
+        CreateTableInfo info = ((CreateTableCommand) new NereidsParser().parseSingle(sql)).getCreateTableInfo();
+        info.validate(connectContext);
+        CreateTableStmt stmt = info.translateToLegacyStmt();
+        stmt.enableCtasRollbackGuard();
+        Assertions.assertFalse(Env.getCurrentEnv().createTable(stmt));
+        return stmt.getCtasRollbackGuard();
+    }
+
+    @Test
+    public void testCtasRollbackPreservesRenamedTable() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard guard = createGuardedTable("ctas_original");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_original");
+        Env.getCurrentEnv().renameTable(db, table, "ctas_renamed");
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertSame(table, db.getTableNullable("ctas_renamed"));
+    }
+
+    @Test
+    public void testCtasRollbackPreservesCommittedAndPublishedData() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard guard = createGuardedTable("ctas_written");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_written");
+        Partition partition = table.getPartitions().iterator().next();
+        table.writeLock();
+        try {
+            // A committed INSERT may report an error before publish completes.
+            partition.setNextVersion(partition.getNextVersion() + 1);
+        } finally {
+            table.writeUnlock();
+        }
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        table.writeLock();
+        try {
+            partition.updateVisibleVersion(partition.getCommittedVersion());
+        } finally {
+            table.writeUnlock();
+        }
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertSame(table, db.getTableNullable("ctas_written"));
+    }
+
+    @Test
+    public void testCtasRollbackSkipsConcurrentConstraint() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard guard = createGuardedTable("ctas_constraint");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_constraint");
+        table.writeLock();
+        try {
+            table.addPrimaryKeyConstraint("pk", ImmutableList.of("id"), true);
+        } finally {
+            table.writeUnlock();
+        }
+        Assertions.assertEquals(CtasRollbackResult.SKIPPED_CHANGED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertSame(table, db.getTableNullable("ctas_constraint"));
+    }
+
+    @Test
+    public void testCtasRollbackSkipsActiveWriter() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard guard = createGuardedTable("ctas_running");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_running");
+        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(db.getId(),
+                Collections.singletonList(table.getId()), "ctas_running_writer",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localfe",
+                        System.currentTimeMillis()), TransactionState.LoadJobSourceType.FRONTEND, 600);
+        try {
+            Assertions.assertEquals(CtasRollbackResult.SKIPPED_TRANSACTION,
+                    catalog.tryRollbackCreatedOlapTable(guard));
+            Assertions.assertSame(table, db.getTableNullable("ctas_running"));
+        } finally {
+            Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "end test writer");
+        }
+        Assertions.assertEquals(CtasRollbackResult.DROPPED, catalog.tryRollbackCreatedOlapTable(guard));
+        Assertions.assertNull(db.getTableNullable("ctas_running"));
+    }
+
+    @Test
+    public void testCtasRollbackBoundsDatabaseAndTableWaits() throws Exception {
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbNullable("test");
+        CtasRollbackGuard guard = createGuardedTable("ctas_busy");
+        OlapTable table = (OlapTable) db.getTableNullable("ctas_busy");
+        Executable assertBusy = () -> Assertions.assertEquals(
+                CtasRollbackResult.SKIPPED_BUSY, catalog.tryRollbackCreatedOlapTable(guard));
+        db.readLock();
+        try {
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(3), assertBusy);
+        } finally {
+            db.readUnlock();
+        }
+        table.readLock();
+        try {
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(3), assertBusy);
+        } finally {
+            table.readUnlock();
+        }
+        Assertions.assertSame(table, db.getTableNullable("ctas_busy"));
+        Assertions.assertEquals(CtasRollbackResult.DROPPED, catalog.tryRollbackCreatedOlapTable(guard));
     }
 
     @Test

@@ -47,10 +47,6 @@ public final class PlanningDeadline {
         return executor == null ? INACTIVE : executor.getPlanningDeadline();
     }
 
-    static PlanningDeadline inactive() {
-        return INACTIVE;
-    }
-
     public static PlanningDeadline withTimeout(long timeout, TimeUnit unit) {
         PlanningDeadline deadline = new PlanningDeadline();
         deadline.initialize(unit.toNanos(timeout), null);
@@ -59,13 +55,29 @@ public final class PlanningDeadline {
 
     synchronized void initialize(long budgetNanos, Long forwardedDeadlineNanos) {
         if (deadlineNanos == null) {
-            long now = System.nanoTime();
-            long remaining = budgetNanos - (now - startedNanos);
-            if (forwardedDeadlineNanos != null) {
-                remaining = Math.min(remaining, forwardedDeadlineNanos - now);
-            }
-            deadlineNanos = now + remaining;
+            deadlineNanos = computeDeadline(budgetNanos, forwardedDeadlineNanos);
         }
+    }
+
+    private long computeDeadline(long budgetNanos, Long forwardedDeadlineNanos) {
+        long now = System.nanoTime();
+        long remaining = budgetNanos - (now - startedNanos);
+        if (forwardedDeadlineNanos != null) {
+            remaining = Math.min(remaining, forwardedDeadlineNanos - now);
+        }
+        return now + remaining;
+    }
+
+    Long forwardingBudgetMillis(int timeoutSeconds) {
+        TerminalException stopped = terminal;
+        if (stopped != null) {
+            throw stopped;
+        }
+        if (timeoutSeconds <= 0) {
+            return null;
+        }
+        long remaining = TimeUnit.SECONDS.toNanos(timeoutSeconds) - (System.nanoTime() - startedNanos);
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(remaining));
     }
 
     public boolean isActive() {
@@ -82,9 +94,10 @@ public final class PlanningDeadline {
 
     public long remainingNanos() {
         Long deadline = deadlineNanos;
-        if (deadline == null) {
-            return Long.MAX_VALUE;
-        }
+        return deadline == null ? Long.MAX_VALUE : remainingNanos(deadline);
+    }
+
+    private long remainingNanos(long deadline) {
         TerminalException stopped = terminal;
         if (stopped != null) {
             throw stopped;
@@ -149,19 +162,29 @@ public final class PlanningDeadline {
     }
 
     public boolean tryReadLock(TableIf table, long timeout, TimeUnit unit) {
-        if (!isActive()) {
-            return table.tryReadLock(timeout, unit);
-        }
-        long lockDeadline = System.nanoTime() + unit.toNanos(timeout);
+        Long deadline = deadlineNanos;
+        return deadline == null ? table.tryReadLock(timeout, unit)
+                : tryReadLockUntil(table, unit.toNanos(timeout), deadline);
+    }
+
+    // Before admission, bound only the normalization lock. Do not activate planning for an ineligible plan.
+    boolean tryReadLockPaimonTarget(TableIf table, long budgetNanos, Long forwardedDeadlineNanos) {
+        Long deadline = deadlineNanos;
+        return tryReadLockUntil(table, TimeUnit.MINUTES.toNanos(1),
+                deadline == null ? computeDeadline(budgetNanos, forwardedDeadlineNanos) : deadline);
+    }
+
+    private boolean tryReadLockUntil(TableIf table, long timeoutNanos, long deadline) {
+        long lockDeadline = System.nanoTime() + timeoutNanos;
         try {
             while (true) {
-                long remaining = Math.min(remainingNanos(), lockDeadline - System.nanoTime());
+                long remaining = Math.min(remainingNanos(deadline), lockDeadline - System.nanoTime());
                 if (remaining <= 0) {
                     return false;
                 }
                 if (table.tryReadLockInterruptibly(Math.min(remaining, LOCK_POLL_NANOS), TimeUnit.NANOSECONDS)) {
                     try {
-                        check();
+                        remainingNanos(deadline);
                         return true;
                     } catch (TerminalException e) {
                         table.readUnlock();
@@ -197,6 +220,11 @@ public final class PlanningDeadline {
         private TerminalException(Status status) {
             super(status.getErrorMsg());
             this.status = new Status(status);
+        }
+
+        public TerminalException withMessageSuffix(String suffix) {
+            return suffix.isEmpty() ? this
+                    : new TerminalException(new Status(status.getErrorCode(), status.getErrorMsg() + suffix));
         }
 
         public Status getStatus() {

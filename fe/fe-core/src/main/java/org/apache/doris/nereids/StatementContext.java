@@ -32,6 +32,7 @@ import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
@@ -40,6 +41,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.analysis.ColumnAliasGenerator;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -62,6 +64,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.Statistics;
+import org.apache.doris.thrift.TQueryGlobals;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
@@ -77,6 +80,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.Closeable;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
@@ -120,6 +124,10 @@ public class StatementContext implements Closeable {
 
     @GuardedBy("this")
     private final Map<String, Supplier<Object>> contextCacheMap = Maps.newLinkedHashMap();
+
+    // Shared by CTAS schema inference, preview, final planning and the single retry.
+    private Instant statementInstant;
+    private Set<SelectHintSetVar> earlySplitHints = Collections.emptySet();
 
     private OriginStatement originStatement;
     // NOTICE: we set the plan parsed by DorisParser to parsedStatement and if the plan is command, create a
@@ -288,9 +296,46 @@ public class StatementContext implements Closeable {
         return cacheContext;
     }
 
+    public boolean markEarlySplitHint(SelectHintSetVar hint) {
+        if (earlySplitHints.isEmpty()) {
+            earlySplitHints = Sets.newIdentityHashSet();
+        }
+        return earlySplitHints.add(hint);
+    }
+
+    public boolean hasEarlySplitHint(SelectHintSetVar hint) {
+        return earlySplitHints.contains(hint);
+    }
+
+    void pinStatementTime(Instant instant) {
+        if (statementInstant == null) {
+            statementInstant = instant;
+        }
+    }
+
+    /** Use a stable instant only for admitted multi-pass statements. */
+    public static Instant currentInstant() {
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        return statement == null || statement.statementInstant == null ? Instant.now() : statement.statementInstant;
+    }
+
+    /** Keep remote constant folding and execution on the same clock as the FE. */
+    public static void applyStatementTime(ConnectContext context, TQueryGlobals globals) {
+        StatementContext statement = context.getStatementContext();
+        if (statement != null && statement.statementInstant != null) {
+            Instant instant = statement.statementInstant;
+            globals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(instant));
+            globals.setTimestampMs(instant.toEpochMilli());
+            globals.setNanoSeconds(instant.getNano());
+        }
+    }
+
     StatementContext newExternalSplitPreview() {
         StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
         preview.snapshots.putAll(snapshots);
+        preview.statementInstant = statementInstant;
+        preview.earlySplitHints = earlySplitHints;
         preview.parsedStatement = parsedStatement;
         return preview;
     }
@@ -367,7 +412,6 @@ public class StatementContext implements Closeable {
 
     void verifyCollectedOlapBindings() {
         verifyOlapBindings(tables);
-        verifyOlapBindings(insertTargetTables);
         verifyOlapBindings(mtmvRelatedTables);
     }
 
@@ -379,11 +423,11 @@ public class StatementContext implements Closeable {
                 try {
                     current = RelationUtil.getTable(name, connectContext.getEnv());
                 } catch (AnalysisException e) {
-                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                    throw new NereidsPlanner.RetryPaimonPlanning(
                             "OLAP table disappeared during split planning: " + String.join(".", name));
                 }
                 if (current != binding.getValue()) {
-                    throw new NereidsPlanner.RetryWithoutPreparedSplits(
+                    throw new NereidsPlanner.RetryPaimonPlanning(
                             "OLAP table changed during split planning: " + String.join(".", name));
                 }
             }

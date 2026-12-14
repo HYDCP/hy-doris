@@ -1206,6 +1206,15 @@ public class SummaryProfile {
         externalScanSplitPlanning.addProperty("reason", reason);
     }
 
+    public synchronized void setPaimonSplitCounts(int attempts, int requested, int prepared, int reused,
+            String retryReason) {
+        externalScanSplitPlanning.addProperty("attempts", attempts);
+        externalScanSplitPlanning.addProperty("requested_scans", requested);
+        externalScanSplitPlanning.addProperty("prepared_requests", prepared);
+        externalScanSplitPlanning.addProperty("reused_requests", reused);
+        externalScanSplitPlanning.addProperty("retry_reason", retryReason);
+    }
+
     synchronized void recordScanOperation(long passId, String operation, String target, String path,
             long elapsedMs, boolean success) {
         String key = operation + "/" + path;

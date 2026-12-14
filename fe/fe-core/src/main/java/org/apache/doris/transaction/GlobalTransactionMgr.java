@@ -541,6 +541,12 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
         autoPartitionCacheManager.clearAutoPartitionInfo(transactionId);
     }
 
+    @Override
+    public boolean tryConfirmNoRunningTransactions(long dbId, long tableId) {
+        DatabaseTransactionMgr mgr = dbIdToDatabaseTransactionMgrs.get(dbId);
+        return mgr != null && mgr.tryConfirmNoRunningTransactions(tableId);
+    }
+
     /**
      * Check whether a load job already exists before
      * checking all `TransactionId` related with this load job have finished.

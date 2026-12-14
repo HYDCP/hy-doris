@@ -171,6 +171,7 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
             select i.id, p.c13
             from internal.paimon_unlocked_split_test.ids i
             join ${catalog_oss}.db1.all_table p on i.id = p.c1
+            where p.c1 < unix_timestamp()
             order by i.id, p.c13
         """
         sql "set enable_preload_external_metadata = true"
@@ -203,8 +204,48 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
             assertOutsideLockProfile(token)
         }
 
+        // Force recollection after SET_VAR enables preload. The CTE shadows the real table in its own body.
+        sql "switch internal"
+        sql "use paimon_unlocked_split_test"
         sql "set force_jni_scanner = false"
         sql "set external_scan_split_outside_lock_mode = 'OFF'"
+        sql "set enable_preload_external_metadata = false"
+        def shadowExpected = sql mixedQuery
+        assertFalse(shadowExpected.isEmpty())
+        def shadowToken = "paimon_shadow_" + UUID.randomUUID().toString()
+        def shadowResult = sql """
+            with ids as (select id from ids)
+            select /*+ SET_VAR(enable_preload_external_metadata=true,
+                external_scan_split_outside_lock_mode='PAIMON') */ /* ${shadowToken} */ i.id, p.c13
+            from ids i join ${catalog_oss}.db1.all_table p on i.id = p.c1
+            where p.c1 < unix_timestamp()
+            order by i.id, p.c13
+        """
+        assertEquals(shadowExpected, shadowResult)
+        assertOutsideLockProfile(shadowToken)
+
+        // Leading WITH belongs to the INSERT command. Its hints must be effective before target locking.
+        sql "drop table if exists paimon_insert_result"
+        sql """
+            create table paimon_insert_result (id int, p_value string)
+            duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1")
+        """
+        def timeoutQuery = "select @@session.query_timeout, @@session.insert_timeout, @@session.max_execution_time"
+        def originalTimeout = sql timeoutQuery
+        def insertToken = "paimon_insert_" + UUID.randomUUID().toString()
+        sql """
+            with src as (
+                select /*+ SET_VAR(enable_preload_external_metadata=true,external_scan_split_outside_lock_mode='PAIMON',
+                    max_execution_time=120000,insert_timeout=120) */ c1, c13
+                from ${catalog_oss}.db1.all_table where c1 < unix_timestamp()
+            )
+            insert into paimon_insert_result select /* ${insertToken} */ i.id, p.c13
+            from ids i join src p on i.id = p.c1
+        """
+        assertEquals(originalTimeout, sql(timeoutQuery))
+        assertEquals(shadowExpected, sql("select id, p_value from paimon_insert_result order by id, p_value"))
+        assertOutsideLockProfile(insertToken)
+        sql "set enable_preload_external_metadata = true"
         def ctasSource = """
             select i.id, 1 as scan_branch, p.c13 as p_value
             from internal.paimon_unlocked_split_test.ids i

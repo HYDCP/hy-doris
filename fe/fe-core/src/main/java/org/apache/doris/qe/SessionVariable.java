@@ -355,15 +355,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE = "external_scan_split_outside_lock_mode";
 
     public enum ExternalScanSplitOutsideLockMode {
-        OFF, PAIMON, HIVE, ALL;
-
-        public boolean includesPaimon() {
-            return this == PAIMON || this == ALL;
-        }
-
-        public boolean includesHive() {
-            return this == HIVE || this == ALL;
-        }
+        OFF, PAIMON;
 
         static ExternalScanSplitOutsideLockMode parse(String value) {
             return valueOf(value.trim().toUpperCase(Locale.ROOT));
@@ -1563,9 +1555,9 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE,
             needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL,
-            checker = "checkExternalScanSplitOutsideLockMode", options = {"OFF", "PAIMON", "HIVE", "ALL"},
-            description = {"混合查询的锁外外表分片模式，需要启用外表元数据预加载",
-                    "External scan split planning outside OLAP read locks; requires external metadata preload"})
+            checker = "checkExternalScanSplitOutsideLockMode", options = {"OFF", "PAIMON"},
+            description = {"混合查询的 Paimon 锁外分片模式，需要启用外表元数据预加载",
+                    "Plan Paimon splits outside OLAP read locks (requires external metadata preload)"})
     private String externalScanSplitOutsideLockMode = "OFF";
 
     @VariableMgr.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)
@@ -4019,14 +4011,16 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public ExternalScanSplitOutsideLockMode getExternalScanSplitOutsideLockMode() {
-        return ExternalScanSplitOutsideLockMode.parse(externalScanSplitOutsideLockMode);
+        // Older experimental builds may forward a removed mode. Only PAIMON opts in.
+        return "PAIMON".equalsIgnoreCase(externalScanSplitOutsideLockMode.trim())
+                ? ExternalScanSplitOutsideLockMode.PAIMON : ExternalScanSplitOutsideLockMode.OFF;
     }
 
     public void checkExternalScanSplitOutsideLockMode(String value) {
         try {
             ExternalScanSplitOutsideLockMode.parse(value);
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Expected OFF, PAIMON, HIVE, or ALL", e);
+            throw new IllegalArgumentException("Expected OFF or PAIMON", e);
         }
     }
 

@@ -36,6 +36,7 @@ import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonUtil;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.planner.PlanNodeId;
@@ -141,16 +142,16 @@ public class PaimonScanNode extends FileQueryScanNode {
     /** A request is reusable only with the same pinned table and scan inputs. */
     public static final class SplitRequest {
         private final TableIf target;
-        private final Table table;
+        private final PaimonMvccSnapshot snapshot;
         private final List<Predicate> predicates;
         private final int[] projection;
         private final boolean useNativeReader;
         private final boolean countPushdown;
 
-        private SplitRequest(TableIf target, Table table, List<Predicate> predicates, int[] projection,
-                boolean useNativeReader, boolean countPushdown) {
+        private SplitRequest(TableIf target, PaimonMvccSnapshot snapshot, List<Predicate> predicates,
+                int[] projection, boolean useNativeReader, boolean countPushdown) {
             this.target = target;
-            this.table = table;
+            this.snapshot = snapshot;
             this.predicates = ImmutableList.copyOf(predicates);
             this.projection = projection;
             this.useNativeReader = useNativeReader;
@@ -163,14 +164,15 @@ public class PaimonScanNode extends FileQueryScanNode {
                 return false;
             }
             SplitRequest request = (SplitRequest) other;
-            return target == request.target && table == request.table && useNativeReader == request.useNativeReader
+            return target == request.target && snapshot == request.snapshot
+                    && useNativeReader == request.useNativeReader
                     && countPushdown == request.countPushdown && predicates.equals(request.predicates)
                     && Arrays.equals(projection, request.projection);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(System.identityHashCode(target), System.identityHashCode(table), predicates,
+            return Objects.hash(System.identityHashCode(target), System.identityHashCode(snapshot), predicates,
                     Arrays.hashCode(projection), useNativeReader, countPushdown);
         }
     }
@@ -498,11 +500,15 @@ public class PaimonScanNode extends FileQueryScanNode {
         Table table = source.getPaimonTable();
         boolean useNativeReader = !sessionVariable.isForceJniScanner()
                 && !SessionVariable.IgnoreSplitType.IGNORE_NATIVE.name().equals(sessionVariable.getIgnoreSplitType());
-        return new SplitRequest(source.getTargetTable(), table, predicates, getProjection(table), useNativeReader,
-                getPushDownAggNoGroupingOp() == TPushAggOp.COUNT);
+        return new SplitRequest(source.getTargetTable(), source.getPinnedSnapshot(), predicates,
+                getProjection(table), useNativeReader, getPushDownAggNoGroupingOp() == TPushAggOp.COUNT);
     }
 
     public PreparedSplits prepareSplits(SplitRequest request) throws UserException {
+        if (request.snapshot.isConfirmedEmpty()) {
+            // Without a positive snapshot ID, newScan() would resolve latest again on every scan.
+            return new PreparedSplits(ImmutableList.of(), ImmutableMap.of());
+        }
         ConnectContext context = ConnectContext.get();
         ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(context, splitTarget());
         String fallbackFileFormat = source.getFileFormatFromTableProperties();
@@ -512,8 +518,9 @@ public class PaimonScanNode extends FileQueryScanNode {
 
     private static PreparedSplits prepareSplits(SplitRequest request, String fallbackFileFormat,
             ScanWorkerProfile profile) throws UserException {
+        Table table = request.snapshot.getSnapshotCacheValue().getSnapshot().getTable();
         List<org.apache.paimon.table.source.Split> splits = profile.measure("paimon_plan_splits", "outside_lock",
-                () -> planSplits(request.table, request.predicates, request.projection));
+                () -> planSplits(table, request.predicates, request.projection));
         Map<Long, TableSchema> schemas = request.useNativeReader
                 ? profile.measure("paimon_load_history_schema", "outside_lock",
                         () -> loadHistorySchemas(request, splits, fallbackFileFormat))
@@ -524,6 +531,7 @@ public class PaimonScanNode extends FileQueryScanNode {
     private static Map<Long, TableSchema> loadHistorySchemas(SplitRequest request,
             List<org.apache.paimon.table.source.Split> splits, String fallbackFileFormat) throws UserException {
         PaimonExternalTable table = (PaimonExternalTable) request.target;
+        TableSchema pinnedSchema = request.snapshot.getPinnedSchema().getTableSchema();
         Map<Long, TableSchema> schemas = new HashMap<>();
         for (org.apache.paimon.table.source.Split split : splits) {
             if (!(split instanceof DataSplit)) {
@@ -537,7 +545,8 @@ public class PaimonScanNode extends FileQueryScanNode {
             Optional<List<RawFile>> files = dataSplit.convertToRawFiles();
             if (supportNativeReader(files, () -> fallbackFileFormat)) {
                 for (RawFile file : files.get()) {
-                    schemas.computeIfAbsent(file.schemaId(), id -> loadHistorySchema(table, id));
+                    schemas.computeIfAbsent(file.schemaId(),
+                            id -> id == pinnedSchema.id() ? pinnedSchema : loadHistorySchema(table, id));
                 }
             }
         }

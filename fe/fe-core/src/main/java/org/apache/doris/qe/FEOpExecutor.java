@@ -138,7 +138,7 @@ public class FEOpExecutor {
 
         boolean isReturnToPool = false;
         try {
-            final TMasterOpResult result = client.forward(params);
+            final TMasterOpResult result = forwardWithRemainingBudget(client, params);
             isReturnToPool = true;
             return result;
         } catch (TTransportException e) {
@@ -155,7 +155,7 @@ public class FEOpExecutor {
             } else {
                 LOG.warn(forwardMsg.append(" twice").toString(), e);
                 try {
-                    TMasterOpResult result = client.forward(params);
+                    TMasterOpResult result = forwardWithRemainingBudget(client, params);
                     isReturnToPool = true;
                     return result;
                 } catch (TException ex) {
@@ -169,6 +169,18 @@ public class FEOpExecutor {
                 ClientPool.frontendPool.invalidateObject(feAddr, client);
             }
         }
+    }
+
+    private TMasterOpResult forwardWithRemainingBudget(FrontendService.Client client, TMasterOpRequest params)
+            throws TException {
+        // Borrowing or reopening the Thrift client can consume much of the statement budget.
+        if (params.isSetPlanningRemainingMs() && ctx.getExecutor() != null) {
+            Long remaining = ctx.getExecutor().getForwardPlanningRemainingMillis();
+            if (remaining != null) {
+                params.setPlanningRemainingMs(Math.min(remaining, params.getPlanningRemainingMs()));
+            }
+        }
+        return client.forward(params);
     }
 
     protected TMasterOpRequest buildStmtForwardParams() throws AnalysisException {

@@ -64,7 +64,7 @@ public class PaimonMetadataCache {
     }
 
     @NotNull
-    private PaimonSnapshotCacheValue loadSnapshot(PaimonSnapshotCacheKey key) {
+    PaimonSnapshotCacheValue loadSnapshot(PaimonSnapshotCacheKey key) {
         NameMapping nameMapping = key.getNameMapping();
         try {
             PaimonSnapshot latestSnapshot = loadLatestSnapshot(key);

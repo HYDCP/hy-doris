@@ -25,13 +25,19 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlSerializer;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -40,7 +46,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class StmtExecutorTest extends TestWithFeService {
 
@@ -82,6 +90,8 @@ public class StmtExecutorTest extends TestWithFeService {
                 Collections.singletonMap(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE, "PAIMON"));
         proxy.cancelForwardedQuery(Status.TIMEOUT);
         StmtExecutor executor = new StmtExecutor(proxy, new OriginStatement("select 1", 0), true);
+        Assertions.assertFalse(executor.getPlanningDeadline().isActive());
+        executor.startPaimonPlanning();
         PlanningDeadline deadline = executor.getPlanningDeadline();
         PlanningDeadline.TerminalException stopped =
                 Assertions.assertThrows(PlanningDeadline.TerminalException.class, deadline::check);
@@ -90,6 +100,65 @@ public class StmtExecutorTest extends TestWithFeService {
         Coordinator coordinator = Mockito.mock(Coordinator.class);
         executor.setCoord(coordinator);
         Mockito.verify(coordinator).cancel(Mockito.argThat(status -> status.getErrorCode() == TStatusCode.TIMEOUT));
+    }
+
+    @Test
+    public void testForwardedInsertUsesCteHintsAndRestoresTimeoutAliases() throws Exception {
+        AtomicReference<TMasterOpRequest> sent = new AtomicReference<>();
+        new MockUp<MasterOpExecutor>() {
+            @Mock
+            public void execute(Invocation invocation) throws Exception {
+                MasterOpExecutor master = invocation.getInvokedInstance();
+                sent.set(master.buildStmtForwardParams());
+            }
+        };
+        ConnectContext sender = connectContext.cloneContext();
+        sender.setThreadLocalInfo();
+        try {
+            SessionVariable session = sender.getSessionVariable();
+            session.setMaxExecutionTimeMS(90000);
+            session.setQueryTimeoutS(5);
+            session.setInsertTimeoutS(5);
+            Map<String, Integer> cases = ImmutableMap.of(
+                    "query_timeout=60,max_execution_time=12000", 12,
+                    "max_execution_time=12000,query_timeout=60", 60,
+                    "max_execution_time=3000", 3);
+            for (Map.Entry<String, Integer> hint : cases.entrySet()) {
+                sent.set(null);
+                forwardCteInsert(sender, hint.getKey());
+                TMasterOpRequest request = sent.get();
+                Assertions.assertNotNull(request, sender.getState().getErrorMessage());
+                int timeout = hint.getValue();
+                Assertions.assertEquals(timeout, request.getQueryOptions().getQueryTimeout());
+                Assertions.assertEquals(2, request.getQueryOptions().getInsertTimeout());
+                Assertions.assertTrue(request.isSetPlanningRemainingMs());
+                Assertions.assertTrue(request.getPlanningRemainingMs() > (timeout > 5 ? 5000 : 0)
+                        && request.getPlanningRemainingMs() <= timeout * 1000L);
+                Assertions.assertEquals(5, session.getQueryTimeoutS());
+                Assertions.assertEquals(5, session.getInsertTimeoutS());
+                Assertions.assertEquals(90000, session.getMaxExecutionTimeMS());
+                Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.OFF,
+                        session.getExternalScanSplitOutsideLockMode());
+            }
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> forwardCteInsert(sender, "max_execution_time=3000,query_timeout=0"));
+            Assertions.assertEquals(5, session.getQueryTimeoutS());
+            Assertions.assertEquals(90000, session.getMaxExecutionTimeMS());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    private static void forwardCteInsert(ConnectContext sender, String hint) throws Exception {
+        String sql = "with s as (select /*+ SET_VAR(external_scan_split_outside_lock_mode='PAIMON',"
+                + "enable_preload_external_metadata=true,insert_timeout=2," + hint + ") */ id from pa.db.src) "
+                + "insert into internal.testDb.dst select id from s";
+        new StmtExecutor(sender, sql) {
+            @Override
+            public boolean isForwardToMaster() {
+                return true;
+            }
+        }.execute();
     }
 
     @Test

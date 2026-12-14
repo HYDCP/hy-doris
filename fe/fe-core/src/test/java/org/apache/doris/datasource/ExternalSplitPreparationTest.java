@@ -18,6 +18,7 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
 import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.thrift.TStatusCode;
 
@@ -29,7 +30,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class ExternalSplitPreparationTest {
     @Test
@@ -58,6 +62,29 @@ class ExternalSplitPreparationTest {
         } finally {
             release.countDown();
             planner.shutdownNow();
+        }
+    }
+
+    @Test
+    void busyPoolRejectsInsteadOfRunningConnectorOnPlanner() throws Exception {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS, new SynchronousQueue<>());
+        CountDownLatch running = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean called = new AtomicBoolean();
+        try {
+            pool.execute(() -> {
+                running.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            });
+            Assertions.assertTrue(running.await(5, TimeUnit.SECONDS));
+            PlanningDeadline deadline = PlanningDeadline.withTimeout(5, TimeUnit.SECONDS);
+            UserException failure = Assertions.assertThrows(UserException.class,
+                    () -> ExternalSplitPreparation.run(deadline, () -> called.getAndSet(true), pool));
+            Assertions.assertTrue(failure.getMessage().contains("busy"));
+            Assertions.assertFalse(called.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
         }
     }
 

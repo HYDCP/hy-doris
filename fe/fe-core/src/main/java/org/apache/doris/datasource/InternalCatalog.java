@@ -61,6 +61,7 @@ import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -1014,6 +1015,49 @@ public class InternalCatalog implements CatalogIf<Database> {
             Table table = db.getTableNullable(tableId);
             if (table != null) {
                 dropTableWithoutCheckUnderDbLock(db, table, false, true);
+            }
+        } finally {
+            db.writeUnlock();
+        }
+    }
+
+    public enum CtasRollbackResult {
+        DROPPED, NOT_FOUND, SKIPPED_BUSY, SKIPPED_CHANGED, SKIPPED_TRANSACTION, FAILED
+    }
+
+    /** Cleanup gets its own short lock budget even if the original statement has timed out. */
+    public CtasRollbackResult tryRollbackCreatedOlapTable(CtasRollbackGuard guard) throws DdlException {
+        long dbId = guard.getTarget().getDbId();
+        long tableId = guard.getTarget().getTableId();
+        Database db = getDbNullable(dbId);
+        if (db == null) {
+            return CtasRollbackResult.NOT_FOUND;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+        if (!db.tryWriteLock(100, TimeUnit.MILLISECONDS)) {
+            return CtasRollbackResult.SKIPPED_BUSY;
+        }
+        try {
+            Table table = db.getTableNullable(tableId);
+            if (getDbNullable(dbId) != db || table == null) {
+                return CtasRollbackResult.NOT_FOUND;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0 || !table.tryWriteLockIfExist(remaining, TimeUnit.NANOSECONDS)) {
+                return CtasRollbackResult.SKIPPED_BUSY;
+            }
+            try {
+                if (!guard.matches(db, table)) {
+                    return CtasRollbackResult.SKIPPED_CHANGED;
+                }
+                if (!Env.getCurrentGlobalTransactionMgr().tryConfirmNoRunningTransactions(dbId, tableId)) {
+                    return CtasRollbackResult.SKIPPED_TRANSACTION;
+                }
+                // Keep both locks through removal. OLAP commits also need the table write lock.
+                dropTableInternal(db, table, false, true, null, null);
+                return CtasRollbackResult.DROPPED;
+            } finally {
+                table.writeUnlock();
             }
         } finally {
             db.writeUnlock();
@@ -2485,6 +2529,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
 
         boolean tableHasExist = false;
+        CtasRollbackGuard rollbackGuard = null;
         BinlogConfig dbBinlogConfig;
         db.readLock();
         try {
@@ -3318,7 +3363,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 if (!db.getName().equals(ClusterNamespace.getNameFromFullName(stmt.getDbName()))) {
                     throw new DdlException("Database name renamed, please check the database name");
                 }
-                // register table, write create table edit log
+                // Capture before registration. Writers can observe the new table as soon as it is registered.
+                if (stmt.shouldGuardCtasRollback()) {
+                    rollbackGuard = new CtasRollbackGuard(db, olapTable);
+                }
                 result = db.createTableWithoutLock(olapTable, false, stmt.isSetIfNotExists());
             } finally {
                 db.writeUnlock();
@@ -3327,7 +3375,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 ErrorReport.reportDdlException(ErrorCode.ERR_TABLE_EXISTS_ERROR, tableShowName);
             }
 
-            if (result.second) {
+            tableHasExist = result.second;
+            if (tableHasExist) {
                 if (Env.getCurrentColocateIndex().isColocateTable(tableId)) {
                     // if this is a colocate table, its table id is already added to colocate group
                     // so we should remove the tableId here
@@ -3403,7 +3452,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         }
 
         if (!tableHasExist) {
-            stmt.setCreatedOlapTable(db.getId(), olapTable.getId());
+            stmt.setCreatedOlapTable(db.getId(), olapTable.getId(), rollbackGuard);
         }
         return tableHasExist;
     }

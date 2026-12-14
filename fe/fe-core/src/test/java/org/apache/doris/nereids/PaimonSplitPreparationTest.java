@@ -18,11 +18,17 @@
 package org.apache.doris.nereids;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeAcquire;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TQueryGlobals;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -31,6 +37,46 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 class PaimonSplitPreparationTest {
+    @Test
+    void statementClockSurvivesRetryAcrossMidnightAndKeepsMicroseconds() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext(null);
+        context.setThreadLocalInfo();
+        try {
+            context.getSessionVariable().setTimeZone("Asia/Shanghai");
+            StatementContext statement = new StatementContext(context, null);
+            Instant beforeMidnight = Instant.parse("2026-12-04T15:59:59.123456Z");
+            statement.pinStatementTime(beforeMidnight);
+            StatementContext preview = statement.newExternalSplitPreview();
+            statement.resetForPlanRetry();
+            statement.pinStatementTime(beforeMidnight.plusSeconds(60));
+            for (StatementContext pass : Arrays.asList(preview, statement)) {
+                context.setStatementContext(pass);
+                Assertions.assertEquals("2026-12-04", ((Literal) DateTimeAcquire.currentDate()).getStringValue());
+                Assertions.assertEquals("2026-12-04 23:59:59.123456",
+                        ((Literal) DateTimeAcquire.now(new IntegerLiteral(6))).getStringValue());
+                Assertions.assertEquals("2026-12-04 15:59:59",
+                        ((Literal) DateTimeAcquire.utcTimestamp()).getStringValue());
+                TQueryGlobals globals = new TQueryGlobals();
+                StatementContext.applyStatementTime(context, globals);
+                Assertions.assertEquals(beforeMidnight.toEpochMilli(), globals.getTimestampMs());
+                Assertions.assertEquals(beforeMidnight.getNano(), globals.getNanoSeconds());
+            }
+            context.getSessionVariable().setTimeZone("UTC");
+            Assertions.assertEquals(DateTimeAcquire.utcTimestamp(), DateTimeAcquire.currentTimestamp());
+            context.setStatementContext(new StatementContext(context, null));
+            TQueryGlobals unpinned = new TQueryGlobals();
+            StatementContext.applyStatementTime(context, unpinned);
+            Assertions.assertFalse(unpinned.isSetTimestampMs());
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
     @Test
     void writerRunsWhileSplitPreparationIsWaiting() throws Exception {
         OlapTable table = Mockito.spy(new OlapTable());
