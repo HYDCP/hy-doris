@@ -172,15 +172,8 @@ public class AnalysisInfo implements Writable {
     @SerializedName("createTime")
     public final long createTime = System.currentTimeMillis();
 
-    // Only the live automatic job needs its setting and the repair's source result.
-    transient boolean sampleRepairAllowed;
+    // Captured before reading the analysis baseline and transferred to the live job.
     transient AnalysisManager.StatisticsPublication statisticsPublication;
-    transient SampleStatsRepair sampleRepair;
-    transient SampleRepairRecord sampleRepairClaim;
-    transient Map<Pair<String, String>, String> sampleRepairSources;
-    transient Set<Pair<String, String>> sampleRepairUnchangedColumns;
-    transient volatile boolean sampleRepairCancelled;
-    transient volatile boolean suppressSampleRepairRetry;
 
     @SerializedName("startTime")
     public long startTime;
@@ -370,8 +363,6 @@ public class AnalysisInfo implements Writable {
             partitionNames.clear();
         }
         partitionUpdateRows.clear();
-        sampleRepairSources = null;
-        sampleRepairUnchangedColumns = null;
     }
 
     public void markStartTime(long startTime) {

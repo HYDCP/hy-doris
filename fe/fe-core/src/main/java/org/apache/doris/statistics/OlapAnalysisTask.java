@@ -116,7 +116,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
                 ? minMax.get(1) : null);
 
         Map<String, String> params = buildSqlParams();
-        // Preserve SQL NULL in the sampled result so repair can distinguish it from the string "NULL".
+        // Keep SQL NULL distinct from the literal string "NULL".
         params.put("min", min == null ? "NULL" : StatisticsUtil.quote(min));
         params.put("max", max == null ? "NULL" : StatisticsUtil.quote(max));
         long tableRowCount = info.indexId == -1
@@ -133,8 +133,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         LOG.info("Analyze param: scanFullTable {}, partitionColumnTooMany {}, keyColumnTooMany {}",
                 scanFullTable, partitionColumnSampleTooManyRows, keyColumnSampleTooManyRows);
         LOG.debug(sql);
-        // A sample can use the whole table when it fits the target and no LIMIT applies.
-        runQuery(sql, !scanFullTable || !params.get("limit").isEmpty());
+        runQuery(sql);
     }
 
     protected ResultRow collectMinMax() {

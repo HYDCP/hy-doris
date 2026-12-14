@@ -38,6 +38,7 @@ suite("test_auto_analyze_mode", "nonConcurrent") {
             originalSettings[name] = sql("SHOW GLOBAL VARIABLES LIKE '${name}'")[0][1]
             sql "SET GLOBAL ${name} = ${value}"
         }
+        assertTrue(sql("SHOW GLOBAL VARIABLES LIKE 'enable_auto_analyze_sample_repair'").isEmpty())
         sql "DROP TABLE IF EXISTS auto_analyze_mode_like"
         sql "DROP TABLE IF EXISTS auto_analyze_mode_test"
         sql """
@@ -147,6 +148,15 @@ suite("test_auto_analyze_mode", "nonConcurrent") {
         sql """ALTER TABLE auto_analyze_mode_like SET ("auto_analyze_mode" = "default")"""
         waitForRows("auto_analyze_mode_like", "10")
         sql """ANALYZE TABLE auto_analyze_mode_like (belong_rk) PROPERTIES ("use.auto.analyzer" = "true")"""
+        def fallback = sql('SHOW COLUMN STATS auto_analyze_mode_like (belong_rk)')[0]
+        assertEquals("SAMPLE", fallback[9])
+        assertEquals(0.0d, fallback[3].toDouble())
+        assertEquals(fallback[2].toDouble(), fallback[4].toDouble())
+        assertEquals("10", fallback[7])
+        assertEquals("20", fallback[8])
+        // An unchanged sparse sample does not schedule an extra FULL job.
+        sql """ANALYZE TABLE auto_analyze_mode_like (belong_rk) PROPERTIES ("use.auto.analyzer" = "true")"""
+        assertEquals(1, sql('SHOW AUTO ANALYZE auto_analyze_mode_like').size())
         assertEquals("SAMPLE", sql('SHOW COLUMN STATS auto_analyze_mode_like (belong_rk)')[0][9])
         partitions = sql('SHOW COLUMN STATS auto_analyze_mode_like (belong_rk) PARTITION(*)')
         assertEquals(["p1"], partitions.collect { it[1] })

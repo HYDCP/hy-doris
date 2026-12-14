@@ -139,8 +139,9 @@ public class OlapAnalysisTaskTest {
             }
 
             @Override
-            protected void runInsert(String sql) {
+            protected boolean runInsert(String sql) {
                 partitionScans.add(sql);
+                return true;
             }
 
             @Override
@@ -240,8 +241,7 @@ public class OlapAnalysisTaskTest {
             }
 
             @Mock
-            public void runQuery(String sql, boolean sampled) {
-                Assertions.assertTrue(sampled);
+            public void runQuery(String sql) {
                 Assertions.assertEquals("SELECT CONCAT(30001, '-', -1, '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, "
@@ -267,8 +267,7 @@ public class OlapAnalysisTaskTest {
 
         new MockUp<OlapAnalysisTask>() {
             @Mock
-            public void runQuery(String sql, boolean sampled) {
-                Assertions.assertTrue(sampled);
+            public void runQuery(String sql) {
                 Assertions.assertEquals("SELECT CONCAT('30001', '-', '-1', '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, ${ndvFunction} as `ndv`, "
@@ -313,7 +312,7 @@ public class OlapAnalysisTaskTest {
             }
 
             @Override
-            protected void runQuery(String sql, boolean sampled) {
+            protected void runQuery(String sql) {
                 queries.add(sql);
             }
         };

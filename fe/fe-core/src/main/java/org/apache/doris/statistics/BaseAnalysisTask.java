@@ -186,7 +186,7 @@ public abstract class BaseAnalysisTask {
 
     protected Column col;
 
-    protected StmtExecutor stmtExecutor;
+    protected volatile StmtExecutor stmtExecutor;
 
     protected volatile boolean killed;
 
@@ -244,12 +244,17 @@ public abstract class BaseAnalysisTask {
 
     public void cancel() {
         killed = true;
-        if (stmtExecutor != null) {
-            stmtExecutor.cancel(new Status(TStatusCode.CANCELLED, "analysis task cancelled"));
+        StmtExecutor executor = stmtExecutor;
+        if (executor != null) {
+            executor.cancel(new Status(TStatusCode.CANCELLED, "analysis task cancelled"));
         }
         Env.getCurrentEnv().getAnalysisManager()
                 .updateTaskStatus(info, AnalysisState.FAILED,
                         String.format("Job has been cancelled: %s", info.message), System.currentTimeMillis());
+    }
+
+    private boolean isCancelled() {
+        return killed || (job != null && job.killed);
     }
 
     public long getJobId() {
@@ -342,6 +347,9 @@ public abstract class BaseAnalysisTask {
      * 5. calculate column stats based on partition stats
      */
     protected void doPartitionTable() throws Exception {
+        if (isCancelled()) {
+            return;
+        }
         AnalysisManager analysisManager = Env.getServingEnv().getAnalysisManager();
         TableStatsMeta tableStatsStatus = analysisManager.findTableStatsStatus(tbl.getId());
         AnalysisInfo jobInfo = job.getJobInfo();
@@ -356,7 +364,6 @@ public abstract class BaseAnalysisTask {
         Set<String> partitionNames = isAllPartitions ? tbl.getPartitionNames() : info.partitionNames;
         List<String> sqls = Lists.newArrayList();
         Set<String> partNames = Sets.newHashSet();
-        int count = 0;
         long batchRowCount = 0;
         String idxName = info.indexId == -1 ? tbl.getName() : ((OlapTable) tbl).getIndexNameById(info.indexId);
         ColStatsMeta columnStatsMeta = tableStatsStatus == null
@@ -369,6 +376,9 @@ public abstract class BaseAnalysisTask {
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();
         for (String part : partitionNames) {
+            if (isCancelled()) {
+                return;
+            }
             // External table partition is null.
             Partition partition = tbl.getPartition(part);
             if (partition != null) {
@@ -407,28 +417,20 @@ public abstract class BaseAnalysisTask {
             params.put("partitionInfo", getPartitionInfo(part));
             StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
             sqls.add(stringSubstitutor.replace(PARTITION_ANALYZE_TEMPLATE));
-            count++;
             partNames.add(part);
             // 3. insert partition in batch
-            if (count == partitionBatchSize || batchRowCount > hugePartitionThreshold) {
-                String sql = "INSERT INTO " + StatisticConstants.FULL_QUALIFIED_PARTITION_STATS_TBL_NAME
-                        + Joiner.on(" UNION ALL ").join(sqls);
-                runInsert(sql);
-                analysisManager.updatePartitionStatsCache(info.catalogId, info.dbId, info.tblId, info.indexId,
-                        partNames, info.colName);
+            if (sqls.size() == partitionBatchSize || batchRowCount > hugePartitionThreshold) {
+                insertPartitionBatch(analysisManager, sqls, partNames);
                 partNames.clear();
                 sqls.clear();
-                count = 0;
                 batchRowCount = 0;
             }
         }
-        // 3. insert partition in batch
-        if (count > 0) {
-            String sql = "INSERT INTO " + StatisticConstants.FULL_QUALIFIED_PARTITION_STATS_TBL_NAME
-                    + Joiner.on(" UNION ALL ").join(sqls);
-            runInsert(sql);
-            analysisManager.updatePartitionStatsCache(info.catalogId, info.dbId, info.tblId, info.indexId,
-                    partNames, info.colName);
+        if (!sqls.isEmpty()) {
+            insertPartitionBatch(analysisManager, sqls, partNames);
+        }
+        if (isCancelled()) {
+            return;
         }
         // 4. Skip large partition and fallback to sample analyze if large partition exists.
         if (hasHugePartition) {
@@ -453,6 +455,17 @@ public abstract class BaseAnalysisTask {
             } else {
                 job.taskDoneWithoutData(this);
             }
+        }
+    }
+
+    private void insertPartitionBatch(AnalysisManager manager, List<String> sqls, Set<String> partNames)
+            throws Exception {
+        String sql = "INSERT INTO " + StatisticConstants.FULL_QUALIFIED_PARTITION_STATS_TBL_NAME
+                + Joiner.on(" UNION ALL ").join(sqls);
+        if (runInsert(sql)) {
+            // A successful INSERT needs both cache updates even if cancellation raced with the write.
+            manager.updatePartitionStatsCache(info.catalogId, info.dbId, info.tblId, info.indexId,
+                    partNames, info.colName);
         }
     }
 
@@ -482,15 +495,14 @@ public abstract class BaseAnalysisTask {
     }
 
     protected void runQuery(String sql) {
-        runQuery(sql, false);
-    }
-
-    protected void runQuery(String sql, boolean sampled) {
         long startTime = System.currentTimeMillis();
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
             a.connectContext.getState().setPlanWithUnKnownColumnStats(true);
             stmtExecutor = new StmtExecutor(a.connectContext, sql);
+            if (isCancelled()) {
+                return;
+            }
             ColStatsData colStatsData = new ColStatsData(stmtExecutor.executeInternalQuery().get(0));
             if (!colStatsData.isValid()) {
                 throw new InvalidColumnStatisticsException(colStatsData);
@@ -501,7 +513,7 @@ public abstract class BaseAnalysisTask {
                 job.getJobInfo().addIndexRowCount(indexId, colStatsData.count);
             }
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());
-            job.appendColumnStats(this, colStatsData, sampled);
+            job.appendColumnStats(this, colStatsData);
         } catch (Exception e) {
             LOG.warn("Failed to execute sql {}", sql);
             throw e;
@@ -515,21 +527,29 @@ public abstract class BaseAnalysisTask {
         }
     }
 
-    protected void runInsert(String sql) throws Exception {
+    protected boolean runInsert(String sql) throws Exception {
         try (AutoCloseConnectContext r = StatisticsUtil.buildConnectContext(false)) {
-            stmtExecutor = new StmtExecutor(r.connectContext, sql);
+            // INSERT ... SELECT scans the partition. Keep that scan cancellable, just like runQuery.
+            StmtExecutor executor = new StmtExecutor(r.connectContext, sql);
+            stmtExecutor = executor;
+            if (isCancelled()) {
+                return false;
+            }
             try {
-                stmtExecutor.execute();
-                QueryState queryState = stmtExecutor.getContext().getState();
+                executor.execute();
+                QueryState queryState = executor.getContext().getState();
                 if (queryState.getStateType().equals(QueryState.MysqlStateType.ERR)) {
                     throw new RuntimeException(
-                        "Failed to insert : " + stmtExecutor.getOriginStmt().originStmt + "Error msg: "
+                        "Failed to insert : " + executor.getOriginStmt().originStmt + "Error msg: "
                             + queryState.getErrorMessage());
                 }
+                return true;
             } finally {
-                AuditLogHelper.logAuditLog(stmtExecutor.getContext(), stmtExecutor.getOriginStmt().toString(),
-                        stmtExecutor.getParsedStmt(), stmtExecutor.getQueryStatisticsForAuditLog(), true);
+                AuditLogHelper.logAuditLog(executor.getContext(), executor.getOriginStmt().toString(),
+                        executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(), true);
             }
+        } finally {
+            stmtExecutor = null;
         }
     }
 }

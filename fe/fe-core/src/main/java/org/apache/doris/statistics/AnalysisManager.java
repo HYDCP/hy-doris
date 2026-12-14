@@ -71,7 +71,6 @@ import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.AnalysisInfo.ScheduleType;
-import org.apache.doris.statistics.SampleStatsRepair.SourceStatus;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Frontend;
@@ -128,13 +127,6 @@ import java.util.stream.Collectors;
 
 public class AnalysisManager implements Writable {
     private static final long PUBLISH_CANCEL_CHECK_INTERVAL_MS = 100;
-    private static final int SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS = 2;
-    private static final long SAMPLE_REPAIR_RECONCILIATION_INTERVAL = TimeUnit.MINUTES.toNanos(1);
-    private final SampleRepairQueue sampleRepairQueue = new SampleRepairQueue(
-            () -> Env.getCurrentEnv().isMaster() && StatisticsUtil.enableAutoAnalyzeSampleRepair(),
-            () -> Env.getCurrentEnv().getEpoch(), () -> Env.getCurrentEnv().isMaster());
-    private final SampleRepairRecovery sampleRepairRecovery = new SampleRepairRecovery();
-    private long lastSampleRepairReconciliation = System.nanoTime() - SAMPLE_REPAIR_RECONCILIATION_INTERVAL;
     private final ConcurrentMap<Long, StatisticsPublishLock> statisticsPublishLocks =
             new MapMaker().weakValues().makeMap();
 
@@ -195,45 +187,6 @@ public class AnalysisManager implements Writable {
     // Even jobs without a partition baseline can write several batches before publishing all column metadata.
     StatisticsPublication captureStatisticsPublication(long tableId) {
         return new StatisticsPublication(getStatisticsPublishState(tableId));
-    }
-
-    SampleRepairQueue getSampleRepairQueue() {
-        return sampleRepairQueue;
-    }
-
-    void recoverSampleRepairs() {
-        if (!Env.getCurrentEnv().isMaster() || !StatisticsUtil.enableAutoAnalyzeSampleRepair()) {
-            return;
-        }
-        long observedEpoch = Env.getCurrentEnv().getEpoch();
-        sampleRepairRecovery.recover(this, idToTblStats.values(), observedEpoch);
-        long now = System.nanoTime();
-        if (now - lastSampleRepairReconciliation < SAMPLE_REPAIR_RECONCILIATION_INTERVAL) {
-            return;
-        }
-        lastSampleRepairReconciliation = now;
-        SampleRepairRecord interrupted = sampleRepairQueue.nextInterrupted();
-        if (interrupted != null && checkRepairSource(interrupted) == SourceStatus.REPLACED) {
-            sampleRepairQueue.resolveInterrupted(interrupted, observedEpoch);
-        }
-        SampleRepairRecord stopped = sampleRepairQueue.nextStopped();
-        if (stopped != null && checkRepairSource(stopped) == SourceStatus.REPLACED) {
-            sampleRepairQueue.forget(stopped);
-        }
-    }
-
-    private SourceStatus checkRepairSource(SampleRepairRecord candidate) {
-        StatisticsCacheKey key = candidate.repair.key;
-        try {
-            TableIf table = Optional.ofNullable(Env.getCurrentEnv().getCatalogMgr().getCatalog(key.catalogId))
-                    .flatMap(catalog -> catalog.getDb(key.dbId))
-                    .flatMap(db -> db.getTable(key.tableId))
-                    .orElse(null);
-            return candidate.repair.checkSource(table, SAMPLE_REPAIR_RECONCILIATION_TIMEOUT_SECONDS);
-        } catch (RuntimeException e) {
-            LOG.debug("Could not verify source statistics for repair {}", key, e);
-            return SourceStatus.UNKNOWN;
-        }
     }
 
     private static final Logger LOG = LogManager.getLogger(AnalysisManager.class);
@@ -618,8 +571,8 @@ public class AnalysisManager implements Writable {
             if (analysisJobIdToTaskMap.get(info.jobId) != tasks || isTerminal(info.state)) {
                 return;
             }
-            // A timeout can win after a worker snapshots its batch but before it reports success.
-            if (taskState != AnalysisState.FAILED && activeJob.killed) {
+            // A committed batch still reports FINISHED if a different task times out during journaling.
+            if (taskState == AnalysisState.RUNNING && activeJob.killed) {
                 return;
             }
             info.message = message;
@@ -645,9 +598,11 @@ public class AnalysisManager implements Writable {
                     replayCreateAnalysisTask(info);
                 }
             }
-            if (taskState == AnalysisState.FAILED) {
-                String errMessage = String.format("%s:[%s] ", info.colName, message);
-                job.message = job.message == null ? errMessage : job.message + errMessage;
+            // Bound the summary as failures arrive, even if the job has already been evicted from history.
+            int limit = StatisticConstants.MSG_LEN_UPPER_BOUND;
+            if (taskState == AnalysisState.FAILED && StringUtils.length(job.message) < limit) {
+                String error = info.colName + ":[" + StringUtils.left(message, limit) + "] ";
+                job.message = StringUtils.left(Objects.toString(job.message, "") + error, limit);
             }
             boolean hasFailure = false;
             for (BaseAnalysisTask task : tasks.values()) {
@@ -1142,9 +1097,6 @@ public class AnalysisManager implements Writable {
             if (!analysisJobIdToTaskMap.remove(jobId, tasks)) {
                 throw new DdlException("Job not exists or already finished");
             }
-            if (job.sampleRepairClaim != null) {
-                job.sampleRepairCancelled = true;
-            }
             activeJob.markKilled();
             markKilled(job);
             for (BaseAnalysisTask task : tasks.values()) {
@@ -1153,9 +1105,6 @@ public class AnalysisManager implements Writable {
                     cancelled.add(task);
                 }
             }
-        }
-        if (job.sampleRepairClaim != null) {
-            sampleRepairQueue.complete(job.sampleRepairClaim, SampleRepairRecord.State.CANCELLED);
         }
         // A cancellation callback may report task status again, so run it outside the job lock.
         for (BaseAnalysisTask task : cancelled) {
@@ -1176,7 +1125,6 @@ public class AnalysisManager implements Writable {
     }
 
     private void markKilled(AnalysisInfo info) {
-        info.suppressSampleRepairRetry = true;
         info.message = "Killed by user: " + ConnectContext.get().getQualifiedUser();
         info.lastExecTimeInMs = System.currentTimeMillis();
         info.markFailed();
@@ -1225,9 +1173,7 @@ public class AnalysisManager implements Writable {
 
     private void recordHistory(NavigableMap<Long, AnalysisInfo> history, long id, AnalysisInfo info) {
         synchronized (history) {
-            if (info.message != null && info.message.length() > StatisticConstants.MSG_LEN_UPPER_BOUND) {
-                info.message = info.message.substring(0, StatisticConstants.MSG_LEN_UPPER_BOUND);
-            }
+            info.message = StringUtils.left(info.message, StatisticConstants.MSG_LEN_UPPER_BOUND);
             // Replacing an existing record at capacity must not evict an unrelated job or task.
             history.put(id, info);
             while (history.size() > Math.max(0, Config.analyze_record_limit)) {

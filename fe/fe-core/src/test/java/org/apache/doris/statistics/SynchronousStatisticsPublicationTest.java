@@ -386,7 +386,7 @@ class SynchronousStatisticsPublicationTest {
         Assertions.assertFalse(queries.get(0).contains(" FROM "));
         Assertions.assertTrue(queries.get(1).contains(" FROM `hive`.`db`.`t1`"));
         Mockito.verify(task.job).appendColumnStats(Mockito.same(task),
-                Mockito.argThat(data -> data.count == 10 && data.ndv == 1), Mockito.eq(false));
+                Mockito.argThat(data -> data.count == 10 && data.ndv == 1));
     }
 
     @ParameterizedTest
@@ -396,7 +396,7 @@ class SynchronousStatisticsPublicationTest {
         RuntimeException error = new IllegalStateException("injected failure");
         if (!queryFailure) {
             Mockito.doThrow(error).when(task.job)
-                    .appendColumnStats(Mockito.same(task), Mockito.any(), Mockito.eq(false));
+                    .appendColumnStats(Mockito.same(task), Mockito.any());
         }
         List<String> queries = new ArrayList<>();
         try (MockedConstruction<StmtExecutor> ignored = mockHmsQueries(queries, 10, queryFailure ? error : null)) {
@@ -454,7 +454,7 @@ class SynchronousStatisticsPublicationTest {
             protected void runQuery(String sql) {
                 queries.add(sql);
                 Assertions.assertDoesNotThrow(() -> fixture.manager.dropStats(fixture.drop));
-                job.appendColumnStats(this, new ColStatsData(), false);
+                job.appendColumnStats(this, new ColStatsData());
             }
         };
         fixture.manager.buildAnalysisInfosForDB(fixture.database, fixture.properties);

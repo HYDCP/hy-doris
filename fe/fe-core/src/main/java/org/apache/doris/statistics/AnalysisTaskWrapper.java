@@ -78,12 +78,11 @@ public class AnalysisTaskWrapper extends FutureTask<Void> {
     }
 
     boolean timeout() {
-        // A task can complete just after the timed wait expires. Never interrupt a metadata write.
-        if (!super.cancel(false)) {
+        long elapsed = System.currentTimeMillis() - startTime;
+        // Cancel only while the job still owns this task. Never interrupt an in-flight INSERT.
+        if (!task.job.taskFailed(task, "Analysis task timeout after " + elapsed + " ms", () -> super.cancel(false))) {
             return false;
         }
-        long elapsed = System.currentTimeMillis() - startTime;
-        task.job.taskFailed(task, "Analysis task timeout after " + elapsed + " ms");
         LOG.warn("Analysis task {} timed out after {} ms", task, elapsed);
         return true;
     }

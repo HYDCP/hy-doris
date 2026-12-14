@@ -872,16 +872,6 @@ public class StatisticsUtil {
         return false;
     }
 
-    public static boolean enableAutoAnalyzeSampleRepair() {
-        try {
-            return findConfigFromGlobalSessionVar(SessionVariable.ENABLE_AUTO_ANALYZE_SAMPLE_REPAIR)
-                    .enableAutoAnalyzeSampleRepair;
-        } catch (Exception e) {
-            LOG.warn("Failed to get enable_auto_analyze_sample_repair", e);
-            return false;
-        }
-    }
-
     public static boolean enableAutoAnalyzeInternalCatalog() {
         try {
             return findConfigFromGlobalSessionVar(

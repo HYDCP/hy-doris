@@ -150,10 +150,8 @@ public class AnalysisManagerTest {
     }
 
     @Test
-    public void testPartitionFallbackKeepsLiveJobAndRepairSources() throws Exception {
+    public void testPartitionFallbackKeepsLiveJobAndAnalysisMethod() throws Exception {
         AtomicInteger updates = new AtomicInteger();
-        Pair<String, String> sampled = Pair.of("base", "sampled");
-        Pair<String, String> unchanged = Pair.of("base", "unchanged");
         AnalysisInfo original = new AnalysisInfoBuilder().setJobId(100).setJobType(JobType.SYSTEM)
                 .setState(AnalysisState.RUNNING).setAnalysisMethod(AnalysisMethod.FULL).build();
         AnalysisManager manager = new AnalysisManager() {
@@ -161,8 +159,6 @@ public class AnalysisManagerTest {
             public void updateTableStats(AnalysisInfo job) {
                 Assertions.assertSame(original, job);
                 Assertions.assertEquals(AnalysisMethod.SAMPLE, job.analysisMethod);
-                Assertions.assertEquals(Collections.singletonMap(sampled, "source"), job.sampleRepairSources);
-                Assertions.assertEquals(Collections.singleton(unchanged), job.sampleRepairUnchangedColumns);
                 updates.incrementAndGet();
             }
 
@@ -178,12 +174,8 @@ public class AnalysisManagerTest {
         manager.registerSysJob(original, Collections.singletonMap(task.info.taskId, task));
         Assertions.assertTrue(task.job.switchToSample());
 
-        original.sampleRepairSources = Collections.singletonMap(sampled, "source");
-        original.sampleRepairUnchangedColumns = Collections.singleton(unchanged);
         manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", 1);
         Assertions.assertEquals(1, updates.get());
-        Assertions.assertNull(original.sampleRepairSources);
-        Assertions.assertNull(original.sampleRepairUnchangedColumns);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             original.write(out);
@@ -302,7 +294,6 @@ public class AnalysisManagerTest {
             allowKill.countDown();
             executor.shutdownNow();
         }
-        Assertions.assertFalse(completed.suppressSampleRepairRetry);
         Assertions.assertFalse(task.job.killed);
 
         AnalysisInfo killed = new AnalysisInfoBuilder().setJobId(200).setState(AnalysisState.RUNNING)
@@ -360,7 +351,6 @@ public class AnalysisManagerTest {
         manager.updateTaskStatus(killedTask, AnalysisState.FINISHED, "", 3);
         Assertions.assertEquals(AnalysisState.FAILED, killed.state);
         Assertions.assertEquals(AnalysisState.FAILED, killedTask.state);
-        Assertions.assertTrue(killed.suppressSampleRepairRetry);
         Assertions.assertTrue(cancellingTask.job.killed);
         Assertions.assertTrue(cancellingTask.killed);
         Assertions.assertEquals(AnalysisState.FAILED, broken.info.state);

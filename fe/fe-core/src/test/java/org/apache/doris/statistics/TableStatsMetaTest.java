@@ -23,8 +23,6 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import mockit.Mock;
 import mockit.MockUp;
@@ -98,56 +96,28 @@ class TableStatsMetaTest {
     }
 
     @Test
-    void testSampleRepairSourceRoundTripAndReplacement() throws IOException {
-        Pair<String, String> replaced = Pair.of("t", "v");
-        Pair<String, String> unaffected = Pair.of("rollup", "v");
-        AnalysisInfo job = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.SAMPLE)
-                .setJobColumns(ImmutableSet.of(replaced, unaffected)).build();
-        job.sampleRepairSources = ImmutableMap.of(replaced, "base-source", unaffected, "rollup-source");
-        TableStatsMeta meta = new TableStatsMeta();
-        meta.update(job, null);
-
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(bytes)) {
-            meta.write(out);
-        }
-        TableStatsMeta recovered = readFrom(bytes);
-        Assertions.assertEquals("base-source", recovered.findColumnStatsMeta("t", "v").sampleRepairSource);
-        Assertions.assertEquals("rollup-source", recovered.findColumnStatsMeta("rollup", "v").sampleRepairSource);
-
-        AnalysisInfo partitionOnly = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
-                .setAnalysisMethod(AnalysisMethod.FULL).setJobColumns(Collections.singleton(replaced))
-                .setPartitionNames(Collections.singleton("p")).build();
-        partitionOnly.sampleRepairUnchangedColumns = Collections.singleton(replaced);
-        recovered.update(partitionOnly, null);
-        Assertions.assertEquals("base-source", recovered.findColumnStatsMeta("t", "v").sampleRepairSource);
-
-        AnalysisInfo newerJob = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
-                .setAnalysisMethod(AnalysisMethod.FULL).setJobColumns(Collections.singleton(replaced)).build();
-        recovered.update(newerJob, null);
-        ColStatsMeta replacedMeta = recovered.findColumnStatsMeta("t", "v");
-        Assertions.assertEquals(AnalysisMethod.FULL, replacedMeta.analysisMethod);
-        Assertions.assertNull(replacedMeta.sampleRepairSource);
-        Assertions.assertEquals("rollup-source", recovered.findColumnStatsMeta("rollup", "v").sampleRepairSource);
-    }
-
-    @Test
-    void testLegacyMetadataWithoutSampleRepairSource() throws IOException {
+    void testReadLegacyStatisticsWithObsoleteSource() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             Text.writeString(out, "{\"colToColStatsMeta\":[[{\"first\":\"t\",\"second\":\"v\"},"
-                    + "{\"updateTime\":42,\"method\":\"SAMPLE\",\"rowCount\":10}]]}");
+                    + "{\"updateTime\":42,\"method\":\"SAMPLE\",\"rowCount\":10,"
+                    + "\"sampleRepairSource\":\"legacy\",\"fullPartitionSnapshot\":true}]]}");
         }
-        ColStatsMeta column = readFrom(bytes).findColumnStatsMeta("t", "v");
+        TableStatsMeta restored;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            restored = TableStatsMeta.read(in);
+        }
+        ColStatsMeta column = restored.findColumnStatsMeta("t", "v");
         Assertions.assertEquals(42, column.updatedTime);
         Assertions.assertEquals(10, column.rowCount);
         Assertions.assertEquals(AnalysisMethod.SAMPLE, column.analysisMethod);
-        Assertions.assertNull(column.sampleRepairSource);
-    }
-
-    private static TableStatsMeta readFrom(ByteArrayOutputStream bytes) throws IOException {
+        Assertions.assertTrue(column.fullPartitionSnapshot);
+        bytes.reset();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            restored.write(out);
+        }
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
-            return TableStatsMeta.read(in);
+            Assertions.assertFalse(Text.readString(in).contains("sampleRepairSource"));
         }
     }
 

@@ -34,6 +34,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
@@ -51,6 +52,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -559,6 +561,110 @@ class StatisticsDropPublicationTest {
         Assertions.assertNotNull(analysis.fixture.manager.findTableStatsStatus(TABLE_ID));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void timeoutAfterBatchCommitDoesNotWaitForJournalOrMetadata(boolean lastBatch) throws Exception {
+        AsyncAnalysis analysis = new AsyncAnalysis(false, 1, lastBatch);
+        BaseAnalysisTask task = analysis.tasks.get(lastBatch ? 2L : 1L);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        Runnable pause = () -> {
+            entered.countDown();
+            await(resume);
+        };
+        if (lastBatch) {
+            analysis.fixture.beforeFindTable = pause;
+        } else {
+            Mockito.doAnswer(call -> {
+                pause.run();
+                return null;
+            }).when(analysis.fixture.editLog).logCreateAnalysisTasks(Mockito.same(task.info));
+        }
+        analysis.fixture.timeoutSeconds = 0;
+        CountDownLatch check = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(monitorOnce(check, done), task);
+        Thread worker = new Thread(wrapper, "committed-batch");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            await(entered);
+            Assertions.assertEquals(AnalysisState.FINISHED, task.info.state);
+            check.countDown();
+            Assertions.assertTrue(done.await(3, TimeUnit.SECONDS), "timeout monitor blocked on publication");
+            Assertions.assertFalse(wrapper.isCancelled());
+            Assertions.assertFalse(analysis.job.killed);
+        } finally {
+            check.countDown();
+            resume.countDown();
+            worker.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+            await(done);
+        }
+        Assertions.assertFalse(worker.isAlive());
+        wrapper.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (!lastBatch) {
+            analysis.tasks.get(2L).execute();
+        }
+        Assertions.assertEquals(AnalysisState.FINISHED, analysis.info.state);
+        Assertions.assertEquals(ImmutableList.of("c1", "c2"), analysis.fixture.columnsSentToFollowers);
+        Assertions.assertNotNull(analysis.fixture.manager.findTableStatsStatus(TABLE_ID));
+    }
+
+    @Test
+    void siblingTimeoutDoesNotLoseTheCommittedTaskStatus() throws Exception {
+        AsyncAnalysis analysis = new AsyncAnalysis(false, 1, false);
+        AnalysisManager manager = analysis.fixture.manager;
+        BaseAnalysisTask first = analysis.tasks.get(1L);
+        BaseAnalysisTask second = analysis.tasks.get(2L);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        analysis.job.analysisManager = new AnalysisManager() {
+            @Override
+            public void updateTaskStatus(AnalysisInfo info, AnalysisState state, String message, long time) {
+                if (state == AnalysisState.FINISHED) {
+                    entered.countDown();
+                    await(resume);
+                }
+                manager.updateTaskStatus(info, state, message, time);
+            }
+        };
+        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(Mockito.mock(AnalysisTaskExecutor.class), first);
+        Thread worker = new Thread(wrapper, "report-committed-column");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            await(entered);
+            analysis.job.taskFailed(second, "timeout");
+        } finally {
+            resume.countDown();
+            worker.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        }
+        Assertions.assertFalse(worker.isAlive());
+        wrapper.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        Assertions.assertEquals(AnalysisState.FINISHED, first.info.state);
+        Assertions.assertEquals(AnalysisState.FAILED, second.info.state);
+        Assertions.assertEquals(AnalysisState.FAILED, analysis.info.state);
+        Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(analysis.info.jobId));
+        Assertions.assertNull(manager.findTableStatsStatus(TABLE_ID));
+        Assertions.assertEquals(Collections.singletonList("c1"), analysis.fixture.columnsSentToFollowers);
+    }
+
+    @Test
+    void failureSummaryIsBoundedBeforeTheLastTaskFinishes() throws Exception {
+        AsyncAnalysis analysis = new AsyncAnalysis(false, 200);
+        int limit = StatisticConstants.MSG_LEN_UPPER_BOUND;
+        AnalysisInfo first = analysis.tasks.get(1L).info;
+        AnalysisInfo second = analysis.tasks.get(2L).info;
+        analysis.fixture.manager.updateTaskStatus(first, AnalysisState.FAILED,
+                StringUtils.repeat("x", limit + 100), 1);
+        String prefix = "c1:[" + StringUtils.repeat("x", limit - 4);
+        Assertions.assertEquals(prefix, analysis.info.message);
+        analysis.fixture.manager.updateTaskStatus(second, AnalysisState.FAILED, "another failure", 2);
+        Assertions.assertEquals(prefix, analysis.info.message);
+        Assertions.assertEquals("another failure", second.message);
+        Assertions.assertEquals(AnalysisState.FAILED, analysis.info.state);
+    }
+
     @Test
     void lateCompletionCannotOverwriteFailedTask() throws Exception {
         AsyncAnalysis analysis = new AsyncAnalysis(false, 200);
@@ -678,6 +784,123 @@ class StatisticsDropPublicationTest {
             Assertions.assertNull(manager.findTableStatsStatus(TABLE_ID));
         } else {
             Assertions.assertEquals(42L, manager.findTableStatsStatus(TABLE_ID).getRowCount(INDEX_ID));
+        }
+    }
+
+    private enum PartitionStopPoint {
+        INSERT, CACHE, PREPARING_TAIL
+    }
+
+    @ParameterizedTest
+    @CsvSource({"5, INSERT", "3, CACHE", "2, INSERT", "1, CACHE", "3, PREPARING_TAIL"})
+    void cancelledPartitionTaskCompletesOnlyItsCurrentBatch(int partitions, PartitionStopPoint point) throws Exception {
+        boolean timeout = point == PartitionStopPoint.INSERT;
+        Fixture fixture = new Fixture(true);
+        Mockito.when(fixture.analyze.isSync()).thenReturn(!timeout);
+        Mockito.when(fixture.analyze.getScheduleType()).thenReturn(AnalysisInfo.ScheduleType.ONCE);
+        Set<String> names = new HashSet<>();
+        for (int i = 0; i < partitions; i++) {
+            names.add("p" + i);
+        }
+        Mockito.when(fixture.table.getPartitionNames()).thenReturn(names);
+        AnalysisInfo info = fixture.manager.buildAnalysisJobInfo(fixture.analyze);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        List<String> statements = new ArrayList<>();
+        List<Integer> updates = new ArrayList<>();
+        List<Status> cancellations = new ArrayList<>();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public void execute() {
+                statements.add("insert");
+                if (timeout) {
+                    entered.countDown();
+                    await(resume);
+                }
+            }
+
+            @Mock
+            public void cancel(Status status) {
+                cancellations.add(status);
+            }
+        };
+        new MockUp<AnalysisManager>() {
+            @Mock
+            public void updatePartitionStatsCache(long catalog, long db, long table, long index,
+                    Set<String> parts, String column) {
+                updates.add(parts.size());
+                if (point == PartitionStopPoint.CACHE) {
+                    entered.countDown();
+                    await(resume);
+                }
+            }
+        };
+        OlapAnalysisTask task = new OlapAnalysisTask() {
+            @Override
+            public void doExecute() throws Exception {
+                doPartitionTable();
+            }
+
+            @Override
+            protected Map<String, String> buildSqlParams() {
+                return new HashMap<>();
+            }
+
+            @Override
+            protected String getPartitionInfo(String partitionName) {
+                if (point == PartitionStopPoint.PREPARING_TAIL && !updates.isEmpty()) {
+                    entered.countDown();
+                    await(resume);
+                }
+                return super.getPartitionInfo(partitionName);
+            }
+
+            @Override
+            protected void runQuery(String sql) {
+                statements.add("merge");
+            }
+        };
+        task.info = new AnalysisInfoBuilder(info).setTaskId(1).setColName("c1").build();
+        task.tbl = fixture.table;
+        task.col = new Column("c1", Type.INT);
+        task.db = fixture.table.getDatabase();
+        task.catalog = task.db.getCatalog();
+        AnalysisJob job = new AnalysisJob(info, Collections.singleton(task));
+        if (timeout) {
+            fixture.manager.registerSysJob(info, Collections.singletonMap(1L, task));
+            fixture.timeoutSeconds = 0;
+        }
+        CountDownLatch check = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(monitorOnce(check, done), task);
+        Thread worker = new Thread(wrapper, "cancel-partition-analysis");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            await(entered);
+            if (timeout) {
+                check.countDown();
+                await(done);
+                Assertions.assertTrue(wrapper.isCancelled());
+            } else {
+                job.cancel();
+            }
+        } finally {
+            resume.countDown();
+            check.countDown();
+            worker.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+            await(done);
+        }
+        Assertions.assertFalse(worker.isAlive());
+        Assertions.assertTrue(job.killed);
+        Assertions.assertEquals(timeout ? 1 : 0, cancellations.size());
+        Assertions.assertEquals(Collections.singletonList("insert"), statements);
+        Assertions.assertEquals(Collections.singletonList(Math.min(2, partitions)), updates);
+        Assertions.assertNull(fixture.manager.findTableStatsStatus(TABLE_ID));
+        if (timeout) {
+            Assertions.assertEquals(AnalysisState.FAILED, info.state);
+        } else {
+            wrapper.get(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 
@@ -817,6 +1040,10 @@ class StatisticsDropPublicationTest {
         Runnable beforeInsert = () -> { };
 
         AsyncAnalysis(boolean sample, int mergeCount) throws Exception {
+            this(sample, mergeCount, true);
+        }
+
+        AsyncAnalysis(boolean sample, int mergeCount, boolean runFirst) throws Exception {
             fixture.mergeCount = mergeCount;
             Mockito.when(fixture.analyze.isSync()).thenReturn(false);
             Mockito.when(fixture.analyze.getScheduleType()).thenReturn(AnalysisInfo.ScheduleType.ONCE);
@@ -831,7 +1058,7 @@ class StatisticsDropPublicationTest {
                         if (this.info.taskId == 2) {
                             beforeLastScan.run();
                         }
-                        job.appendColumnStats(this, columnStats(this.info.colName), sample);
+                        job.appendColumnStats(this, columnStats(this.info.colName));
                     }
                 };
                 task.info = new AnalysisInfoBuilder(info).setColName("c" + id).setTaskId(id).build();
@@ -849,7 +1076,9 @@ class StatisticsDropPublicationTest {
                 }
             };
             fixture.manager.registerSysJob(info, tasks);
-            tasks.get(1L).execute();
+            if (runFirst) {
+                tasks.get(1L).execute();
+            }
         }
     }
 
@@ -1010,6 +1239,11 @@ class StatisticsDropPublicationTest {
                 public TableIf findTable(long catalogId, long dbId, long tableId) {
                     beforeFindTable.run();
                     return table;
+                }
+
+                @Mock
+                public int getPartitionAnalyzeBatchSize() {
+                    return 2;
                 }
 
                 @Mock
