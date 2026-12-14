@@ -611,6 +611,7 @@ public abstract class ConnectProcessor {
     }
 
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
+        long receivedNanos = System.nanoTime();
         ctx.setDatabase(request.db);
         ctx.setQualifiedUser(request.user);
         ctx.setEnv(Env.getCurrentEnv());
@@ -678,6 +679,9 @@ public abstract class ConnectProcessor {
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
+            if (request.isSetPlanningRemainingMs()) {
+                executor.setForwardedPlanningDeadline(receivedNanos, request.getPlanningRemainingMs());
+            }
             // Set default catalog only if the catalog exists.
             if (request.isSetDefaultCatalog()) {
                 CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalog(request.getDefaultCatalog());

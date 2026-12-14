@@ -21,6 +21,7 @@ import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
@@ -62,21 +63,28 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.planner.DataSink;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -172,10 +180,11 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
     public AbstractInsertExecutor initPlan(ConnectContext ctx, StmtExecutor stmtExecutor,
                                            boolean needBeginTransaction) throws Exception {
         List<String> qualifiedTargetTableName = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
+        PlanningDeadline deadline = PlanningDeadline.forContext(ctx);
 
-        AbstractInsertExecutor insertExecutor;
         int retryTimes = 0;
         while (++retryTimes < Math.max(ctx.getSessionVariable().dmlPlanRetryTimes, 3)) {
+            deadline.check();
             TableIf targetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
             if (ctasTargetTableId != 0 && targetTableIf.getId() != ctasTargetTableId) {
                 throw new AnalysisException("CTAS target table was replaced during planning");
@@ -192,71 +201,101 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             }
             BuildInsertExecutorResult buildResult;
             try {
-                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
+                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf, deadline);
             } catch (Throwable e) {
                 Throwables.throwIfInstanceOf(e, RuntimeException.class);
                 throw new IllegalStateException(e.getMessage(), e);
             }
-            insertExecutor = buildResult.executor;
+            AbstractInsertExecutor insertExecutor = buildResult.executor;
             if (!needBeginTransaction) {
                 return insertExecutor;
             }
 
-            // lock after plan and check does table's schema changed to ensure we lock table order by id.
-            TableIf newestTargetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
-            newestTargetTableIf.readLock();
+            boolean planAccepted = false;
             try {
-                if (ctasTargetTableId != 0 && (newestTargetTableIf.getId() != ctasTargetTableId
-                        || RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv()) != newestTargetTableIf)) {
-                    throw new AnalysisException("CTAS target table was replaced during planning");
-                }
-                if (targetTableIf.getId() != newestTargetTableIf.getId()) {
-                    LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
-                            retryTimes, DebugUtil.printId(ctx.queryId()),
-                            targetTableIf.getId(), newestTargetTableIf.getId());
+                // Reacquire only the target lock after planning has released the locks in table ID order.
+                TableIf newestTargetTableIf = RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv());
+                readLockTarget(newestTargetTableIf, deadline);
+                try {
+                    boolean splitPlanningAdmitted = buildResult.planner.wasExternalSplitPlanningAdmitted();
+                    if (ctasTargetTableId != 0 && (newestTargetTableIf.getId() != ctasTargetTableId
+                            || RelationUtil.getTable(qualifiedTargetTableName, ctx.getEnv()) != newestTargetTableIf)) {
+                        throw new AnalysisException("CTAS target table was replaced during planning");
+                    }
+                    if (targetTableIf.getId() != newestTargetTableIf.getId()
+                            || (splitPlanningAdmitted && targetTableIf != newestTargetTableIf)) {
+                        if (splitPlanningAdmitted) {
+                            throw new AnalysisException("Insert target table was replaced during planning. Retry the "
+                                    + "statement.");
+                        }
+                        LOG.warn("insert plan failed {} times. query id is {}. table id changed from {} to {}",
+                                retryTimes, DebugUtil.printId(ctx.queryId()),
+                                targetTableIf.getId(), newestTargetTableIf.getId());
+                        continue;
+                    }
+                    if (splitPlanningAdmitted && buildResult.ctasTargetChanged(newestTargetTableIf)) {
+                        throw new AnalysisException(
+                                "CTAS target metadata changed during planning. Retry the statement.");
+                    }
+                    // Keep the existing schema check for ordinary inserts and non-admitted CTAS.
+                    List<Column> plannedSchema = ctx.getStatementContext().getInsertTargetSchema();
+                    if (!plannedSchema.equals(newestTargetTableIf.getFullSchema())) {
+                        if (splitPlanningAdmitted) {
+                            throw new AnalysisException("Insert target schema changed during planning. Retry the "
+                                    + "statement.");
+                        }
+                        LOG.warn("insert plan failed {} times. query id is {}. table schema changed from {} to {}",
+                                retryTimes, DebugUtil.printId(ctx.queryId()),
+                                plannedSchema, newestTargetTableIf.getFullSchema());
+                        continue;
+                    }
+                    deadline.check();
+                    if (!insertExecutor.isEmptyInsert()) {
+                        insertExecutor.beginTransaction();
+                        deadline.check();
+                        insertExecutor.finalizeSink(buildResult.planner.getFragments().get(0), buildResult.dataSink,
+                                buildResult.physicalSink);
+                    }
+                } finally {
                     newestTargetTableIf.readUnlock();
-                    continue;
                 }
-                // Use the schema saved during planning as the schema of the original target table.
-                if (!ctx.getStatementContext().getInsertTargetSchema().equals(newestTargetTableIf.getFullSchema())) {
-                    LOG.warn("insert plan failed {} times. query id is {}. table schema changed from {} to {}",
-                            retryTimes, DebugUtil.printId(ctx.queryId()),
-                            ctx.getStatementContext().getInsertTargetSchema(), newestTargetTableIf.getFullSchema());
-                    newestTargetTableIf.readUnlock();
-                    continue;
-                }
-                if (!insertExecutor.isEmptyInsert()) {
-                    insertExecutor.beginTransaction();
-                    insertExecutor.finalizeSink(
-                            buildResult.planner.getFragments().get(0), buildResult.dataSink,
-                            buildResult.physicalSink
-                    );
-                }
-                newestTargetTableIf.readUnlock();
+                stmtExecutor.setProfileType(ProfileType.LOAD);
+                insertExecutor.getCoordinator().setTxnId(insertExecutor.getTxnId());
+                stmtExecutor.setCoord(insertExecutor.getCoordinator());
+                deadline.check();
+                planAccepted = true;
+                return insertExecutor;
             } catch (Throwable e) {
-                newestTargetTableIf.readUnlock();
-                // the abortTxn in onFail need to acquire table write lock
-                if (insertExecutor != null) {
-                    insertExecutor.onFail(e);
-                }
+                // Abort can acquire the target write lock and must run after releasing the read lock.
+                insertExecutor.abortBeforeExecution(e);
                 Throwables.throwIfInstanceOf(e, RuntimeException.class);
                 throw new IllegalStateException(e.getMessage(), e);
+            } finally {
+                if (!planAccepted) {
+                    insertExecutor.getCoordinator().close();
+                }
             }
-            stmtExecutor.setProfileType(ProfileType.LOAD);
-            // We exposed @StmtExecutor#cancel as a unified entry point for statement interruption,
-            // so we need to set this here
-            insertExecutor.getCoordinator().setTxnId(insertExecutor.getTxnId());
-            stmtExecutor.setCoord(insertExecutor.getCoordinator());
-            return insertExecutor;
         }
         LOG.warn("insert plan failed {} times. query id is {}.", retryTimes, DebugUtil.printId(ctx.queryId()));
         throw new AnalysisException("Insert plan failed. Could not get target table lock.");
     }
 
+    private static void readLockTarget(TableIf table, PlanningDeadline deadline) {
+        if (!deadline.isActive()) {
+            table.readLock();
+        } else if (!deadline.tryReadLock(table, 1, TimeUnit.MINUTES)) {
+            throw new AnalysisException("Failed to get read lock on insert target table: " + table.getName());
+        }
+    }
+
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
-            StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
-        targetTableIf.readLock();
+            StmtExecutor stmtExecutor, TableIf targetTableIf, PlanningDeadline deadline) throws Throwable {
+        CtasTargetSchema ctasTargetSchema = null;
+        readLockTarget(targetTableIf, deadline);
         try {
+            if (deadline.isActive() && ctasTargetTableId != 0) {
+                ctasTargetSchema = new CtasTargetSchema((OlapTable) targetTableIf);
+            }
             Optional<CascadesContext> analyzeContext = Optional.of(
                     CascadesContext.initContext(ctx.getStatementContext(), originLogicalQuery, PhysicalProperties.ANY)
             );
@@ -277,8 +316,9 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             targetTableIf.readUnlock();
         }
 
+        deadline.check();
         LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf);
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, ctasTargetSchema);
     }
 
     // we should select the factory type first, but we can not initial InsertExecutor at this time,
@@ -410,13 +450,28 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
 
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
-            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf) throws Throwable {
+            LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf, CtasTargetSchema ctasTargetSchema)
+            throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
         boolean supportFastInsertIntoValues = InsertUtils.supportFastInsertIntoValues(logicalPlan, targetTableIf, ctx);
         FastInsertIntoValuesPlanner planner = new FastInsertIntoValuesPlanner(
                 ctx.getStatementContext(), supportFastInsertIntoValues);
         planner.plan(logicalPlanAdapter, ctx.getSessionVariable().toThrift());
-        return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf).build();
+        try {
+            return selectInsertExecutorFactory(planner, ctx, stmtExecutor, targetTableIf).build(ctasTargetSchema);
+        } catch (Throwable failure) {
+            // The coordinator owns the prepared scans only after the factory returns successfully.
+            if (planner.wasExternalSplitPlanningAdmitted()) {
+                for (ScanNode scan : planner.getScanNodes()) {
+                    try {
+                        scan.stop();
+                    } catch (RuntimeException cleanupFailure) {
+                        failure.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
+            throw failure;
+        }
     }
 
     private void runInternal(ConnectContext ctx, StmtExecutor executor) throws Exception {
@@ -547,12 +602,12 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             return this;
         }
 
-        public BuildInsertExecutorResult build() {
+        public BuildInsertExecutorResult build(CtasTargetSchema ctasTargetSchema) {
             AbstractInsertExecutor executor = executorSupplier.get();
             for (Consumer<AbstractInsertExecutor> callback : createCallback) {
                 callback.accept(executor);
             }
-            return new BuildInsertExecutorResult(planner, executor, dataSink, physicalSink);
+            return new BuildInsertExecutorResult(planner, executor, dataSink, physicalSink, ctasTargetSchema);
         }
     }
 
@@ -561,13 +616,41 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
         private final AbstractInsertExecutor executor;
         private final DataSink dataSink;
         private final PhysicalSink<?> physicalSink;
+        private final CtasTargetSchema ctasTargetSchema;
 
         public BuildInsertExecutorResult(NereidsPlanner planner, AbstractInsertExecutor executor, DataSink dataSink,
-                PhysicalSink<?> physicalSink) {
+                PhysicalSink<?> physicalSink, CtasTargetSchema ctasTargetSchema) {
             this.planner = planner;
             this.executor = executor;
             this.dataSink = dataSink;
             this.physicalSink = physicalSink;
+            this.ctasTargetSchema = ctasTargetSchema;
+        }
+
+        private boolean ctasTargetChanged(TableIf current) {
+            return ctasTargetSchema != null
+                    && (((PhysicalOlapTableSink<?>) physicalSink).getTargetTable() != current
+                        || !ctasTargetSchema.matches((OlapTable) current));
+        }
+    }
+
+    // Capture schema and partition identities before normalizing the CTAS insert. Publishing rows does not change them.
+    private static class CtasTargetSchema {
+        private final Map<Long, Integer> indexSchemaVersions;
+        private final Set<Long> partitionIds;
+
+        private CtasTargetSchema(OlapTable table) {
+            indexSchemaVersions = table.getIndexIdToMeta().entrySet().stream().collect(ImmutableMap.toImmutableMap(
+                    Map.Entry::getKey, entry -> entry.getValue().getSchemaVersion()));
+            partitionIds = ImmutableSet.copyOf(table.getPartitionIds());
+        }
+
+        private boolean matches(OlapTable table) {
+            Map<Long, MaterializedIndexMeta> indexes = table.getIndexIdToMeta();
+            return partitionIds.equals(ImmutableSet.copyOf(table.getPartitionIds()))
+                    && indexSchemaVersions.size() == indexes.size()
+                    && indexes.entrySet().stream().allMatch(entry -> Objects.equals(
+                            indexSchemaVersions.get(entry.getKey()), entry.getValue().getSchemaVersion()));
         }
     }
 

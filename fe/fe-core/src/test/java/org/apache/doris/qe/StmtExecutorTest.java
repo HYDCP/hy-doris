@@ -22,11 +22,13 @@ import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
@@ -36,6 +38,7 @@ import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -69,6 +72,24 @@ public class StmtExecutorTest extends TestWithFeService {
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
         stmtExecutor.execute();
         Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    @Test
+    public void testForwardedCancellationBeforeExecutorRegistration() {
+        ConnectContext proxy = new ConnectContext(null, true);
+        proxy.getSessionVariable().setEnablePreloadExternalMetadata(true);
+        proxy.getSessionVariable().setForwardedSessionVariables(
+                Collections.singletonMap(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE, "PAIMON"));
+        proxy.cancelForwardedQuery(Status.TIMEOUT);
+        StmtExecutor executor = new StmtExecutor(proxy, new OriginStatement("select 1", 0), true);
+        PlanningDeadline deadline = executor.getPlanningDeadline();
+        PlanningDeadline.TerminalException stopped =
+                Assertions.assertThrows(PlanningDeadline.TerminalException.class, deadline::check);
+        Assertions.assertEquals(TStatusCode.TIMEOUT, stopped.getStatus().getErrorCode());
+
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        executor.setCoord(coordinator);
+        Mockito.verify(coordinator).cancel(Mockito.argThat(status -> status.getErrorCode() == TStatusCode.TIMEOUT));
     }
 
     @Test

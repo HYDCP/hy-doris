@@ -789,6 +789,8 @@ public class Coordinator implements CoordInterface {
     private void sendPipelineCtx() throws TException, RpcException, UserException {
         lock();
         try {
+            // Cancellation may arrive during workload admission or fragment assignment.
+            PlanningDeadline.forContext(context).check();
             Multiset<TNetworkAddress> hostCounter = HashMultiset.create();
             for (FragmentExecParams params : fragmentExecParamsMap.values()) {
                 for (FInstanceExecParam fi : params.instanceExecParams) {

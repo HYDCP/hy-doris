@@ -23,7 +23,6 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
@@ -53,6 +52,7 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
@@ -95,6 +95,8 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             Env.getCurrentEnv().createTable(createTableStmt);
             return;
         }
+        PlanningDeadline deadline = PlanningDeadline.forContext(ctx);
+        deadline.check();
         LogicalPlan query = ctasQuery.get();
         List<String> ctasCols = createTableInfo.getCtasColumns();
         NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -164,33 +166,43 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             LOG.debug("Nereids start to execute the ctas command, query id: {}, tableName: {}",
                     ctx.queryId(), createTableInfo.getTableName());
         }
+        deadline.check();
         try {
             if (Env.getCurrentEnv().createTable(createTableStmt)) {
                 return;
             }
         } catch (Exception e) {
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+            if (terminal != null) {
+                throw terminal;
+            }
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
 
-        query = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
-                ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
         try {
+            deadline.check();
             if (!FeConstants.runningUnitTest) {
+                query = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
+                        ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
                 InsertIntoTableCommand insert = new InsertIntoTableCommand(query, Optional.empty(),
                         Optional.empty(), Optional.empty(), true, Optional.empty());
                 insert.setCtasTargetTableId(createTableStmt.getCreatedOlapTableId());
                 insert.run(ctx, executor);
             }
             if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx, createTableStmt);
+                rollbackFailedCtas(createTableStmt);
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx, createTableStmt);
+            rollbackFailedCtas(createTableStmt);
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+            if (terminal != null) {
+                throw terminal;
+            }
             throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
         }
     }
 
-    void handleFallbackFailedCtas(ConnectContext ctx, CreateTableStmt createTableStmt) {
+    private void rollbackFailedCtas(CreateTableStmt createTableStmt) {
         try {
             if (createTableStmt.getCreatedOlapTableId() != 0) {
                 Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(
@@ -201,8 +213,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                     new TableName(createTableInfo.getCtlName(),
                             createTableInfo.getDbName(), createTableInfo.getTableName()), true));
         } catch (Exception e) {
-            // TODO: refactor it with normal error process.
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
+            LOG.warn("Failed to roll back CTAS target {} after the insert failed", createTableInfo.getTableName(), e);
         }
     }
 

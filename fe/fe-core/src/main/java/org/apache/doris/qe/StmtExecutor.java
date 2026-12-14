@@ -237,7 +237,6 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ProtocolStringList;
-import lombok.Setter;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -259,6 +258,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -286,9 +286,10 @@ public class StmtExecutor {
     private Analyzer analyzer;
     private ProfileType profileType = ProfileType.QUERY;
 
-    @Setter
     private volatile Coordinator coord = null;
-    private MasterOpExecutor masterOpExecutor = null;
+    private final PlanningDeadline planningDeadline = new PlanningDeadline();
+    private Long forwardedPlanningDeadlineNanos;
+    private volatile MasterOpExecutor masterOpExecutor = null;
     private RedirectStatus redirectStatus = null;
     private Planner planner;
     private boolean isProxy;
@@ -318,9 +319,6 @@ public class StmtExecutor {
     public StmtExecutor(ConnectContext context, OriginStatement originStmt, boolean isProxy) {
         Preconditions.checkState(context.getConnectType().equals(ConnectType.MYSQL));
         this.context = context;
-        if (context != null) {
-            context.setExecutor(this);
-        }
         this.originStmt = originStmt;
         this.serializer = context.getMysqlChannel().getSerializer();
         this.isProxy = isProxy;
@@ -330,6 +328,7 @@ public class StmtExecutor {
                 this.context.getSessionVariable().enableProfile(),
                 this.context.getSessionVariable().getProfileLevel(),
                 this.context.getSessionVariable().getAutoProfileThresholdMs());
+        context.setExecutor(this);
     }
 
     // for test
@@ -530,6 +529,70 @@ public class StmtExecutor {
         return masterOpExecutor.getErrMsg();
     }
 
+    private boolean externalPlanningDeadlineEnabled() {
+        return !Config.isCloudMode()
+                && context.getSessionVariable().isEnablePreloadExternalMetadata()
+                && context.getSessionVariable().getExternalScanSplitOutsideLockMode()
+                        != SessionVariable.ExternalScanSplitOutsideLockMode.OFF;
+    }
+
+    public PlanningDeadline getPlanningDeadline() {
+        if (planningDeadline.isActive()) {
+            return planningDeadline;
+        }
+        if (!externalPlanningDeadlineEnabled()) {
+            return PlanningDeadline.inactive();
+        }
+        int timeout = context.getExecTimeout();
+        if (timeout > 0 || forwardedPlanningDeadlineNanos != null) {
+            planningDeadline.initialize(timeout > 0 ? TimeUnit.SECONDS.toNanos(timeout) : Long.MAX_VALUE,
+                    forwardedPlanningDeadlineNanos);
+        }
+        return planningDeadline;
+    }
+
+    void setForwardedPlanningDeadline(long receivedNanos, long remainingMillis) {
+        long boundedMillis = Math.max(0, Math.min(remainingMillis, TimeUnit.SECONDS.toMillis(Integer.MAX_VALUE)));
+        forwardedPlanningDeadlineNanos = receivedNanos + TimeUnit.MILLISECONDS.toNanos(boundedMillis);
+    }
+
+    Long getForwardPlanningRemainingMillis() {
+        if (!(parsedStmt instanceof LogicalPlanAdapter)) {
+            return null;
+        }
+        LogicalPlan plan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        boolean supportsPlanning = isQuery() || plan instanceof InsertIntoTableCommand
+                || (plan instanceof CreateTableCommand && ((CreateTableCommand) plan).isCtasCommand());
+        if (!supportsPlanning) {
+            return null;
+        }
+        PlanningDeadline deadline = getPlanningDeadline();
+        return deadline.isActive() ? Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline.remainingNanos())) : null;
+    }
+
+    private boolean reportPlanningTermination(Throwable cause) {
+        PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(cause);
+        if (terminal == null) {
+            return false;
+        }
+        Status status = terminal.getStatus();
+        context.getState().setError(status.getErrorCode() == TStatusCode.TIMEOUT
+                ? ErrorCode.ERR_EXECUTE_TIMEOUT : ErrorCode.ERR_QUERY_INTERRUPTED, status.getErrorMsg());
+        return true;
+    }
+
+    void recordPlanningCancellation(Status reason) {
+        planningDeadline.cancel(reason);
+    }
+
+    public void setCoord(Coordinator coordinator) {
+        coord = coordinator;
+        PlanningDeadline.TerminalException terminal = planningDeadline.getTerminal();
+        if (coordinator != null && planningDeadline.isActive() && terminal != null) {
+            coordinator.cancel(terminal.getStatus());
+        }
+    }
+
     public boolean isSyncLoadKindStmt() {
         if (parsedStmt == null) {
             return false;
@@ -645,6 +708,9 @@ public class StmtExecutor {
             try {
                 executeByNereids(queryId);
             } catch (NereidsException | ParseException e) {
+                if (reportPlanningTermination(e)) {
+                    return;
+                }
                 if (context.getMinidump() != null && context.getMinidump().toString(4) != null) {
                     MinidumpUtils.saveMinidumpString(context.getMinidump(), DebugUtil.printId(context.queryId()));
                 }
@@ -676,6 +742,10 @@ public class StmtExecutor {
                 context.getState().reset();
                 context.getState().setNereids(false);
                 executeByLegacy(queryId);
+            }
+        } catch (Exception e) {
+            if (!reportPlanningTermination(e)) {
+                throw e;
             }
         } finally {
             // revert Session Value
@@ -1717,9 +1787,13 @@ public class StmtExecutor {
 
     // Because this is called by other thread
     public void cancel(Status cancelReason, boolean needWaitCancelComplete) {
+        PlanningDeadline.TerminalException terminal = planningDeadline.cancel(cancelReason);
+        if (planningDeadline.isActive()) {
+            cancelReason = terminal.getStatus();
+        }
         if (masterOpExecutor != null) {
             try {
-                masterOpExecutor.cancel();
+                masterOpExecutor.cancel(planningDeadline.isActive() ? cancelReason : null);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -2024,16 +2098,16 @@ public class StmtExecutor {
                         context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
             context.getState().setIsQuery(true);
         } else if (planner instanceof NereidsPlanner && ((NereidsPlanner) planner).getDistributedPlans() != null) {
-            coord = new NereidsCoordinator(context, analyzer,
+            setCoord(new NereidsCoordinator(context, analyzer,
                     planner, context.getStatsErrorEstimator(),
-                    (NereidsPlanner) planner);
+                    (NereidsPlanner) planner));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
             coordBase = coord;
         } else {
-            coord = EnvFactory.getInstance().createCoordinator(
-                    context, analyzer, planner, context.getStatsErrorEstimator());
+            setCoord(EnvFactory.getInstance().createCoordinator(
+                    context, analyzer, planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
@@ -2044,6 +2118,7 @@ public class StmtExecutor {
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
 
         try {
+            planningDeadline.check();
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
             updateProfile(false);

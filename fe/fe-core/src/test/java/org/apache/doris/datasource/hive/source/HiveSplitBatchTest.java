@@ -21,6 +21,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.hive.HivePartition;
 import org.apache.doris.spi.Split;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -30,6 +31,7 @@ import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -65,6 +67,37 @@ class HiveSplitBatchTest {
         } finally {
             release.countDown();
             workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeDoesNotWaitForBlockedScheduler() throws Exception {
+        CountDownLatch submitting = new CountDownLatch(1);
+        CountDownLatch allowSubmit = new CountDownLatch(1);
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try (HiveSplitBatch batch = new HiveSplitBatch(Collections.singletonList(Mockito.mock(HivePartition.class)),
+                task -> {
+                    submitting.countDown();
+                    Uninterruptibles.awaitUninterruptibly(allowSubmit);
+                    task.run();
+                }, 1, partition -> {
+                    throw new AssertionError("A closed batch must not open files");
+                })) {
+            Future<?> prepare = callers.submit(() -> {
+                batch.prepare(5000, () -> false);
+                return null;
+            });
+            Assertions.assertTrue(submitting.await(5, TimeUnit.SECONDS));
+            try {
+                callers.submit(batch::close).get(5, TimeUnit.SECONDS);
+            } finally {
+                allowSubmit.countDown();
+            }
+            prepare.get(5, TimeUnit.SECONDS);
+            Assertions.assertNull(batch.firstBatch());
+        } finally {
+            allowSubmit.countDown();
+            callers.shutdownNow();
         }
     }
 

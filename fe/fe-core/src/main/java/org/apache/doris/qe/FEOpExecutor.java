@@ -23,6 +23,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TExpr;
@@ -90,13 +91,24 @@ public class FEOpExecutor {
     }
 
     public void cancel() throws Exception {
+        cancel(null);
+    }
+
+    public void cancel(Status reason) throws Exception {
+        forwardCancellation(reason);
+    }
+
+    protected TMasterOpResult forwardCancellation(Status reason) throws Exception {
         TUniqueId queryId = ctx.queryId();
         if (queryId == null) {
-            return;
+            return null;
         }
         Preconditions.checkNotNull(feAddr, "query with id %s is not forwarded to fe", queryId);
         TMasterOpRequest request = new TMasterOpRequest();
         request.setCancelQeury(true);
+        if (reason != null) {
+            request.setPlanningCancelStatus(reason.getErrorCode());
+        }
         request.setQueryId(queryId);
         request.setDb(ctx.getDatabase());
         request.setUser(ctx.getQualifiedUser());
@@ -104,7 +116,7 @@ public class FEOpExecutor {
         request.setClientNodePort(Env.getCurrentEnv().getSelfNode().getPort());
         // just make the protocol happy
         request.setSql("");
-        result = forward(request);
+        return forward(request);
     }
 
     // Send request to specific fe
@@ -193,6 +205,11 @@ public class FEOpExecutor {
         // session variables
         params.setSessionVariables(ctx.getSessionVariable().getForwardVariables());
         params.setUserVariables(getForwardUserVariables(ctx.getUserVars()));
+        StmtExecutor executor = ctx.getExecutor();
+        Long planningRemainingMillis = executor == null ? null : executor.getForwardPlanningRemainingMillis();
+        if (planningRemainingMillis != null) {
+            params.setPlanningRemainingMs(planningRemainingMillis);
+        }
         if (null != ctx.queryId()) {
             params.setQueryId(ctx.queryId());
         }

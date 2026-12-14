@@ -176,14 +176,7 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
         sql "set enable_preload_external_metadata = true"
         sql "set enable_profile = true"
         def profileAction = new ProfileAction(context)
-        for (boolean useJni : [false, true]) {
-            sql "set force_jni_scanner = ${useJni}"
-            sql "set external_scan_split_outside_lock_mode = 'OFF'"
-            def expected = sql mixedQuery
-            sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
-            def token = "external_split_" + UUID.randomUUID().toString()
-            def profiledQuery = mixedQuery.replaceFirst("select", "select /* " + token + " */")
-            assertEquals(expected, sql(profiledQuery))
+        def assertOutsideLockProfile = { String token ->
             String profile = ""
             for (int retry = 0; retry < 20 && !profile.contains("paimon_plan_splits/outside_lock"); retry++) {
                 def entry = profileAction.getProfileList().find {
@@ -197,7 +190,54 @@ suite("paimon_base_filesystem", "p0,external,doris,external_docker,external_dock
                 }
             }
             assertTrue(profile.contains("paimon_plan_splits/outside_lock"))
+            assertFalse(profile.contains("paimon_plan_splits/in_lock"))
         }
+        for (boolean useJni : [false, true]) {
+            sql "set force_jni_scanner = ${useJni}"
+            sql "set external_scan_split_outside_lock_mode = 'OFF'"
+            def expected = sql mixedQuery
+            sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
+            def token = "external_split_" + UUID.randomUUID().toString()
+            def profiledQuery = mixedQuery.replaceFirst("select", "select /* " + token + " */")
+            assertEquals(expected, sql(profiledQuery))
+            assertOutsideLockProfile(token)
+        }
+
+        sql "set force_jni_scanner = false"
+        sql "set external_scan_split_outside_lock_mode = 'OFF'"
+        def ctasSource = """
+            select i.id, 1 as scan_branch, p.c13 as p_value
+            from internal.paimon_unlocked_split_test.ids i
+            join ${catalog_oss}.db1.all_table p on i.id = p.c1
+            where p.c13 is not null
+            union all
+            select i.id, 2 as scan_branch, p.c13 as p_value
+            from internal.paimon_unlocked_split_test.ids i
+            join ${catalog_oss}.db1.all_table p on i.id = p.c1
+            where p.c13 like '13%'
+        """
+        def expectedCtas = sql "select * from (${ctasSource}) s order by id, scan_branch, p_value"
+        assertFalse(expectedCtas.isEmpty())
+        sql "drop table if exists internal.paimon_unlocked_split_test.ctas_result"
+        sql "set external_scan_split_outside_lock_mode = 'PAIMON'"
+        def ctasToken = "ctas_external_split_" + UUID.randomUUID().toString()
+        sql """
+            create table /* ${ctasToken} */ internal.paimon_unlocked_split_test.ctas_result
+            distributed by hash(id) buckets 1 properties ("replication_num" = "1")
+            as ${ctasSource}
+        """
+        def ctasResult = """
+            select id, scan_branch, p_value from internal.paimon_unlocked_split_test.ctas_result
+            order by id, scan_branch, p_value
+        """
+        assertEquals(expectedCtas, sql(ctasResult))
+        assertOutsideLockProfile(ctasToken)
+        sql """
+            create table if not exists internal.paimon_unlocked_split_test.ctas_result
+            distributed by hash(id) buckets 1 properties ("replication_num" = "1")
+            as select 100 as id, 3 as scan_branch, 'untouched' as p_value
+        """
+        assertEquals(expectedCtas, sql(ctasResult))
     } finally {
         sql "set external_scan_split_outside_lock_mode = 'OFF'"
         sql "set enable_preload_external_metadata = false"

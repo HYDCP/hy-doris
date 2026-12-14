@@ -23,6 +23,7 @@ import org.apache.doris.spi.Split;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -68,12 +69,26 @@ final class HiveSplitBatch implements Closeable {
         return nextBatch(Long.MAX_VALUE, () -> false);
     }
 
-    private synchronized boolean fill() {
-        while (!closed && remaining.hasNext() && inFlight.size() < parallelism) {
-            HivePartition partition = remaining.next();
-            inFlight.add(completion.submit(() -> loader.load(partition)));
+    private boolean fill() {
+        while (true) {
+            HivePartition partition;
+            synchronized (this) {
+                if (closed || !remaining.hasNext() || inFlight.size() >= parallelism) {
+                    return !closed && !inFlight.isEmpty();
+                }
+                partition = remaining.next();
+            }
+            // The scheduling executor may block on a full queue. Let close() cancel while it waits.
+            Future<List<Split>> task = completion.submit(
+                    () -> closed ? Collections.emptyList() : loader.load(partition));
+            synchronized (this) {
+                if (closed) {
+                    task.cancel(true);
+                    return false;
+                }
+                inFlight.add(task);
+            }
         }
-        return !closed && !inFlight.isEmpty();
     }
 
     private List<Split> nextBatch(long deadlineNanos, BooleanSupplier cancelled) throws UserException {

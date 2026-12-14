@@ -63,6 +63,8 @@ import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.processor.pre.PlanPreprocessors;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
+import org.apache.doris.nereids.rules.exploration.mv.InitConsistentMaterializationContextHook;
+import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
 import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -88,6 +90,7 @@ import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
@@ -105,9 +108,7 @@ import java.io.IOException;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -139,6 +140,8 @@ public class NereidsPlanner extends Planner {
     private double cost = 0;
     private LogicalPlanAdapter logicalPlanAdapter;
     private boolean prepareExternalSplits;
+    private boolean externalSplitPlanningAdmitted;
+    private PlanningDeadline splitPlanningDeadline;
     private ExternalSplits preparedExternalSplits;
     private Map<List<String>, TableIf> splitSourceBindings;
 
@@ -156,28 +159,41 @@ public class NereidsPlanner extends Planner {
             this.cache = cache;
             this.generation = generation;
         }
-
-        boolean isCurrent() {
-            return generation >= 0 && cache.getScanGeneration() == generation;
-        }
     }
 
     private static final class ExternalSplits {
         final Map<SplitRequest, PreparedSplits> paimon = new LinkedHashMap<>();
-        final Map<HiveScanNode.SplitRequest, Deque<HiveScanNode.PreparedSplits>> hive = new LinkedHashMap<>();
-        final List<HiveScanNode.PreparedSplits> hiveResources = new ArrayList<>();
-        final List<HiveScanNode> attached = new ArrayList<>();
+        final Map<HiveScanNode.SplitRequest, List<HiveScanNode.PreparedSplits>> hive = new LinkedHashMap<>();
+        final Map<HiveScanNode, HiveScanNode.PreparedSplits> attached = new LinkedHashMap<>();
         int appliedScans;
 
+        void removeStaleHiveSplits() {
+            hive.entrySet().removeIf(entry -> {
+                if (entry.getKey().isCurrent()) {
+                    return false;
+                }
+                entry.getValue().forEach(HiveScanNode.PreparedSplits::close);
+                return true;
+            });
+        }
+
+        void closeUnusedHiveSplits() {
+            hive.values().forEach(splits -> splits.forEach(HiveScanNode.PreparedSplits::close));
+            hive.clear();
+        }
+
         void abort() {
-            hiveResources.forEach(HiveScanNode.PreparedSplits::close);
-            for (HiveScanNode scan : attached) {
+            closeUnusedHiveSplits();
+            attached.forEach((scan, splits) -> {
                 try {
                     scan.stop();
                 } catch (RuntimeException e) {
                     LOG.debug("Failed to stop an abandoned Hive scan", e);
+                } finally {
+                    splits.close();
                 }
-            }
+            });
+            attached.clear();
         }
     }
 
@@ -209,10 +225,13 @@ public class NereidsPlanner extends Planner {
         statementContext.getStopwatch().reset().start();
         boolean planned = false;
         try {
+            externalSplitPlanningAdmitted = false;
             boolean showPlanProcess = showPlanProcess(queryStmt.getExplainOptions());
             prepareExternalSplits = explainLevel == ExplainLevel.NONE && !Config.isCloudMode()
                     && !statementContext.isPrepareStage() && statementContext.getPlaceholders().isEmpty()
-                    && statementContext.getPlannerHooks().isEmpty();
+                    && statementContext.getPlannerHooks().stream().allMatch(hook ->
+                            hook == InitMaterializationContextHook.INSTANCE
+                                    || hook == InitConsistentMaterializationContextHook.INSTANCE);
             Consumer<Plan> finishPlan = plan -> {
                 setOptimizedPlan(plan);
                 if (plan instanceof PhysicalPlan) {
@@ -220,20 +239,13 @@ public class NereidsPlanner extends Planner {
                     distribute(physicalPlan, explainLevel);
                 }
             };
-            try {
-                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
-            } catch (RetryWithoutPreparedSplits e) {
-                // planWithLock has already released the locks. Recollect the whole statement once.
-                clearPreparedSplits();
-                prepareExternalSplits = false;
-                checkExternalSplitDeadline(statementContext.getConnectContext());
-                recordSplitPlanning("fallback", e.getMessage());
-                statementContext.resetForPlanRetry();
-                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
-            }
+            String retryReason = planWithExternalSplitRetry(parsedPlan, requireProperties, explainLevel,
+                    showPlanProcess, finishPlan);
             if (preparedExternalSplits != null) {
+                splitPlanningDeadline.check();
                 if (preparedExternalSplits.appliedScans > 0) {
-                    recordSplitPlanning("used", "");
+                    preparedExternalSplits.closeUnusedHiveSplits();
+                    recordSplitPlanning("used", retryReason);
                 } else {
                     clearPreparedSplits();
                     recordSplitPlanning("skipped", "no external scans in the final plan");
@@ -245,6 +257,7 @@ public class NereidsPlanner extends Planner {
                 clearPreparedSplits();
             }
             prepareExternalSplits = false;
+            splitPlanningDeadline = null;
             preparedExternalSplits = null;
             splitSourceBindings = null;
             statementContext.getStopwatch().stop();
@@ -258,6 +271,33 @@ public class NereidsPlanner extends Planner {
         } catch (Exception e) {
             throw new NereidsException(e.getMessage(), e);
         }
+    }
+
+    private String planWithExternalSplitRetry(LogicalPlan parsedPlan, PhysicalProperties requireProperties,
+            ExplainLevel explainLevel, boolean showPlanProcess, Consumer<Plan> finishPlan) {
+        try {
+            planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+            return "";
+        } catch (RetryWithoutPreparedSplits first) {
+            // planWithLock has released all table locks. Retain any compatible connector work.
+            splitPlanningDeadline.check();
+            recordSplitPlanning("retrying", first.getMessage());
+            statementContext.resetForPlanRetry();
+            try {
+                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+                return first.getMessage();
+            } catch (RetryWithoutPreparedSplits second) {
+                splitPlanningDeadline.check();
+                recordSplitPlanning("failed", second.getMessage());
+                throw new AnalysisException("External scan inputs changed during planning. Please retry the statement: "
+                        + second.getMessage(), second);
+            }
+        }
+    }
+
+    /** Whether the execution plan entered lock-free external split preparation. */
+    public boolean wasExternalSplitPlanningAdmitted() {
+        return externalSplitPlanningAdmitted;
     }
 
     @VisibleForTesting
@@ -464,7 +504,8 @@ public class NereidsPlanner extends Planner {
             LOG.debug("Start collect and lock table");
         }
         collectTables(showPlanProcess);
-        if (!prepareExternalSplits && splitSourceBindings != null) {
+        if (splitSourceBindings != null) {
+            verifyPaimonBindings(statementContext.getTables(), splitSourceBindings);
             statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
         }
         ExternalScanSplitOutsideLockMode mode = statementContext.getConnectContext().getSessionVariable()
@@ -473,7 +514,14 @@ public class NereidsPlanner extends Planner {
         Map<HMSExternalTable, HiveCacheVersion> hiveVersions = new IdentityHashMap<>();
         if (eligible) {
             splitSourceBindings = new LinkedHashMap<>(statementContext.getTables());
-            recordSplitPlanning("preparing", "");
+            if (preparedExternalSplits == null) {
+                externalSplitPlanningAdmitted = true;
+                splitPlanningDeadline = PlanningDeadline.forContext(statementContext.getConnectContext());
+                preparedExternalSplits = new ExternalSplits();
+                recordSplitPlanning("preparing", "");
+            }
+            splitPlanningDeadline.check();
+            preparedExternalSplits.removeStaleHiveSplits();
             for (TableIf table : statementContext.getTables().values()) {
                 if (table instanceof HMSExternalTable) {
                     HMSExternalTable hive = (HMSExternalTable) table;
@@ -482,26 +530,27 @@ public class NereidsPlanner extends Planner {
                     hiveVersions.put(hive, new HiveCacheVersion(cache, cache.getScanGeneration()));
                 }
             }
+        } else if (preparedExternalSplits != null) {
+            throw new AnalysisException("External scan is no longer eligible for lock-free split preparation");
         } else if (prepareExternalSplits && mode != ExternalScanSplitOutsideLockMode.OFF) {
             recordSplitPlanning("skipped", "statement or scan not eligible");
         }
 
         ExternalMetadataPreloadResult preloadResult = new PreloadExternalMetadata().executePreload(statementContext);
-        if (eligible && preloadResult.isExecuted()) {
-            verifyHiveVersions(hiveVersions);
+        if (eligible) {
+            splitPlanningDeadline.check();
             Map<List<String>, TableIf> originalBindings = splitSourceBindings;
             Map<List<String>, TableIf> originalTargets = new LinkedHashMap<>(statementContext.getInsertTargetTables());
             Stopwatch timer = statementContext.getStopwatch();
             timer.stop();
             try {
-                preparedExternalSplits = prepareSplitsOutsideLock(originalBindings, originalTargets, hiveVersions);
+                prepareSplitsOutsideLock(originalBindings, originalTargets, hiveVersions);
             } finally {
                 timer.start();
             }
             statementContext.clearCollectedTables();
             collectTables(showPlanProcess);
             verifySplitBindings(statementContext, originalBindings, originalTargets);
-            verifyHiveVersions(hiveVersions);
         }
         statementContext.setExternalMetadataPreloadResult(preloadResult);
         if (statementContext.getConnectContext().getExecutor() != null && preloadResult.isExecuted()) {
@@ -525,9 +574,14 @@ public class NereidsPlanner extends Planner {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsLockTableStartTime(TimeUtils.getStartTimeMs());
         }
-        PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES, statementContext::lock);
         if (preparedExternalSplits != null) {
+            splitPlanningDeadline.check();
+            PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES,
+                    () -> statementContext.lock(splitPlanningDeadline));
             statementContext.verifyCollectedOlapBindings();
+        } else {
+            PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES,
+                    statementContext::lock);
         }
         cascadesContext.setCteContext(new CTEContext());
         NereidsTracer.logImportantTime("EndCollectAndLockTables");
@@ -585,14 +639,9 @@ public class NereidsPlanner extends Planner {
         }
     }
 
-    private static void verifyHiveVersions(Map<HMSExternalTable, HiveCacheVersion> versions) {
-        if (versions.values().stream().anyMatch(version -> !version.isCurrent())) {
-            throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
-        }
-    }
-
     static void verifySplitBindings(StatementContext state, Map<List<String>, TableIf> source,
             Map<List<String>, TableIf> target) {
+        verifyPaimonBindings(state.getTables(), source);
         if (!sameSplitBindings(state.getTables(), source)
                 || !sameSplitBindings(state.getInsertTargetTables(), target)) {
             throw new RetryWithoutPreparedSplits("table binding changed during split preparation");
@@ -605,12 +654,21 @@ public class NereidsPlanner extends Planner {
         }
     }
 
+    private static void verifyPaimonBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
+        for (Map.Entry<List<String>, TableIf> entry : saved.entrySet()) {
+            if (entry.getValue() instanceof PaimonExternalTable && actual.get(entry.getKey()) != entry.getValue()) {
+                throw new AnalysisException("Paimon table changed during split preparation. Retry the statement: "
+                        + String.join(".", entry.getKey()));
+            }
+        }
+    }
+
     private static boolean sameSplitBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
         return actual.size() == saved.size() && saved.entrySet().stream()
                 .allMatch(entry -> actual.get(entry.getKey()) == entry.getValue());
     }
 
-    private ExternalSplits prepareSplitsOutsideLock(Map<List<String>, TableIf> sources,
+    private void prepareSplitsOutsideLock(Map<List<String>, TableIf> sources,
             Map<List<String>, TableIf> targets, Map<HMSExternalTable, HiveCacheVersion> hiveVersions) {
         ConnectContext context = statementContext.getConnectContext();
         StatementContext original = context.getStatementContext();
@@ -618,9 +676,8 @@ public class NereidsPlanner extends Planner {
         LogicalPlan plan = (LogicalPlan) cascadesContext.getRewritePlan();
         PhysicalProperties properties = cascadesContext.getCurrentJobContext().getRequiredProperties();
         StatementContext previewContext = statementContext.newExternalSplitPreview();
+        previewContext.getPlannerHooks().addAll(statementContext.getPlannerHooks());
         NereidsPlanner preview = new NereidsPlanner(previewContext);
-        ExternalSplits prepared = new ExternalSplits();
-        boolean success = false;
         try {
             context.setSessionVariable(VariableMgr.cloneSessionVariable(session));
             context.setStatementContext(previewContext);
@@ -633,7 +690,8 @@ public class NereidsPlanner extends Planner {
                         preview.initCascadesContext(plan, properties);
                         preview.collectTables(false);
                         verifySplitBindings(previewContext, sources, targets);
-                        PlanningDiagnostics.runPhase(context, Phase.LOCK_TABLES, previewContext::lock);
+                        PlanningDiagnostics.runPhase(context, Phase.LOCK_TABLES,
+                                () -> previewContext.lock(splitPlanningDeadline));
                         previewContext.verifyCollectedOlapBindings();
                         preview.cascadesContext.setCteContext(new CTEContext());
                         PhysicalPlan physical = (PhysicalPlan) preview.planWithoutLock(plan, properties,
@@ -644,7 +702,8 @@ public class NereidsPlanner extends Planner {
                                 if (node instanceof PaimonScanNode) {
                                     PaimonScanNode scan = (PaimonScanNode) node;
                                     if (!scan.supportsSplitPreparation()) {
-                                        throw new RetryWithoutPreparedSplits("unsupported Paimon scan");
+                                        throw new AnalysisException(
+                                                "Paimon scan does not support lock-free split preparation");
                                     }
                                     paimonRequests.putIfAbsent(scan.splitRequest(), scan);
                                 } else if (node instanceof HiveScanNode) {
@@ -656,7 +715,8 @@ public class NereidsPlanner extends Planner {
                                     }
                                     hiveRequests.put(scan, scan.splitRequest(version.cache, version.generation));
                                 } else if (node instanceof FileQueryScanNode) {
-                                    throw new RetryWithoutPreparedSplits("unsupported external file scan");
+                                    throw new AnalysisException(
+                                            "External file scan does not support lock-free split preparation");
                                 }
                             }
                         }, false);
@@ -669,60 +729,68 @@ public class NereidsPlanner extends Planner {
             PlanningDiagnostics.runPhase(context, Phase.PREPARE_EXTERNAL_SPLITS, () -> {
                 try {
                     for (Map.Entry<SplitRequest, PaimonScanNode> entry : paimonRequests.entrySet()) {
-                        checkExternalSplitDeadline(context);
-                        prepared.paimon.put(entry.getKey(), entry.getValue().prepareSplits(entry.getKey()));
+                        splitPlanningDeadline.check();
+                        if (!preparedExternalSplits.paimon.containsKey(entry.getKey())) {
+                            preparedExternalSplits.paimon.put(entry.getKey(),
+                                    entry.getValue().prepareSplits(entry.getKey()));
+                        }
                     }
+                    Map<HiveScanNode.SplitRequest, Integer> hiveUses = new LinkedHashMap<>();
                     for (Map.Entry<HiveScanNode, HiveScanNode.SplitRequest> entry : hiveRequests.entrySet()) {
-                        long remaining = checkExternalSplitDeadline(context);
+                        splitPlanningDeadline.check();
                         HiveScanNode.SplitRequest request = entry.getValue();
                         if (!request.isCurrent()) {
                             throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
                         }
-                        HiveScanNode.PreparedSplits splits = entry.getKey().prepareSplits(request,
-                                Math.min(30000L, remaining));
-                        prepared.hiveResources.add(splits);
-                        prepared.hive.computeIfAbsent(request, key -> new ArrayDeque<>()).addLast(splits);
+                        List<HiveScanNode.PreparedSplits> splits = preparedExternalSplits.hive
+                                .computeIfAbsent(request, key -> new ArrayList<>());
+                        if (hiveUses.merge(request, 1, Integer::sum) > splits.size()) {
+                            splits.add(prepareHiveSplits(entry.getKey(), request));
+                            if (!request.isCurrent()) {
+                                throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
+                            }
+                        }
                     }
                 } catch (UserException e) {
                     throw new AnalysisException(e.getMessage(), e);
                 }
-                checkExternalSplitDeadline(context);
-                verifyHiveVersions(hiveVersions);
+                splitPlanningDeadline.check();
             });
-            success = true;
-            return prepared;
         } finally {
-            if (!success) {
-                prepared.abort();
-            }
             context.setStatementContext(original);
             context.setSessionVariable(session);
         }
     }
 
-    private static long checkExternalSplitDeadline(ConnectContext context) {
-        if (context.isKilled() || Thread.currentThread().isInterrupted()) {
-            throw new AnalysisException("Query cancelled during external split planning");
+    private HiveScanNode.PreparedSplits prepareHiveSplits(HiveScanNode scan, HiveScanNode.SplitRequest request)
+            throws UserException {
+        try {
+            return scan.prepareSplits(request);
+        } catch (UserException | RuntimeException e) {
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+            if (terminal != null) {
+                throw terminal;
+            }
+            splitPlanningDeadline.check();
+            if (!request.isCurrent()) {
+                throw new RetryWithoutPreparedSplits("Hive metadata changed during split preparation");
+            }
+            throw e;
         }
-        long timeoutMs = context.getExecTimeout() * 1000L;
-        if (context.getStartTime() <= 0 || timeoutMs <= 0) {
-            return Long.MAX_VALUE;
-        }
-        long remaining = timeoutMs - (System.currentTimeMillis() - context.getStartTime());
-        if (remaining <= 0) {
-            throw new AnalysisException("Query timed out during external split planning");
-        }
-        return remaining;
     }
 
     private void usePreparedExternalSplits(List<ScanNode> scanNodes) {
+        splitPlanningDeadline.check();
         Map<PaimonScanNode, PreparedSplits> paimonMatches = new LinkedHashMap<>();
         Map<HiveScanNode, HiveScanNode.PreparedSplits> hiveMatches = new LinkedHashMap<>();
+        Map<HiveScanNode.SplitRequest, Integer> hiveUses = new LinkedHashMap<>();
         for (ScanNode node : scanNodes) {
             if (node instanceof PaimonScanNode) {
                 PaimonScanNode scan = (PaimonScanNode) node;
-                PreparedSplits splits = scan.supportsSplitPreparation()
-                        ? preparedExternalSplits.paimon.get(scan.splitRequest()) : null;
+                if (!scan.supportsSplitPreparation()) {
+                    throw new AnalysisException("Paimon scan does not support lock-free split preparation");
+                }
+                PreparedSplits splits = preparedExternalSplits.paimon.get(scan.splitRequest());
                 if (splits == null) {
                     throw new RetryWithoutPreparedSplits("Paimon scan inputs changed during planning");
                 }
@@ -735,23 +803,25 @@ public class NereidsPlanner extends Planner {
                     throw new RetryWithoutPreparedSplits("Hive catalog cache changed during planning");
                 }
                 HiveScanNode.SplitRequest request = scan.splitRequest(cache, cache.getScanGeneration());
-                Deque<HiveScanNode.PreparedSplits> matches = preparedExternalSplits.hive.get(request);
-                if (!request.isCurrent() || matches == null || matches.isEmpty()) {
+                List<HiveScanNode.PreparedSplits> matches = preparedExternalSplits.hive.get(request);
+                int matchIndex = hiveUses.merge(request, 1, Integer::sum) - 1;
+                if (!request.isCurrent() || matches == null || matchIndex >= matches.size()) {
                     throw new RetryWithoutPreparedSplits("Hive scan inputs changed during planning");
                 }
-                hiveMatches.put(scan, matches.removeFirst());
+                hiveMatches.put(scan, matches.get(matchIndex));
             } else if (node instanceof FileQueryScanNode) {
-                throw new RetryWithoutPreparedSplits("external scan type changed during planning");
+                throw new AnalysisException("External file scan does not support lock-free split preparation");
             }
         }
-        if (preparedExternalSplits.hive.keySet().stream().anyMatch(request -> !request.isCurrent())) {
+        if (hiveUses.keySet().stream().anyMatch(request -> !request.isCurrent())) {
             throw new RetryWithoutPreparedSplits("Hive metadata changed before attaching prepared splits");
         }
-        // Dispose of batches eliminated by the final optimizer before attaching any of the remaining batches.
-        preparedExternalSplits.hive.values().forEach(queue -> queue.forEach(HiveScanNode.PreparedSplits::close));
+        splitPlanningDeadline.check();
+        // Hive batches are single-consumer. Transfer them only once every final scan is validated.
+        hiveUses.forEach((request, count) -> preparedExternalSplits.hive.get(request).subList(0, count).clear());
+        preparedExternalSplits.attached.putAll(hiveMatches);
         paimonMatches.forEach(PaimonScanNode::usePreparedSplits);
         hiveMatches.forEach(HiveScanNode::usePreparedSplits);
-        preparedExternalSplits.attached.addAll(hiveMatches.keySet());
         preparedExternalSplits.appliedScans = paimonMatches.size() + hiveMatches.size();
     }
 

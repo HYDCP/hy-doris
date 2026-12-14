@@ -183,6 +183,8 @@ public class ConnectContext {
     protected volatile ConnectScheduler connectScheduler;
     // Executor
     protected volatile StmtExecutor executor;
+    private final Object forwardedCancellationLock = new Object();
+    private Status pendingForwardedCancellation;
     // Command this connection is processing.
     protected volatile MysqlCommand command;
     // Timestamp in millisecond last command starts at
@@ -858,7 +860,13 @@ public class ConnectContext {
     }
 
     public void setExecutor(StmtExecutor executor) {
-        this.executor = executor;
+        synchronized (forwardedCancellationLock) {
+            if (executor != null && pendingForwardedCancellation != null) {
+                executor.recordPlanningCancellation(pendingForwardedCancellation);
+                pendingForwardedCancellation = null;
+            }
+            this.executor = executor;
+        }
     }
 
     public StmtExecutor getExecutor() {
@@ -1072,6 +1080,21 @@ public class ConnectContext {
         if (executorRef != null) {
             executorRef.cancel(cancelReason);
         }
+    }
+
+    /** A forwarding cancellation may arrive after proxy registration but before executor construction. */
+    public void cancelForwardedQuery(Status reason) {
+        StmtExecutor executorRef;
+        synchronized (forwardedCancellationLock) {
+            executorRef = executor;
+            if (executorRef == null) {
+                if (pendingForwardedCancellation == null) {
+                    pendingForwardedCancellation = new Status(reason);
+                }
+                return;
+            }
+        }
+        executorRef.cancel(reason);
     }
 
     // Published independently of StatementContext's monitor, which is held during table-lock acquisition.

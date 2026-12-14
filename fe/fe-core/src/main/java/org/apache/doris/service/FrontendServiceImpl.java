@@ -1223,7 +1223,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             TUniqueId queryId = params.getQueryId();
             ConnectContext ctx = proxyQueryIdToConnCtx.get(queryId);
             if (ctx != null) {
-                ctx.cancelQuery(new Status(TStatusCode.CANCELLED, "cancel query by forward request."));
+                boolean timedOut = params.isSetPlanningCancelStatus()
+                        && params.getPlanningCancelStatus() == TStatusCode.TIMEOUT;
+                ctx.cancelForwardedQuery(new Status(timedOut ? TStatusCode.TIMEOUT : TStatusCode.CANCELLED,
+                        timedOut ? "query timed out on forwarding FE" : "cancel query by forward request."));
             }
             final TMasterOpResult result = new TMasterOpResult();
             result.setStatusCode(0);
@@ -1253,20 +1256,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             throw new TException("unknown ConnectType: " + context.getConnectType());
         }
-        Runnable clearCallback = () -> {};
         if (params.isSetQueryId()) {
             proxyQueryIdToConnCtx.put(params.getQueryId(), context);
-            clearCallback = () -> proxyQueryIdToConnCtx.remove(params.getQueryId());
         }
-        TMasterOpResult result = processor.proxyExecute(params);
-        if (QueryState.MysqlStateType.ERR.name().equalsIgnoreCase(result.getStatus())) {
-            context.getState().setError(result.getStatus());
-        } else {
-            context.getState().setOk();
+        try {
+            TMasterOpResult result = processor.proxyExecute(params);
+            if (QueryState.MysqlStateType.ERR.name().equalsIgnoreCase(result.getStatus())) {
+                context.getState().setError(result.getStatus());
+            } else {
+                context.getState().setOk();
+            }
+            return result;
+        } finally {
+            ConnectContext.remove();
+            if (params.isSetQueryId()) {
+                proxyQueryIdToConnCtx.remove(params.getQueryId(), context);
+            }
         }
-        ConnectContext.remove();
-        clearCallback.run();
-        return result;
     }
 
     private List<String> getTableNames(String dbName, List<Long> tableIds) throws UserException {

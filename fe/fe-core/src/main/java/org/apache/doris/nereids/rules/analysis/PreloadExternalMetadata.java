@@ -17,14 +17,22 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.PlanningDiagnostics;
 import org.apache.doris.common.profile.PlanningDiagnostics.Phase;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.ExternalSplitPreparation;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -101,14 +109,22 @@ public class PreloadExternalMetadata {
         // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
-        if (preloadLatestSnapshot) {
-            statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
-        }
-        if (preloadSchema) {
-            table.getBaseSchema();
-        }
-        if (preloadPartition) {
-            table.initSelectedPartitions(statementContext.getSnapshot(table));
+        ConnectContext context = statementContext.getConnectContext();
+        ExternalScanSplitOutsideLockMode mode = context.getSessionVariable().getExternalScanSplitOutsideLockMode();
+        PlanningDeadline deadline = PlanningDeadline.forContext(context);
+        if (preloadLatestSnapshot && table instanceof PaimonExternalTable && deadline.isActive()
+                && mode.includesPaimon()) {
+            preloadPaimon(statementContext, (PaimonExternalTable) table, deadline);
+        } else {
+            if (preloadLatestSnapshot) {
+                statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
+            }
+            if (preloadSchema) {
+                table.getBaseSchema();
+            }
+            if (preloadPartition) {
+                table.initSelectedPartitions(statementContext.getSnapshot(table));
+            }
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
@@ -119,6 +135,22 @@ public class PreloadExternalMetadata {
                     preloadInfo.hasNonLatestRelation(), TimeUtils.getElapsedTimeMs(preloadStartTime));
         }
         return preloadLatestSnapshot || preloadSchema || preloadPartition;
+    }
+
+    private void preloadPaimon(StatementContext statementContext, PaimonExternalTable table,
+            PlanningDeadline deadline) {
+        Optional<MvccSnapshot> existing = statementContext.getSnapshot(table);
+        try {
+            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> {
+                MvccSnapshot pinned = existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()));
+                table.preloadSnapshotMetadata(pinned);
+                return pinned;
+            });
+            // A cancelled worker can finish warming shared caches but cannot change the statement's snapshot.
+            statementContext.setSnapshot(new MvccTableInfo(table), snapshot);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
     }
 
     private String getPreloadQueryIdentifier(StatementContext statementContext) {

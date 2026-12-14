@@ -20,8 +20,10 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Status;
 import org.apache.doris.thrift.TGroupCommitInfo;
 import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import org.apache.logging.log4j.LogManager;
@@ -56,34 +58,36 @@ public class MasterOpExecutor extends FEOpExecutor {
     @Override
     public void execute() throws Exception {
         super.execute();
-        waitOnReplaying();
+        waitOnReplaying(result);
     }
 
     @Override
-    public void cancel() throws Exception {
-        super.cancel();
-        waitOnReplaying();
+    public void cancel(Status reason) throws Exception {
+        TMasterOpResult cancelResult = forwardCancellation(reason);
+        if (cancelResult != null) {
+            waitOnReplaying(cancelResult);
+        }
     }
 
-    private void waitOnReplaying() throws DdlException {
-        LOG.info("forwarding to master get result max journal id: {}", result.maxJournalId);
-        ctx.getEnv().getJournalObservable().waitOn(result.maxJournalId, journalWaitTimeoutMs);
+    private void waitOnReplaying(TMasterOpResult forwardResult) throws DdlException {
+        LOG.info("forwarding to master get result max journal id: {}", forwardResult.maxJournalId);
+        ctx.getEnv().getJournalObservable().waitOn(forwardResult.maxJournalId, journalWaitTimeoutMs);
     }
 
     public void syncJournal() throws Exception {
         result = forward(buildSyncJournalParams());
-        waitOnReplaying();
+        waitOnReplaying(result);
     }
 
     public long getGroupCommitLoadBeId(long tableId, String cluster) throws Exception {
         result = forward(buildGetGroupCommitLoadBeIdParmas(tableId, cluster));
-        waitOnReplaying();
+        waitOnReplaying(result);
         return result.groupCommitLoadBeId;
     }
 
     public void updateLoadData(long tableId, long receiveData) throws Exception {
         result = forward(buildUpdateLoadDataParams(tableId, receiveData));
-        waitOnReplaying();
+        waitOnReplaying(result);
     }
 
     private TMasterOpRequest buildSyncJournalParams() {

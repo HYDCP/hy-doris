@@ -32,6 +32,7 @@ import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeProcessorImpl.QueryInfo;
 import org.apache.doris.qe.StmtExecutor;
@@ -127,6 +128,16 @@ public abstract class AbstractInsertExecutor {
      */
     protected abstract void onFail(Throwable t);
 
+    final void abortBeforeExecution(Throwable failure) {
+        if (txnId != INVALID_TXN_ID) {
+            try {
+                onFail(failure);
+            } catch (Throwable abortFailure) {
+                failure.addSuppressed(abortFailure);
+            }
+        }
+    }
+
     /**
      * Do something after exec
      */
@@ -143,6 +154,7 @@ public abstract class AbstractInsertExecutor {
         QueryInfo queryInfo = new QueryInfo(ConnectContext.get(), executor.getOriginStmtInString(), coordinator);
         QeProcessorImpl.INSTANCE.registerQuery(ctx.queryId(), queryInfo);
         executor.updateProfile(false);
+        PlanningDeadline.forContext(ctx).check();
         coordinator.exec();
         int execTimeout = ctx.getExecTimeout();
         if (LOG.isDebugEnabled()) {
@@ -203,6 +215,11 @@ public abstract class AbstractInsertExecutor {
             checkStrictModeAndFilterRatio();
             onComplete();
         } catch (Throwable t) {
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(t);
+            if (terminal != null) {
+                abortBeforeExecution(terminal);
+                throw terminal;
+            }
             onFail(t);
             // retry insert into from select when meet "need re-plan error" or no scan node in cloud
             if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(t.getMessage())) {

@@ -322,6 +322,13 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     }
 
+    /** Warm the caches for an explicitly captured snapshot without consulting the query thread. */
+    public void preloadSnapshotMetadata(MvccSnapshot snapshot) {
+        Optional<MvccSnapshot> pinned = Optional.of(snapshot);
+        getPaimonSchemaCacheValue(pinned);
+        initSelectedPartitions(pinned);
+    }
+
     private PaimonSchemaCacheValue getPaimonSchemaCacheValue(Optional<MvccSnapshot> snapshot) {
         PaimonSnapshotCacheValue snapshotCacheValue = getOrFetchSnapshotCacheValue(snapshot);
         return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()

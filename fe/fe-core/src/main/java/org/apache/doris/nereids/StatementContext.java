@@ -57,6 +57,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
@@ -748,7 +749,12 @@ public class StatementContext implements Closeable {
     /**
      * lock all table collect by TableCollector
      */
-    public synchronized void lock() {
+    public void lock() {
+        lock(null);
+    }
+
+    /** Lock collected tables within the statement planning deadline. */
+    public synchronized void lock(PlanningDeadline deadline) {
         if (!needLockTables
                 || (tables.isEmpty() && mtmvRelatedTables.isEmpty() && insertTargetTables.isEmpty())
                 || !plannerResources.isEmpty()) {
@@ -760,31 +766,42 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
-        while (!tableIfs.isEmpty()) {
-            TableIf tableIf = tableIfs.poll();
-            if (!tableIf.needReadLockWhenPlan()) {
-                continue;
+        try {
+            while (!tableIfs.isEmpty()) {
+                TableIf tableIf = tableIfs.poll();
+                if (!tableIf.needReadLockWhenPlan()) {
+                    continue;
+                }
+                String fullTableName = tableIf.getNameWithFullQualifiers();
+                PlanningDiagnostics.operation(connectContext, "read_lock_wait", fullTableName,
+                        TimeUnit.MINUTES.toMillis(1), () -> {
+                            boolean acquired = deadline == null ? tableIf.tryReadLock(1, TimeUnit.MINUTES)
+                                    : deadline.tryReadLock(tableIf, 1, TimeUnit.MINUTES);
+                            if (!acquired) {
+                                throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
+                            }
+                            return null;
+                        });
+                PlanningDiagnostics diagnostics = PlanningDiagnostics.current(connectContext);
+                PlanningDiagnostics.LockHold hold =
+                        diagnostics == null ? null : diagnostics.acquiredLock(fullTableName);
+                String resourceName = "tableReadLock(" + fullTableName + ")";
+                plannerResources.push(new CloseableResource(
+                        resourceName, Thread.currentThread().getName(),
+                        originStatement == null ? null : originStatement.originStmt, () -> {
+                            tableIf.readUnlock();
+                            if (hold != null) {
+                                hold.close();
+                            }
+                        }));
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            PlanningDiagnostics.operation(connectContext, "read_lock_wait", fullTableName,
-                    TimeUnit.MINUTES.toMillis(1), () -> {
-                        if (!tableIf.tryReadLock(1, TimeUnit.MINUTES)) {
-                            close();
-                            throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
-                        }
-                        return null;
-                    });
-            PlanningDiagnostics diagnostics = PlanningDiagnostics.current(connectContext);
-            PlanningDiagnostics.LockHold hold = diagnostics == null ? null : diagnostics.acquiredLock(fullTableName);
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, () -> {
-                        tableIf.readUnlock();
-                        if (hold != null) {
-                            hold.close();
-                        }
-                    }));
+        } catch (RuntimeException e) {
+            try {
+                close();
+            } catch (RuntimeException releaseFailure) {
+                e.addSuppressed(releaseFailure);
+            }
+            throw e;
         }
     }
 
