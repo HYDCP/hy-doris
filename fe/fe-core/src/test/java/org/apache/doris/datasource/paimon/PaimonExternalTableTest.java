@@ -97,7 +97,7 @@ class PaimonExternalTableTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"42, 123, 42", "-1, 123, 123", "-1, , -1", "-1, 0, -1", "-1, -5, -1"})
+    @CsvSource({"42, 123, 42", "42, , 42", "42, 0, 42", "-1, 123, 123", "-1, , -1", "-1, 0, -1", "-1, -5, -1"})
     void pinRowCountWithoutAnotherSnapshotReadOrScan(long cached, Long totalRecords, long expected) throws Exception {
         DataTable connector = Mockito.mock(DataTable.class);
         PaimonExternalTable table = newTable(connector);
@@ -113,7 +113,8 @@ class PaimonExternalTableTest {
         Mockito.when(metadata.loadSnapshot(Mockito.any(), Mockito.any())).thenCallRealMethod();
         PaimonSchemaCacheValue schema = Mockito.mock(PaimonSchemaCacheValue.class);
         Mockito.when(metadata.getPaimonSchemaCacheValue(table.getOrBuildNameMapping(), 0L)).thenReturn(schema);
-        Mockito.when(rows.getCachedRowCountIfPresent(1L, 2L, 3L)).thenReturn(cached);
+        boolean requireFresh = totalRecords != null && totalRecords > 0;
+        Mockito.when(rows.getCachedRowCountIfPresent(1L, 2L, 3L, requireFresh)).thenReturn(cached);
         try (MockedStatic<Env> currentEnv = Mockito.mockStatic(Env.class);
                 MockedStatic<MvccUtil> currentSnapshot = Mockito.mockStatic(MvccUtil.class)) {
             currentEnv.when(Env::getCurrentEnv).thenReturn(env);
@@ -127,7 +128,7 @@ class PaimonExternalTableTest {
             Mockito.verify(connector).latestSnapshot();
             Mockito.verify(connector, Mockito.never()).newReadBuilder();
             Mockito.verify(connector, Mockito.never()).newScan();
-            Mockito.verify(rows).getCachedRowCountIfPresent(1L, 2L, 3L);
+            Mockito.verify(rows).getCachedRowCountIfPresent(1L, 2L, 3L, requireFresh);
             Mockito.verifyNoMoreInteractions(rows);
         }
     }

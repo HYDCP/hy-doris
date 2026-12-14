@@ -31,6 +31,8 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
+import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -51,8 +53,11 @@ import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.DistributionSpecReplicated;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.OlapInsertExecutor;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
@@ -72,6 +77,7 @@ import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.gson.JsonObject;
 import mockit.Invocation;
 import mockit.Mock;
@@ -109,9 +115,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 class PaimonSplitPlanningTest extends TestWithFeService {
@@ -935,7 +943,7 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     @Test
-    void coldRowCountCacheKeepsJoinReorderingWithoutLoadingStatistics() throws Exception {
+    void coldAndStaleRowCountsUseSnapshotForJoinWithoutLoadingStatistics() throws Exception {
         String db = "paimon_cold_join";
         createMixedQuery(db);
         Options options = new Options();
@@ -954,29 +962,66 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         }
         String sql = "select p.id, d.id, f.id from " + db + "_pa.external_db.data p "
                 + "join dim d on p.id = d.id join fact f on d.id = f.id";
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger loads = new AtomicInteger();
+        ExecutorService executor = MoreExecutors.newDirectExecutorService();
+        ExternalRowCountCache rows = new ExternalRowCountCache(executor, clock::get);
+        new MockUp<ExternalMetaCacheMgr>() {
+            @Mock
+            public ExternalRowCountCache getRowCountCache() {
+                return rows;
+            }
+        };
+        new MockUp<PaimonExternalTable>() {
+            @Mock
+            public long fetchRowCount() {
+                loads.incrementAndGet();
+                return 131072L;
+            }
+        };
         // Exercise the production statistics check normally skipped by FE unit tests.
         boolean internalSchema = FeConstants.enableInternalSchemaDb;
         boolean unitTest = FeConstants.runningUnitTest;
         try {
             FeConstants.enableInternalSchemaDb = true;
             FeConstants.runningUnitTest = false;
-            NereidsPlanner planner = planQuery(sql);
-            Assertions.assertTrue(planner.wasExternalSplitPlanningAdmitted());
-            StatementContext statement = planner.getStatementContext();
-            Assertions.assertFalse(statement.getDisableJoinReorderReason().isPresent(),
-                    () -> statement.getDisableJoinReorderReason().toString());
-            Assertions.assertFalse(connectContext.getSessionVariable().isDisableJoinReorder());
-            TableIf paimon = statement.getTables().values().stream()
-                    .filter(PaimonExternalTable.class::isInstance).findFirst().get();
-            PaimonMvccSnapshot pinned = (PaimonMvccSnapshot) statement.getSnapshot(paimon).get();
-            Assertions.assertEquals(2L, pinned.getPinnedRowCount());
-            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, Env.getCurrentEnv().getExtMetaCacheMgr()
-                    .getRowCountCache().getCachedRowCountIfPresent(paimon.getDatabase().getCatalog().getId(),
-                            paimon.getDatabase().getId(), paimon.getId()));
+            TableIf paimon = assertSnapshotJoinPlan(sql);
+            long catalogId = paimon.getDatabase().getCatalog().getId();
+            long dbId = paimon.getDatabase().getId();
+            Assertions.assertEquals(0, loads.get());
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
+                    rows.getCachedRowCountIfPresent(catalogId, dbId, paimon.getId()));
+
+            // Simulate a larger pre-overwrite estimate. A quiet lookup must neither refresh nor overwrite it.
+            Assertions.assertEquals(131072L, rows.getCachedRowCount(catalogId, dbId, paimon.getId()));
+            clock.set(TimeUnit.MINUTES.toNanos(Config.external_cache_refresh_time_minutes + 1));
+            assertSnapshotJoinPlan(sql);
+            Assertions.assertEquals(131072L, rows.getCachedRowCountIfPresent(catalogId, dbId, paimon.getId()));
+            Assertions.assertEquals(1, loads.get());
         } finally {
             FeConstants.runningUnitTest = unitTest;
             FeConstants.enableInternalSchemaDb = internalSchema;
+            executor.shutdownNow();
         }
+    }
+
+    private TableIf assertSnapshotJoinPlan(String sql) throws UserException {
+        NereidsPlanner planner = planQuery(sql);
+        Assertions.assertTrue(planner.wasExternalSplitPlanningAdmitted());
+        StatementContext statement = planner.getStatementContext();
+        Assertions.assertFalse(statement.getDisableJoinReorderReason().isPresent(),
+                () -> statement.getDisableJoinReorderReason().toString());
+        Assertions.assertFalse(connectContext.getSessionVariable().isDisableJoinReorder());
+        List<PhysicalFileScan> scans = planner.getPhysicalPlan().collectToList(PhysicalFileScan.class::isInstance);
+        Assertions.assertEquals(1, scans.size());
+        PhysicalFileScan scan = scans.get(0);
+        PaimonMvccSnapshot pinned = (PaimonMvccSnapshot) statement.getSnapshot(scan.getTable()).get();
+        Assertions.assertEquals(2L, pinned.getPinnedRowCount());
+        Assertions.assertEquals(2D, scan.getStats().getRowCount());
+        Assertions.assertTrue(planner.getPhysicalPlan().anyMatch(node -> node instanceof PhysicalDistribute
+                && ((PhysicalDistribute<?>) node).getDistributionSpec() instanceof DistributionSpecReplicated
+                && node.child(0) == scan), () -> planner.getPhysicalPlan().treeString());
+        return scan.getTable();
     }
 
     @Test

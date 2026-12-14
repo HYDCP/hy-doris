@@ -396,13 +396,12 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         PaimonSchemaCacheValue schema = cache.getPaimonSchemaCacheValue(
                 getOrBuildNameMapping(), value.getSnapshot().getSchemaId());
         deadline.check();
-        // Pin one estimate for both planner passes without starting or waiting for a full table scan.
-        long rowCount = caches.getRowCountCache()
-                .getCachedRowCountIfPresent(catalog.getId(), getDatabase().getId(), id);
-        if (rowCount == UNKNOWN_ROW_COUNT) {
-            rowCount = value.getSnapshot().getEstimatedRowCount();
-        }
-        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(value, schema, rowCount);
+        // Prefer a fresh cache entry. Keep an older estimate only if the snapshot has no usable count.
+        long snapshotRows = value.getSnapshot().getEstimatedRowCount();
+        long cachedRows = caches.getRowCountCache()
+                .getCachedRowCountIfPresent(catalog.getId(), getDatabase().getId(), id, snapshotRows > 0);
+        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(value, schema,
+                cachedRows == UNKNOWN_ROW_COUNT ? snapshotRows : cachedRows);
         deadline.check();
         initSelectedPartitions(Optional.of(pinned));
         return pinned;

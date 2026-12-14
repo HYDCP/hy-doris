@@ -18,11 +18,12 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.ExternalRowCountCache.CachedRowCount;
 
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.util.concurrent.MoreExecutors;
 import mockit.Mock;
 import mockit.MockUp;
@@ -44,27 +45,40 @@ public class ExternalRowCountCacheTest {
         AtomicInteger loads = new AtomicInteger();
         ExecutorService executor = MoreExecutors.newDirectExecutorService();
         try {
-            ExternalRowCountCache cache = new ExternalRowCountCache(executor);
-            AsyncLoadingCache<ExternalRowCountCache.RowCountKey, Optional<Long>> rows = Caffeine.newBuilder()
-                    .executor(executor).ticker(clock::get)
-                    .refreshAfterWrite(1, TimeUnit.MINUTES).expireAfterAccess(1, TimeUnit.HOURS)
-                    .buildAsync(key -> {
-                        loads.incrementAndGet();
-                        return Optional.of(99L);
-                    });
-            Deencapsulation.setField(cache, "rowCountCache", rows);
+            ExternalRowCountCache cache = new ExternalRowCountCache(executor, clock::get);
+            new MockUp<ExternalRowCountCache.RowCountCacheLoader>() {
+                @Mock
+                protected Optional<Long> doLoad(ExternalRowCountCache.RowCountKey key) {
+                    loads.incrementAndGet();
+                    return Optional.of(99L);
+                }
+            };
+            AsyncLoadingCache<ExternalRowCountCache.RowCountKey, CachedRowCount> rows =
+                    Deencapsulation.getField(cache, "rowCountCache");
             ExternalRowCountCache.RowCountKey key = new ExternalRowCountCache.RowCountKey(1, 2, 3);
-            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
-            CompletableFuture<Optional<Long>> pending = new CompletableFuture<>();
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            CompletableFuture<CachedRowCount> pending = new CompletableFuture<>();
             rows.put(key, pending);
-            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
-            pending.complete(Optional.of(42L));
-            clock.set(TimeUnit.MINUTES.toNanos(2));
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            pending.complete(new CachedRowCount(42L, clock.get()));
+
+            clock.set(TimeUnit.MINUTES.toNanos(Config.external_cache_refresh_time_minutes) - 1);
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            clock.incrementAndGet();
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3, false));
+            clock.incrementAndGet();
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
             Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3));
             Assertions.assertEquals(0, loads.get());
-            clock.set(TimeUnit.HOURS.toNanos(2));
+
+            // Ordinary lookups can still refresh the entry. The refreshed count starts its own interval.
+            cache.getCachedRowCount(1, 2, 3);
+            Assertions.assertEquals(1, loads.get());
+            Assertions.assertEquals(99L, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(Config.external_cache_expire_time_seconds_after_access) + 1);
             Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
-            Assertions.assertEquals(0, loads.get());
+            Assertions.assertEquals(1, loads.get());
         } finally {
             executor.shutdownNow();
         }
