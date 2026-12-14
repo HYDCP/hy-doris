@@ -3451,6 +3451,13 @@ public class InternalCatalog implements CatalogIf<Database> {
                     throw e;
                 }
                 if (result != CtasRollbackResult.DROPPED) {
+                    // Initial partition creation can fail before periodic scheduling is registered.
+                    // Requeue only the surviving target. The scheduler rechecks its ID and properties.
+                    if (getDbNullable(db.getId()) == db && db.getTableNullable(tableId) == olapTable
+                            && DynamicPartitionUtil.isDynamicPartitionTable(olapTable)) {
+                        Env.getCurrentEnv().getDynamicPartitionScheduler().registerDynamicPartitionTable(
+                                db.getId(), tableId);
+                    }
                     throw new DdlException(e.getDetailMessage() + ". CTAS cleanup " + result
                             + ". Check target dbId=" + db.getId() + ", tableId=" + tableId + " before retrying", e);
                 }

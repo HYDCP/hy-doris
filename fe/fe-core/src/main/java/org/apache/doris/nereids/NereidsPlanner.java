@@ -50,6 +50,7 @@ import org.apache.doris.datasource.paimon.source.PaimonScanNode;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.PreparedSplits;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode.SplitRequest;
 import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
@@ -552,7 +553,11 @@ public class NereidsPlanner extends Planner {
         boolean enabled = candidate && isPaimonPlanningEnabled(session);
         boolean restCatalog = enabled && statementContext.getExternalTablePreloadInfos().stream()
                 .anyMatch(info -> isPaimonRest(info.getTable().getCatalog()));
-        boolean admitted = enabled && !restCatalog && canPrepareExternalSplits();
+        // A cold MV plan uses its own context without the pinned snapshot. A later SET_VAR can
+        // enable external MV rewriting, so exclude its candidates before taking OLAP locks.
+        boolean externalMv = enabled && statementContext.getCandidateMTMVs().stream()
+                .anyMatch(MTMVUtil::mtmvContainsExternalTable);
+        boolean admitted = enabled && !restCatalog && !externalMv && canPrepareExternalSplits();
         if (admitted) {
             statementContext.pinStatementTime(Instant.now());
             statementContext.getConnectContext().getExecutor().startPaimonPlanning();
@@ -573,6 +578,8 @@ public class NereidsPlanner extends Planner {
         } else if (prepareExternalSplits && (candidate || mode != ExternalScanSplitOutsideLockMode.OFF)) {
             if (mode == ExternalScanSplitOutsideLockMode.OFF) {
                 recordSplitPlanning("disabled", "");
+            } else if (externalMv) {
+                recordSplitPlanning("skipped", "external materialized view candidate");
             } else {
                 recordSplitPlanning("skipped", restCatalog
                         ? "Paimon REST credentials may require refresh" : "statement or scan not eligible");
@@ -837,12 +844,16 @@ public class NereidsPlanner extends Planner {
             }
             if (!(current instanceof PaimonExternalTable)
                     || !((PaimonExternalTable) original).sameSplitBinding((PaimonExternalTable) current)) {
-                throw new AnalysisException("Paimon table changed during split preparation. Retry the statement: "
-                        + String.join(".", entry.getKey()));
+                throw paimonBindingChanged(entry.getKey());
             }
             // BindRelation and SplitRequest must use the same object as the pinned statement snapshot.
             actual.put(entry.getKey(), original);
         }
+    }
+
+    static AnalysisException paimonBindingChanged(List<String> name) {
+        return new AnalysisException("Paimon table changed during split preparation. Retry the statement: "
+                + String.join(".", name));
     }
 
     private static boolean sameSplitBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {

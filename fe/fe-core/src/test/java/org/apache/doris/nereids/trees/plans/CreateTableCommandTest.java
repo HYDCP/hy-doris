@@ -39,6 +39,7 @@ import org.apache.doris.clone.DynamicPartitionScheduler;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.InternalCatalog.CtasRollbackResult;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -59,7 +60,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.Collections;
@@ -67,6 +68,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class CreateTableCommandTest extends TestWithFeService {
     @Override
@@ -183,10 +185,12 @@ public class CreateTableCommandTest extends TestWithFeService {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testDynamicCtasFailureAfterRegistration(boolean published) throws Exception {
+    @EnumSource(value = CtasRollbackResult.class, names = {"DROPPED", "SKIPPED_CHANGED", "SKIPPED_BUSY"})
+    public void testDynamicCtasFailureAfterRegistration(CtasRollbackResult expected) throws Exception {
         Database db = Env.getCurrentInternalCatalog().getDbNullable("test");
-        String name = published ? "ctas_init_failed_written" : "ctas_init_failed_empty";
+        DynamicPartitionScheduler scheduler = Env.getCurrentEnv().getDynamicPartitionScheduler();
+        String name = "ctas_init_failed_" + expected.name();
+        AtomicReference<OlapTable> created = new AtomicReference<>();
         String injected = "injected initial partition failure";
         AtomicLong tabletId = new AtomicLong();
         new MockUp<DynamicPartitionScheduler>() {
@@ -204,26 +208,42 @@ public class CreateTableCommandTest extends TestWithFeService {
                     Partition partition = table.getPartition("p_old");
                     tabletId.set(partition.getBaseIndex().getTabletIdsInOrder().get(0));
                     Assertions.assertNotNull(Env.getCurrentInvertedIndex().getTabletMeta(tabletId.get()));
-                    if (published) {
+                    if (expected == CtasRollbackResult.SKIPPED_CHANGED) {
                         partition.setNextVersion(partition.getNextVersion() + 1);
                         partition.updateVisibleVersion(partition.getCommittedVersion());
                     }
                 } finally {
                     table.writeUnlock();
                 }
+                if (expected == CtasRollbackResult.SKIPPED_BUSY) {
+                    table.readLock();
+                }
+                created.set(table);
                 throw new DdlException(injected);
             }
         };
-        DdlException failure = Assertions.assertThrows(DdlException.class,
-                () -> createTargetWithExpiredPartition(name));
+        DdlException failure;
+        try {
+            failure = Assertions.assertThrows(DdlException.class, () -> createTargetWithExpiredPartition(name));
+        } finally {
+            if (expected == CtasRollbackResult.SKIPPED_BUSY && created.get() != null) {
+                created.get().readUnlock();
+            }
+        }
         Assertions.assertTrue(failure.getMessage().contains(injected), failure.getMessage());
         TabletMeta meta = Env.getCurrentInvertedIndex().getTabletMeta(tabletId.get());
-        if (published) {
-            Assertions.assertTrue(failure.getMessage().contains("SKIPPED_CHANGED"), failure.getMessage());
+        OlapTable table = created.get();
+        if (expected != CtasRollbackResult.DROPPED) {
+            Assertions.assertTrue(failure.getMessage().contains(expected.name()), failure.getMessage());
             Assertions.assertNotNull(meta);
-            Assertions.assertNotNull(db.getTableNullable(name));
-            Assertions.assertEquals(meta.getTableId(), db.getTableNullable(name).getId());
+            Assertions.assertSame(table, db.getTableNullable(name));
+            Assertions.assertEquals(meta.getTableId(), table.getId());
+            Assertions.assertTrue(scheduler.containsDynamicPartitionTable(db.getId(), table.getId()));
+            scheduler.executeDynamicPartition(Collections.singletonList(Pair.of(db.getId(), table.getId())), false);
+            Assertions.assertNull(table.getPartition("p_old"));
+            Assertions.assertEquals(2, table.getPartitionNum());
         } else {
+            Assertions.assertFalse(scheduler.containsDynamicPartitionTable(db.getId(), table.getId()));
             Assertions.assertNull(db.getTableNullable(name));
             Assertions.assertNull(meta);
             Assertions.assertNotNull(createTargetWithExpiredPartition(name));

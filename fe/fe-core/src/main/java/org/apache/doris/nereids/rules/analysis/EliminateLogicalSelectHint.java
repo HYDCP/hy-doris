@@ -27,6 +27,7 @@ import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.hint.LeadingHint;
 import org.apache.doris.nereids.hint.OrderedHint;
 import org.apache.doris.nereids.hint.UseCboRuleHint;
+import org.apache.doris.nereids.processor.pre.PullUpSubqueryAliasToCTE;
 import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintLeading;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
@@ -38,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
@@ -105,7 +107,7 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
     /** Apply only planning controls before acquiring locks, without replaying them on each pass. */
     public static void applySplitPlanningHints(Plan plan, StatementContext context) {
         List<SelectHintSetVar> hints = new ArrayList<>();
-        collectPlanningHints(plan, hints);
+        collectPlanningHints(plan, hints, true);
         if (hints.isEmpty()) {
             return;
         }
@@ -130,21 +132,32 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         }
     }
 
-    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints) {
+    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints, boolean canPullUp) {
         // Match Analyzer order when different query blocks set the same variable. AnalyzeCTE
         // runs first, then this block's hints top-down, then BindExpression visits subqueries bottom-up.
         List<SelectHintSetVar> direct = new ArrayList<>();
         List<Plan> subqueries = new ArrayList<>();
-        collectPlanningHints(plan, hints, direct, subqueries);
+        collectPlanningHints(plan, hints, direct, subqueries, canPullUp);
         hints.addAll(direct);
-        subqueries.forEach(query -> collectPlanningHints(query, hints));
+        subqueries.forEach(query -> collectPlanningHints(query, hints, false));
     }
 
     private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints,
-            List<SelectHintSetVar> direct, List<Plan> subqueries) {
+            List<SelectHintSetVar> direct, List<Plan> subqueries, boolean canPullUp) {
         if (plan instanceof LogicalCTE) {
-            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
-            collectPlanningHints(plan.child(0), hints);
+            ((LogicalCTE<?>) plan).getAliasQueries()
+                    .forEach(alias -> collectPlanningHints(alias.child(), hints, false));
+            collectPlanningHints(plan.child(0), hints, canPullUp);
+            return;
+        }
+        // INSERT target locking and forwarding see the raw tree. Preprocessing lifts a LEADING
+        // derived table into a CTE, but never descends through an alias or into an expression subquery.
+        if (canPullUp && plan instanceof LogicalSubQueryAlias) {
+            if (PullUpSubqueryAliasToCTE.shouldPullUp((LogicalSubQueryAlias<?>) plan)) {
+                collectPlanningHints(plan.child(0), hints, false);
+            } else {
+                collectPlanningHints(plan.child(0), hints, direct, subqueries, false);
+            }
             return;
         }
         if (plan instanceof LogicalSelectHint) {
@@ -155,7 +168,7 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
                             .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
                     .forEach(direct::add);
         }
-        plan.children().forEach(child -> collectPlanningHints(child, hints, direct, subqueries));
+        plan.children().forEach(child -> collectPlanningHints(child, hints, direct, subqueries, canPullUp));
         // Filter subqueries are already reached through their expressions.
         plan.getExpressions().forEach(expr -> expr.foreach(node -> {
             if (node instanceof SubqueryExpr) {

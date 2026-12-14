@@ -3985,6 +3985,12 @@ public class SessionVariable implements Serializable, Writable {
         if (connectContext == null) {
             return false;
         }
+        // Binding the parsed statement for forwarded queries must not change their planner.
+        // The distributed planner expects file ranges even when a batch scan supplies only a split source.
+        StmtExecutor executor = connectContext.getExecutor();
+        if (executor != null && executor.isProxy()) {
+            return false;
+        }
         StatementContext statementContext = connectContext.getStatementContext();
         if (statementContext == null) {
             return false;

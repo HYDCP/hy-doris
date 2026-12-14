@@ -27,16 +27,23 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.constraint.TableIdentifier;
+import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.FormatOptions;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.PlanningDiagnostics;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalSplitPreparation;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -574,7 +581,42 @@ public class StatementContext implements Closeable {
         }
         return tables.computeIfAbsent(tableQualifier, k -> PlanningDiagnostics.operation(connectContext,
                 "resolve_table", () -> String.join(".", k), -1,
-                () -> RelationUtil.getTable(k, connectContext.getEnv())));
+                () -> resolveTable(k)));
+    }
+
+    private TableIf resolveTable(List<String> name) {
+        PlanningDeadline deadline = PlanningDeadline.forContext(connectContext);
+        if (!deadline.isActive() || InternalCatalog.INTERNAL_CATALOG_NAME.equals(name.get(0))) {
+            return RelationUtil.getTable(name, connectContext.getEnv());
+        }
+        // Only ordinary Paimon tables are admitted. Recollecting after REFRESH must not initialize
+        // a new catalog/database or list tables synchronously on the planning thread.
+        deadline.check();
+        CatalogIf<?> catalog = connectContext.getCatalog(name.get(0));
+        if (!(catalog instanceof PaimonExternalCatalog) || !((PaimonExternalCatalog) catalog).isInitialized()) {
+            throw NereidsPlanner.paimonBindingChanged(name);
+        }
+        String dbName = ClusterNamespace.getNameFromFullName(name.get(1));
+        String tableName = name.get(2);
+        ExternalDatabase<?> db = ((PaimonExternalCatalog) catalog).getDbForReplay(dbName).orElse(null);
+        if (db != null) {
+            if (!db.isInitialized()) {
+                throw NereidsPlanner.paimonBindingChanged(name);
+            }
+            TableIf cached = db.getTableForReplay(tableName).orElse(null);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        // A small MetaCache may evict a database or table within one SQL. Bound the reload and let
+        // verifySplitBindings check the reloaded identity before reusing the original snapshot.
+        try {
+            return ExternalSplitPreparation.run(deadline, () -> catalog
+                    .getDbOrException(dbName, missing -> NereidsPlanner.paimonBindingChanged(name))
+                    .getTableOrException(tableName, missing -> NereidsPlanner.paimonBindingChanged(name)));
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
     }
 
     /**
