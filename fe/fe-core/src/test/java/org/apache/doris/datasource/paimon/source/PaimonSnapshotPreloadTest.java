@@ -67,11 +67,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -79,6 +83,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 public class PaimonSnapshotPreloadTest {
     @TempDir
@@ -90,11 +95,15 @@ public class PaimonSnapshotPreloadTest {
         private final List<String> opened = new CopyOnWriteArrayList<>();
         private final List<String> checked = new CopyOnWriteArrayList<>();
         private RuntimeException snapshotFailure;
+        private boolean interruptOnFailure;
 
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
             opened.add(path.getName());
             if (snapshotFailure != null && path.getName().equals("snapshot-1")) {
+                if (interruptOnFailure) {
+                    Thread.currentThread().interrupt();
+                }
                 throw snapshotFailure;
             }
             return super.newInputStream(path);
@@ -267,15 +276,49 @@ public class PaimonSnapshotPreloadTest {
         Assertions.assertFalse(scanNode(next, external, 1).getPaimonSplitFromAPI().isEmpty());
     }
 
-    @Test
-    public void testCancellationAndTimeoutAreNotDeferred() throws Exception {
+    private static Stream<RuntimeException> immediateFailures() {
+        CancellationException cancelled = new CancellationException("cancelled");
+        cancelled.initCause(new IOException("transport closed"));
+        return Stream.of(
+                new CancellationException(),
+                new RuntimeException(new TimeoutException()),
+                new RuntimeException(new InterruptedException()),
+                cancelled,
+                new RuntimeException(cancelled),
+                new UncheckedIOException(new IOException("read cancelled", cancelled)),
+                new RuntimeException(new TimeoutException().initCause(new IOException())),
+                new RuntimeException(new InterruptedException().initCause(new IOException())),
+                new UncheckedIOException(new InterruptedIOException()),
+                new UncheckedIOException(new SocketTimeoutException()),
+                new UncheckedIOException(new ClosedByInterruptException()),
+                new IllegalStateException("unexpected snapshot manager error"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("immediateFailures")
+    public void testPreloadPropagatesImmediateFailures(RuntimeException failure) throws Exception {
         PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
         PaimonExternalTable external = mockTable(original);
-        for (RuntimeException failure : Arrays.asList(new CancellationException(),
-                new RuntimeException(new TimeoutException()), new RuntimeException(new InterruptedException()))) {
-            io.snapshotFailure = failure;
-            Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class,
+        SessionVariable variables = new SessionVariable();
+        variables.setEnablePreloadExternalMetadata(true);
+        variables.setEnablePaimonSnapshotPreload(true);
+        io.snapshotFailure = failure;
+        Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class,
+                () -> preload(variables, external)));
+    }
+
+    @Test
+    public void testInterruptedReadPreservesInterruptStatus() throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTable(original);
+        io.snapshotFailure = new UncheckedIOException(new IOException("snapshot read failed"));
+        io.interruptOnFailure = true;
+        try {
+            Assertions.assertSame(io.snapshotFailure, Assertions.assertThrows(UncheckedIOException.class,
                     () -> original.validateForScan(external)));
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
         }
     }
 

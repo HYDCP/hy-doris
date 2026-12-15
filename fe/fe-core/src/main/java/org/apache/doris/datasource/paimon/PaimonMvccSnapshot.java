@@ -20,7 +20,7 @@ package org.apache.doris.datasource.paimon;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 
-import com.google.common.base.Throwables;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -29,27 +29,30 @@ import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.SnapshotManager;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 public class PaimonMvccSnapshot implements MvccSnapshot {
     private final PaimonSnapshotCacheValue snapshotCacheValue;
     // The validation is statement-local. Never put it in the shared snapshot cache.
     private final PaimonExternalTable owner;
-    private final Snapshot validated;
-    private final RuntimeException validationFailure;
+    // Validation runs eagerly before locking. The supplier only returns the result or reports its failure.
+    private final Supplier<Snapshot> validationResult;
 
     public PaimonMvccSnapshot(PaimonSnapshotCacheValue snapshotCacheValue) {
-        this(snapshotCacheValue, null, null, null);
+        this(snapshotCacheValue, null, null);
     }
 
-    private PaimonMvccSnapshot(PaimonSnapshotCacheValue value, PaimonExternalTable owner, Snapshot validated,
-            RuntimeException validationFailure) {
+    private PaimonMvccSnapshot(PaimonSnapshotCacheValue value, PaimonExternalTable owner,
+            Supplier<Snapshot> validationResult) {
         this.snapshotCacheValue = value;
         this.owner = owner;
-        this.validated = validated;
-        this.validationFailure = validationFailure;
+        this.validationResult = validationResult;
     }
 
     public PaimonSnapshotCacheValue getSnapshotCacheValue() {
@@ -61,7 +64,7 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
         PaimonSnapshot pinned = snapshotCacheValue.getSnapshot();
         long id = pinned.getSnapshotId();
         Table target = pinned.getTable();
-        if (owner != null || id == PaimonSnapshot.INVALID_SNAPSHOT_ID
+        if (validationResult != null || id == PaimonSnapshot.INVALID_SNAPSHOT_ID
                 || !table.getCatalog().getUseMetaCache().orElse(false)
                 || (target.getClass() != PrimaryKeyFileStoreTable.class
                         && target.getClass() != AppendOnlyFileStoreTable.class)) {
@@ -78,17 +81,35 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
             return this;
         }
         try {
-            return new PaimonMvccSnapshot(snapshotCacheValue, table, validateSnapshot(fileStore, id), null);
+            Snapshot snapshot = validateSnapshot(fileStore, id);
+            return new PaimonMvccSnapshot(snapshotCacheValue, table, () -> snapshot);
         } catch (RuntimeException e) {
-            Throwable cause = Throwables.getRootCause(e);
-            if (Thread.currentThread().isInterrupted() || cause instanceof InterruptedException
-                    || cause instanceof CancellationException || cause instanceof TimeoutException) {
+            if (!canDeferValidationFailure(e)) {
                 throw e;
             }
-            // A plan may stop at analysis or eliminate this scan. Only report the failure if
-            // splits are requested, without retrying the lookup under the table locks.
-            return new PaimonMvccSnapshot(snapshotCacheValue, table, null, e);
+            // An eliminated scan never requests splits. A real scan must not retry under table locks.
+            return new PaimonMvccSnapshot(snapshotCacheValue, table, () -> {
+                throw new AnalysisException(e.getMessage(), e);
+            });
         }
+    }
+
+    private static boolean canDeferValidationFailure(RuntimeException failure) {
+        if (Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        // A cancellation or timeout can itself wrap an I/O failure. Check the entire chain
+        // before deferring a snapshot read error. InterruptedIOException includes socket timeouts.
+        boolean readFailure = false;
+        for (Throwable cause : ExceptionUtils.getThrowableList(failure)) {
+            if (cause instanceof CancellationException || cause instanceof InterruptedException
+                    || cause instanceof TimeoutException || cause instanceof InterruptedIOException
+                    || cause instanceof ClosedByInterruptException) {
+                return false;
+            }
+            readFailure |= cause instanceof IOException;
+        }
+        return failure instanceof AnalysisException || readFailure;
     }
 
     private static Snapshot validateSnapshot(FileStoreTable target, long id) {
@@ -109,12 +130,12 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
     }
 
     public Snapshot getValidatedSnapshot(PaimonExternalTable table, Table target) {
-        if (owner != null && (owner != table || snapshotCacheValue.getSnapshot().getTable() != target)) {
+        if (validationResult == null) {
+            return null;
+        }
+        if (owner != table || snapshotCacheValue.getSnapshot().getTable() != target) {
             throw new AnalysisException("Paimon table changed after snapshot validation: " + target.name());
         }
-        if (validationFailure != null) {
-            throw new AnalysisException(validationFailure.getMessage(), validationFailure);
-        }
-        return validated;
+        return validationResult.get();
     }
 }
