@@ -259,6 +259,35 @@ public class DatabaseTransactionMgrTest {
     }
 
     @Test
+    public void testCtasRollbackAfterFirstSubTransactionAbort() throws UserException {
+        DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        long target = CatalogTestUtil.testTableId2;
+        long unrelated = CatalogTestUtil.testTableId1;
+        TransactionState state = beginTransactionWithSubTxn(CatalogTestUtil.testTxnLabel5,
+                Lists.newArrayList(unrelated)).first;
+        state.removeTableId(unrelated, true);
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+
+        String json = GsonUtils.GSON.toJson(state);
+        Assert.assertFalse(json.contains("firstSubTransactionAborted"));
+        TransactionState restored = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        Assert.assertFalse(restored.tryConfirmTableExcluded(target));
+
+        // Reusing the parent for another INSERT must protect its target until that statement aborts.
+        state.addTableId(target);
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+        state.removeTableId(target);
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+
+        // Replacing the list loses its provenance. Aborting a later INSERT cannot recover it.
+        state.setTableIdList(new ArrayList<>());
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+        state.addTableId(unrelated);
+        state.removeTableId(unrelated);
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+    }
+
+    @Test
     public void testCtasRollbackAfterTransactionReplay() throws UserException {
         DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
         TransactionState state = mgr.getTransactionState(LabelToTxnId.get(CatalogTestUtil.testTxnLabel2));

@@ -91,6 +91,8 @@ import org.apache.doris.thrift.TNullableStringLiteral;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.utframe.TestWithFeService;
 import org.apache.doris.utframe.UtFrameUtils;
 
@@ -296,7 +298,7 @@ class PaimonSplitPlanningTest extends TestWithFeService {
         connectContext.setExecutor(executor);
         boolean unitTest = FeConstants.runningUnitTest;
         try {
-            // CTAS skips the INSERT in unit-test mode. Tests stop before opening a real transaction.
+            // CTAS skips the INSERT in unit-test mode.
             FeConstants.runningUnitTest = false;
             if (allowReplan) {
                 executor.queryRetry(connectContext.queryId());
@@ -731,6 +733,56 @@ class PaimonSplitPlanningTest extends TestWithFeService {
             }
         };
         return began;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"OFF", "PAIMON"})
+    void failedFirstSubTransactionDoesNotBlockUnrelatedCtasCleanup(String mode) throws Exception {
+        String db = "paimon_ctas_subtxn_" + mode;
+        String mixedQuery = createMixedQuery(db) + "42";
+        Database database = Env.getCurrentInternalCatalog().getDbNullable(db);
+        OlapTable fact = (OlapTable) database.getTableNullable("fact");
+        setVisibleVersion(fact, fact.getPartitions().iterator().next(), 3L);
+        AtomicInteger executions = new AtomicInteger();
+        new MockUp<Coordinator>() {
+            @Mock
+            public void exec() {
+                executions.incrementAndGet();
+                ConnectContext.get().getState().setError("injected execution failure");
+                throw new IllegalStateException("injected execution failure");
+            }
+        };
+
+        ConnectContext writer = connectContext;
+        execute("begin", true);
+        try {
+            execute("insert into fact select id from fact", true);
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, writer.getState().getStateType());
+            TransactionState state = Env.getCurrentGlobalTransactionMgr().getTransactionState(
+                    database.getId(), writer.getTxnEntry().getTransactionId());
+            Assertions.assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus());
+            Assertions.assertTrue(state.getTableIdList().isEmpty());
+            Assertions.assertEquals(1, executions.get());
+
+            connectContext = createDefaultCtx();
+            connectContext.setDatabase(db);
+            setVariable("external_scan_split_outside_lock_mode", mode);
+            setVariable("enable_preload_external_metadata", "true");
+            String query = mode.equals("OFF") ? "select id from fact" : mixedQuery;
+            String sql = ctas(db, query).replace("create table ", "create table if not exists ");
+            // Both attempts must reach INSERT. A leftover table would turn the retry into a silent success.
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                StmtExecutor executor = execute(sql, true);
+                String error = connectContext.getState().getErrorMessage();
+                Assertions.assertTrue(error.contains("injected execution failure"), error);
+                Assertions.assertEquals(mode.equals("PAIMON"), executor.getPlanningDeadline().isActive());
+                Assertions.assertEquals(1 + attempt, executions.get());
+                Assertions.assertNull(database.getTableNullable("ct"), error);
+            }
+        } finally {
+            connectContext = writer;
+            execute("rollback", true);
+        }
     }
 
     @ParameterizedTest

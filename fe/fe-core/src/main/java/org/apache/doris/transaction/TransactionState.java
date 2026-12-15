@@ -204,6 +204,8 @@ public class TransactionState implements Writable {
     private List<Long> tableIdList;
     // Subtransactions change table IDs outside the database transaction lock.
     private final ReentrantLock tableIdLock = new ReentrantLock();
+    // Local evidence for CTAS cleanup only. An empty list from a replay or replacement is ambiguous.
+    private transient boolean firstSubTransactionAborted;
     @SerializedName(value = "txnId")
     private long transactionId;
     @SerializedName(value = "label")
@@ -738,6 +740,10 @@ public class TransactionState implements Writable {
     }
 
     public void removeTableId(long tableId) {
+        removeTableId(tableId, false);
+    }
+
+    void removeTableId(long tableId, boolean firstSubTransaction) {
         tableIdLock.lock();
         try {
             int last = tableIdList.size() - 1;
@@ -745,6 +751,9 @@ public class TransactionState implements Writable {
             Preconditions.checkState(tableIdList.get(last) == tableId,
                     "table id is not match, expect: %s, actual: %s", tableId, tableIdList.get(last));
             tableIdList.remove(last);
+            if (firstSubTransaction && tableIdList.isEmpty()) {
+                firstSubTransactionAborted = true;
+            }
         } finally {
             tableIdLock.unlock();
         }
@@ -754,6 +763,7 @@ public class TransactionState implements Writable {
         tableIdLock.lock();
         try {
             tableIdList = tableIds;
+            firstSubTransactionAborted = false;
         } finally {
             tableIdLock.unlock();
         }
@@ -766,7 +776,13 @@ public class TransactionState implements Writable {
             return false;
         }
         try {
-            return tableIdList != null && !tableIdList.isEmpty() && !tableIdList.contains(tableId);
+            if (tableIdList == null) {
+                return false;
+            }
+            // Later subtransactions can still add the target. Always check the current nonempty list.
+            return tableIdList.isEmpty()
+                    ? firstSubTransactionAborted && transactionStatus == TransactionStatus.PREPARE
+                    : !tableIdList.contains(tableId);
         } finally {
             tableIdLock.unlock();
         }
@@ -933,6 +949,7 @@ public class TransactionState implements Writable {
         }
         callbackId = in.readLong();
         timeoutMs = in.readLong();
+        firstSubTransactionAborted = false;
         tableIdList = Lists.newArrayList();
         int tableListSize = in.readInt();
         for (int i = 0; i < tableListSize; i++) {
