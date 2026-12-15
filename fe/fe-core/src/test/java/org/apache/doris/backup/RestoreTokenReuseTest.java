@@ -1537,7 +1537,21 @@ public class RestoreTokenReuseTest {
     @Test
     public void testPartitionWithAnIndexChangeJobIsNotKeptByItsToken() {
         unfinishedIndexJobOn(p1());
-        RestoreJob job = toSnapshoting(tokenBackupJobInfo());
+        assertOnlyP2IsKeptByItsToken(toSnapshoting(tokenBackupJobInfo()));
+    }
+
+    // the frontend does not know the job (it was in its memory and not in its image), and the token of the partition
+    // has its id pending, so the token is not in effect and the partition is not kept by it, nor by a digest
+    @Test
+    public void testPartitionWithAnIndexChangeJobThatTheFrontendLostIsNotKeptByItsToken() {
+        PartitionStateToken.addPendingIndexJob(p1(), 99L);
+        Assertions.assertNull(PartitionStateToken.effective(p1()));
+        assertOnlyP2IsKeptByItsToken(toSnapshoting(tokenBackupJobInfo()));
+        // a restore that downloads it as a whole clears the mark as a taint is, see RestoreJobTaintClearTest
+        Assertions.assertTrue(PartitionStateToken.hasPendingIndexJob(p1()));
+    }
+
+    private void assertOnlyP2IsKeptByItsToken(RestoreJob job) {
         RestoreReuseResult result = job.getReuseResult();
         Assertions.assertEquals(1, result.getDecisions().size());
         Assertions.assertEquals(1, result.getKeptPartitions());
@@ -1573,6 +1587,15 @@ public class RestoreTokenReuseTest {
     public void testKeepByTokenIsDownloadedWhenAnIndexChangeJobIsNotDoneWhenTheDecisionsAreFixed() {
         RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
         unfinishedIndexJobOn(p1());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        assertOnlyP1IsDownloaded(job);
+    }
+
+    // the same for the job that the frontend does not know, whose id is pending in the token of the partition
+    @Test
+    public void testKeepByTokenIsDownloadedWhenAnIndexChangeJobIsPendingInTheTokenWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        PartitionStateToken.addPendingIndexJob(p1(), 99L);
         Deencapsulation.invoke(job, "allReplicasCreated");
         assertOnlyP1IsDownloaded(job);
     }

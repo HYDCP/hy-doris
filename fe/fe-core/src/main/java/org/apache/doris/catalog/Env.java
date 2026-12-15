@@ -6676,7 +6676,8 @@ public class Env {
 
     /**
      * Master only, before a backup takes the versions of the table: gives a new state token to the partitions that
-     * have none (see PartitionStateToken#effective) and are not tainted and logs the tokens, at most
+     * have none (see PartitionStateToken#effective) and are not tainted, and have no inverted index job that is not
+     * done (PartitionStateToken#isTaintedOrHasPendingIndexJob), and logs the tokens, at most
      * MAX_PARTITIONS_PER_STATE_TOKEN_LOG partitions in a log. The backup then records a token for them, the
      * partitions restored from it adopt that token, and they are kept the next time. The tokens are set and logged
      * with the write lock of the table, as every other change of them, so that the log has them in the order they
@@ -6704,7 +6705,11 @@ public class Env {
         try {
             Map<Long, PartitionStateToken> tokens = Maps.newHashMap();
             for (Partition partition : olapTable.getPartitions()) {
-                if (PartitionStateToken.effective(partition) != null || PartitionStateToken.isTainted(partition)) {
+                // A tainted partition, and one that has an inverted index job that is not done (which has no
+                // effective token either), are not named: the names would not hold, and a token that replaces the
+                // one of the partition would forget the job.
+                if (PartitionStateToken.effective(partition) != null
+                        || PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
                     continue;
                 }
                 long version = partition.getVisibleVersion();
@@ -6728,7 +6733,9 @@ public class Env {
      * Master only, the caller holds the write lock of the table: a lost replica of the partition is replaced by an
      * empty one at the visible version (Config#recover_with_empty_tablet), so the partition lost data and kept its
      * version, and its state token no longer names it: the partition is tainted. A partition with no token or EMPTY
-     * is not touched: it has no name to lose, or it has no data.
+     * is not touched: it has no name to lose, or it has no data. An inverted index job that is not done does not
+     * make the partition lose its name, it keeps it from being given out (PartitionStateToken#effective): the
+     * partition is tainted, and the job stays pending.
      *
      * <p>The recovery sets the replica good again when the empty one is created (MasterImpl) and writes no edit log.
      * So the taint is logged here as the replica set to the status it has (OP_SET_REPLICA_STATUS), as ADMIN SET
@@ -6739,7 +6746,8 @@ public class Env {
      * logged with the tracking off. It reads this one, and its replay leaves the replica as it is.
      */
     public void taintPartitionOfLostReplica(Partition partition, long tabletId, long backendId, Replica replica) {
-        String name = PartitionStateToken.effective(partition);
+        // the name that an inverted index job that is not done keeps from being given out is lost as well
+        String name = PartitionStateToken.effectiveIgnoringPendingIndexJobs(partition);
         if (name == null || PartitionStateToken.EMPTY.equals(name)) {
             return;
         }

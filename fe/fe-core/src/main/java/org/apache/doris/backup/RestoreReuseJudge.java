@@ -31,6 +31,7 @@ import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionStateToken;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.RestoreLineage;
@@ -40,7 +41,6 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.thrift.TEncryptionAlgorithm;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -728,6 +728,11 @@ public final class RestoreReuseJudge {
      *
      * <p>What: the values that createReplicas gives to the CreateReplicaTask of a tablet and the BE keeps in its meta:
      * <ul>
+     * <li>the keys type, and whether the unique keys are merged on write: how the rows of the rowsets are merged and
+     * compacted, and whether the tablet has a delete bitmap. Neither is in the table signature of the atomic binding,
+     * which compares the columns, and the digest is that of the logical rows, so a unique merge-on-read table and a
+     * unique merge-on-write one, whose columns are the same, are bound and would be kept as one another
+     * (checkSameStructure has the same comparison for the state token);</li>
      * <li>the binlog config;</li>
      * <li>the compaction: the policy, the time series parameters (goal size, file count, time threshold, empty
      * rowsets, level), the switch of the auto compaction, the single replica compaction;</li>
@@ -744,6 +749,12 @@ public final class RestoreReuseJudge {
      * are not in the meta of a tablet.
      */
     static String firstTabletMetaDifference(OlapTable local, OlapTable backup) {
+        if (local.getKeysType() != backup.getKeysType()) {
+            return "TABLET_META_KEYS_TYPE";
+        }
+        if (isMow(local) != isMow(backup)) {
+            return "TABLET_META_MERGE_ON_WRITE";
+        }
         if (!Objects.equals(local.getBinlogConfig(), backup.getBinlogConfig())) {
             return "TABLET_META_BINLOG";
         }
@@ -791,6 +802,8 @@ public final class RestoreReuseJudge {
     public static final String TABLET_META_SCHEMA_VERSION = "TABLET_META_SCHEMA_VERSION";
     public static final String TABLET_META_MAX_COL_UNIQUE_ID = "TABLET_META_MAX_COL_UNIQUE_ID";
     public static final String TABLET_META_COLUMN_UNIQUE_ID = "TABLET_META_COLUMN_UNIQUE_ID";
+    public static final String TABLET_META_INDEX_UNKNOWN = "TABLET_META_INDEX_UNKNOWN";
+    public static final String TABLET_META_COLUMN_COUNT = "TABLET_META_COLUMN_COUNT";
 
     /**
      * The first visible index of the local partition whose schema ids are such that the local data can not be kept
@@ -823,6 +836,14 @@ public final class RestoreReuseJudge {
      * <p>Only an atomic restore compares them. A non-atomic restore keeps the index meta of the local table, which
      * every local rowset was written under: they can not be ahead of it. The plain download of an atomic restore
      * brings the rowsets of the backup, which are not ahead of the meta of the backup either.
+     *
+     * <p>The atomic binding has compared the table signature, which has the names and the columns of the indexes,
+     * but the ids are read from the index meta of the table of the backup, which may lack the index, its meta, or
+     * some of the columns that the binding found (the table of the backup is the one the job captured, the binding
+     * is of the staging table). The index that can not be compared, and the index with another number of columns
+     * (its first columns may have the same ids while the files are not the same), are reasons to reject the
+     * partition, as every other difference is: an exception here would clear the candidates of the whole job
+     * (RestoreJob#selectReuseCandidates), not the partition only.
      */
     static String firstSchemaDifference(Input in) {
         OlapTable local = in.localTable;
@@ -830,10 +851,11 @@ public final class RestoreReuseJudge {
         for (MaterializedIndex localIdx : in.localPartition.getMaterializedIndices(IndexExtState.VISIBLE)) {
             String name = local.getIndexNameById(localIdx.getId());
             Long backupIdxId = backupIndexId(local, backup, localIdx.getId(), name);
-            // the atomic binding has checked the table signature, which has the names and the columns of the indexes
-            Preconditions.checkNotNull(backupIdxId, "index %s of the table being replaced is not in the backup", name);
             MaterializedIndexMeta localMeta = local.getIndexMetaByIndexId(localIdx.getId());
-            MaterializedIndexMeta backupMeta = backup.getIndexMetaByIndexId(backupIdxId);
+            MaterializedIndexMeta backupMeta = backupIdxId == null ? null : backup.getIndexMetaByIndexId(backupIdxId);
+            if (localMeta == null || backupMeta == null) {
+                return TABLET_META_INDEX_UNKNOWN;
+            }
             if (localMeta.getSchemaVersion() > backupMeta.getSchemaVersion()) {
                 return TABLET_META_SCHEMA_VERSION;
             }
@@ -842,8 +864,9 @@ public final class RestoreReuseJudge {
             }
             List<Column> localCols = localMeta.getSchema();
             List<Column> backupCols = backupMeta.getSchema();
-            Preconditions.checkState(localCols.size() == backupCols.size(),
-                    "index %s has %s columns, and %s in the backup", name, localCols.size(), backupCols.size());
+            if (localCols.size() != backupCols.size()) {
+                return TABLET_META_COLUMN_COUNT;
+            }
             for (int i = 0; i < localCols.size(); i++) {
                 if (!sameUniqueIds(localCols.get(i), backupCols.get(i))) {
                     return TABLET_META_COLUMN_UNIQUE_ID;
@@ -976,8 +999,9 @@ public final class RestoreReuseJudge {
     // the index files of the replicas in place, one after the other, and a new master sends them again, so the files
     // may differ between the replicas and still change after the restore, whatever the state token or the digest (of
     // the data, not of the index files) says. The partition is downloaded, not kept and not appended to. A job does
-    // not taint its partition, see PartitionStateToken. No job is created for the table once the restore holds it
-    // (OlapTable#checkNormalStateForAlter), and a job that is done changes nothing any more.
+    // not taint its partition, its id is pending in the state token of the partition, see PartitionStateToken. No job
+    // is created for the table once the restore holds it (OlapTable#checkNormalStateForAlter), and a job that is done
+    // changes nothing any more.
     static String checkIndexChangeJob(Input in) {
         return in.indexChangeJobUnfinished ? INDEX_CHANGE_JOB_UNFINISHED : null;
     }
@@ -990,6 +1014,18 @@ public final class RestoreReuseJudge {
     public static boolean hasUnfinishedIndexChangeJob(Map<Long, Set<Long>> partitionIdsOfJobs, long tableId,
             long partitionId) {
         return partitionIdsOfJobs.getOrDefault(tableId, Collections.emptySet()).contains(partitionId);
+    }
+
+    /**
+     * The same, and whether the id of a job is pending in the state token of the partition, which is what is left of
+     * a job that a restart of the frontend lost (see PartitionStateToken): the jobs are not in the image, the token
+     * is. Neither the token nor the digest of such a partition tells that its files are the same on every replica, and
+     * the tasks of the job may still change them. The caller holds the lock of the table of the partition.
+     */
+    public static boolean hasUnfinishedIndexChangeJob(Map<Long, Set<Long>> partitionIdsOfJobs, long tableId,
+            Partition partition) {
+        return PartitionStateToken.hasPendingIndexJob(partition)
+                || hasUnfinishedIndexChangeJob(partitionIdsOfJobs, tableId, partition.getId());
     }
 
     // A tablet without a replica proves nothing, so it counts as unhealthy. Also asked when the decisions of a job are

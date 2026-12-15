@@ -44,6 +44,7 @@ import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.DatabaseTransactionMgr;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
 import org.apache.doris.transaction.PartitionCommitInfo;
 import org.apache.doris.transaction.TableCommitInfo;
@@ -474,21 +475,9 @@ public class PartitionStateTokenInvalidateTest {
     public void testBackupRecordsNoTokenOfAPartitionTaintedDuringIt() {
         Config.restore_state_token_track = true;
         name("eeee");
-        BackupMeta meta = new BackupMeta(Lists.newArrayList(table), Lists.newArrayList());
-        Map<Long, SnapshotInfo> snapshots = Maps.newHashMap();
-        for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE)) {
-            for (Tablet tablet : index.getTablets()) {
-                snapshots.put(tablet.getId(), new SnapshotInfo(db.getId(), table.getId(), partition.getId(),
-                        index.getId(), tablet.getId(), 1L, 0, "/p", Lists.newArrayList()));
-            }
-        }
         // the metadata (and the token) is copied before the snapshots are taken
-        BackupJobInfo info = BackupJobInfo.fromCatalog(1L, "l", db.getFullName(), db.getId(), BackupContent.ALL,
-                meta, snapshots, Maps.newHashMap());
-        BackupJob job = new BackupJob();
-        Deencapsulation.setField(job, "env", env);
-        Deencapsulation.setField(job, "dbId", db.getId());
-        Deencapsulation.setField(job, "jobInfo", info);
+        BackupJobInfo info = backupJobInfoOfTheTestTable();
+        BackupJob job = backupJobOf(info);
         BackupJobInfo.BackupPartitionInfo partInfo = info.getOlapTableInfo(table.getName())
                 .getPartInfo(partition.getName());
 
@@ -510,36 +499,309 @@ public class PartitionStateTokenInvalidateTest {
     }
 
     @Test
-    public void testAnIndexChangeJobTaintsNothingUntilItIsCancelled() throws Exception {
+    public void testAnIndexChangeJobMarksThePartitionUntilItEnds() throws Exception {
         Config.restore_state_token_track = true;
         SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
         name("aaaa");
 
-        // created: the token is kept, the backup and the restore ask the job instead
+        // created: the id of the job is pending in the token, which is not effective while it is. The partition is
+        // not tainted, and the backup and the restore ask the job as well
         schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
-        Assertions.assertEquals("aaaa", PartitionStateToken.effective(partition));
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertTrue(PartitionStateToken.hasPendingIndexJob(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
         Assertions.assertFalse(PartitionStateToken.isTainted(partition));
         Assertions.assertEquals(Sets.newHashSet(partition.getId()),
                 schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().get(table.getId()));
+        // a backup names nothing, it would forget the job
+        env.namePartitionsWithoutStateToken(db, table);
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Mockito.verify(env.getEditLog(), Mockito.never()).logSetPartitionStateToken(Mockito.any());
 
         // finished: the token no longer names the files, and the partition is not tainted, so that a backup names it
         // again (and a restore of that backup keeps the partition the next time)
         schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertTrue(PartitionStateToken.getPendingIndexJobIds(partition).isEmpty());
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
         Assertions.assertNull(PartitionStateToken.effective(partition));
         Assertions.assertFalse(PartitionStateToken.isTainted(partition));
         Assertions.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
         env.namePartitionsWithoutStateToken(db, table);
         Assertions.assertNotNull(PartitionStateToken.effective(partition));
         Assertions.assertNotEquals("aaaa", PartitionStateToken.effective(partition));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetPartitionStateToken(Mockito.any());
 
         // cancelled: the replicas may differ, the partition is tainted and a backup does not name it
         schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "WAITING_TXN", -1L));
-        Assertions.assertNotNull(PartitionStateToken.effective(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertEquals(Sets.newHashSet(2L), PartitionStateToken.getPendingIndexJobIds(partition));
         schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "CANCELLED", 6000L));
         Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertTrue(PartitionStateToken.getPendingIndexJobIds(partition).isEmpty());
         Assertions.assertNull(PartitionStateToken.effective(partition));
         env.namePartitionsWithoutStateToken(db, table);
         Assertions.assertNull(PartitionStateToken.effective(partition));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetPartitionStateToken(Mockito.any());
+    }
+
+    @Test
+    public void testThePartitionIsMarkedUntilAllItsIndexChangeJobsEnd() throws Exception {
+        SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
+        name("aaaa");
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "WAITING_TXN", -1L));
+        Assertions.assertEquals(Sets.newHashSet(1L, 2L), PartitionStateToken.getPendingIndexJobIds(partition));
+
+        // one finishes: the other still marks the partition, which is not named by anything meanwhile
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertEquals(Sets.newHashSet(2L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        // a change of the token that is not by a job keeps the mark: a schema change, ADMIN SET PARTITION VERSION
+        table.invalidatePartitionStateTokens();
+        Assertions.assertEquals(Sets.newHashSet(2L), PartitionStateToken.getPendingIndexJobIds(partition));
+        // the last one is done: nothing is pending, whichever way each of them ended
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(2L, "FINISHED", 6000L));
+        Assertions.assertTrue(PartitionStateToken.getPendingIndexJobIds(partition).isEmpty());
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+
+        // the one that is cancelled taints the partition, and the other one that is not done is still pending
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(3L, "WAITING_TXN", -1L));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(4L, "WAITING_TXN", -1L));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(3L, "CANCELLED", 7000L));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertEquals(Sets.newHashSet(4L), PartitionStateToken.getPendingIndexJobIds(partition));
+        // finished while the partition is tainted: it stays tainted
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(4L, "FINISHED", 8000L));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertTrue(PartitionStateToken.getPendingIndexJobIds(partition).isEmpty());
+        Assertions.assertTrue(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs().isEmpty());
+    }
+
+    @Test
+    public void testTheLogOfTheCreationOfAnIndexChangeJobMayBeReplayedTwice() throws Exception {
+        SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
+        name("aaaa");
+        // the image has the id already (the job was created before it) and the journal replays the creation
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+        // so that one end of the job is all it takes
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
+        // and the end of a job that is not pending (the image did not know it) invalidates or taints as it did
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        name("bbbb");
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(9L, "FINISHED", 5000L));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        name("cccc");
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(10L, "CANCELLED", 5000L));
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
+    }
+
+    @Test
+    public void testThePendingIndexChangeJobsArePersistedWithTheTokenWhetherOrNotTheTokensAreTracked()
+            throws Exception {
+        // the mark is made and removed as a taint is, the switch is for the names given only
+        Config.restore_state_token_track = false;
+        SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(7L, "WAITING_TXN", -1L));
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(5L, "WAITING_TXN", -1L));
+        Assertions.assertEquals(Sets.newHashSet(7L, 5L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertTrue(GsonUtils.GSON.toJson(partition.getStateToken()).contains("\"pij\":[7,5]"),
+                GsonUtils.GSON.toJson(partition.getStateToken()));
+
+        // the image: the jobs are not in it, the token is
+        Partition image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(partition), Partition.class);
+        Assertions.assertEquals(Sets.newHashSet(7L, 5L), PartitionStateToken.getPendingIndexJobIds(image));
+        Assertions.assertNull(PartitionStateToken.effective(image));
+        Assertions.assertFalse(PartitionStateToken.isTainted(image));
+        Assertions.assertTrue(PartitionStateToken.isTaintedOrHasPendingIndexJob(image));
+        // that has no name to give or to lose, and is not changed by the ends of the jobs it does not know
+        PartitionStateToken.invalidateAfterIndexJob(image, 8L);
+        Assertions.assertEquals(Sets.newHashSet(7L, 5L), PartitionStateToken.getPendingIndexJobIds(image));
+        // the end of the jobs removes them from the token that was read
+        PartitionStateToken.invalidateAfterIndexJob(image, 7L);
+        PartitionStateToken.taintAfterIndexJob(image, 5L);
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(image));
+        Assertions.assertTrue(PartitionStateToken.isTainted(image));
+        // the token of the image is not the one of the partition that was written: it was copied, not changed
+        Assertions.assertEquals(Sets.newHashSet(7L, 5L), PartitionStateToken.getPendingIndexJobIds(partition));
+
+        // a token that has no pending job is as it was before the field was added: the field is not there
+        name("aaaa");
+        Assertions.assertFalse(GsonUtils.GSON.toJson(partition.getStateToken()).contains("pij"));
+        PartitionStateToken.addPendingIndexJob(partition, 1L);
+        PartitionStateToken.invalidateAfterIndexJob(partition, 1L);
+        Assertions.assertFalse(GsonUtils.GSON.toJson(partition.getStateToken()).contains("pij"));
+        PartitionStateToken.addPendingIndexJob(partition, 1L);
+        PartitionStateToken.taintAfterIndexJob(partition, 1L);
+        Assertions.assertFalse(GsonUtils.GSON.toJson(partition.getStateToken()).contains("pij"));
+        // and a token that an older frontend wrote has none pending
+        PartitionStateToken old = GsonUtils.GSON.fromJson("{\"tk\":\"aaaa\",\"bv\":2,\"bt\":1000}",
+                PartitionStateToken.class);
+        Partition oldPartition = addPartition(80003L);
+        oldPartition.setStateToken(old);
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(oldPartition));
+        Assertions.assertTrue(PartitionStateToken.getPendingIndexJobIds(oldPartition).isEmpty());
+    }
+
+    @Test
+    public void testAnIndexChangeJobOfAPartitionWithoutATokenMarksIt() throws Exception {
+        SchemaChangeHandler schemaChangeHandler = env.getSchemaChangeHandler();
+        // never named (the tokens were not tracked): the mark is the token, with no name
+        partition.setStateToken(null);
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "WAITING_TXN", -1L));
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertFalse(PartitionStateToken.isTainted(partition));
+        // finished: it is invalidated, as the end of a job does, and it is not EMPTY at the initial version
+        schemaChangeHandler.replayIndexChangeJob(loggedIndexChangeJob(1L, "FINISHED", 5000L));
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
+        Assertions.assertNotNull(partition.getStateToken());
+        Assertions.assertTrue(partition.getStateToken().isBad());
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+    }
+
+    @Test
+    public void testAWriteGivesNoTokenToAPartitionWithAnIndexChangeJobThatIsNotDone() throws Exception {
+        Config.restore_state_token_track = true;
+        name("aaaa");
+        DatabaseTransactionMgr databaseTransactionMgr = Deencapsulation.invoke(env.getGlobalTransactionMgr(),
+                "getDatabaseTransactionMgr", db.getId());
+        long next = partition.getVisibleVersion() + 1;
+
+        // no job: the write gives the partition a new name
+        TransactionState named = ccrCommitted(next);
+        Deencapsulation.invoke(databaseTransactionMgr, "assignStateTokens", named, db);
+        PartitionCommitInfo namedInfo = named.getIdToTableCommitInfos().get(table.getId())
+                .getIdToPartitionCommitInfo().get(partition.getId());
+        Assertions.assertEquals("aaaa", namedInfo.getPrevStateToken());
+        Assertions.assertNotNull(namedInfo.getStateToken());
+
+        // a job that is not done: the write gives none, the token is not replaced and the job stays pending
+        PartitionStateToken.addPendingIndexJob(partition, 1L);
+        TransactionState unnamed = ccrCommitted(next);
+        Deencapsulation.invoke(databaseTransactionMgr, "assignStateTokens", unnamed, db);
+        PartitionCommitInfo unnamedInfo = unnamed.getIdToTableCommitInfos().get(table.getId())
+                .getIdToPartitionCommitInfo().get(partition.getId());
+        Assertions.assertNull(unnamedInfo.getPrevStateToken());
+        Assertions.assertNull(unnamedInfo.getStateToken());
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+
+        // the job is done: the partition has no name, and the next write gives it one
+        PartitionStateToken.invalidateAfterIndexJob(partition, 1L);
+        TransactionState afterTheJob = ccrCommitted(next);
+        Deencapsulation.invoke(databaseTransactionMgr, "assignStateTokens", afterTheJob, db);
+        PartitionCommitInfo afterTheJobInfo = afterTheJob.getIdToTableCommitInfos().get(table.getId())
+                .getIdToPartitionCommitInfo().get(partition.getId());
+        Assertions.assertNull(afterTheJobInfo.getPrevStateToken());
+        Assertions.assertNotNull(afterTheJobInfo.getStateToken());
+    }
+
+    @Test
+    public void testVisibleWriteCommittedBeforeIndexJobKeepsPendingIndexJob() throws Exception {
+        // A transaction committed before an inverted index job was created already has a state token assigned
+        // (BUILD INDEX waits for prior transactions up to watershedTxnId to become visible). When that transaction
+        // becomes visible, updateCatalogAfterVisible must not overwrite the pending index job mark.
+        Config.restore_state_token_track = true;
+        name("aaaa");
+        DatabaseTransactionMgr databaseTransactionMgr = Deencapsulation.invoke(env.getGlobalTransactionMgr(),
+                "getDatabaseTransactionMgr", db.getId());
+        long next = partition.getVisibleVersion() + 1;
+
+        TransactionState txn = ccrCommitted(next);
+        Deencapsulation.invoke(databaseTransactionMgr, "assignStateTokens", txn, db);
+        PartitionCommitInfo commitInfo = txn.getIdToTableCommitInfos().get(table.getId())
+                .getIdToPartitionCommitInfo().get(partition.getId());
+        Assertions.assertNotNull(commitInfo.getStateToken());
+
+        // IndexChangeJob is created before txn publishes and marks the partition with its pending job id.
+        PartitionStateToken.addPendingIndexJob(partition, 7L);
+        Deencapsulation.invoke(databaseTransactionMgr, "updateCatalogAfterVisible", txn, db,
+                Maps.newHashMap(), Maps.newHashMap());
+
+        Assertions.assertEquals(next, partition.getVisibleVersion());
+        Assertions.assertEquals(Sets.newHashSet(7L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+    }
+
+    @Test
+    public void testALostReplicaTaintsAPartitionWithAnIndexChangeJobThatIsNotDone() {
+        // the name that the job keeps from being given out is lost as well, and the job stays pending
+        long backendId = CatalogTestUtil.testBackendId1;
+        long tabletId = CatalogTestUtil.testTabletId1;
+        Replica replica = Env.getCurrentInvertedIndex().getReplica(tabletId, backendId);
+        name("aaaa");
+        PartitionStateToken.addPendingIndexJob(partition, 1L);
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+        Assertions.assertEquals("aaaa", PartitionStateToken.effectiveIgnoringPendingIndexJobs(partition));
+        env.taintPartitionOfLostReplica(partition, tabletId, backendId, replica);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetReplicaStatus(Mockito.any());
+
+        // the job of a partition that has no name to lose changes nothing: it is not touched
+        Partition unnamed = addPartition(80002L);
+        unnamed.updateVisibleVersionAndTime(2, 1000);
+        PartitionStateToken.addPendingIndexJob(unnamed, 2L);
+        env.taintPartitionOfLostReplica(unnamed, tabletId, backendId, replica);
+        Assertions.assertFalse(PartitionStateToken.isTainted(unnamed));
+        Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetReplicaStatus(Mockito.any());
+    }
+
+    @Test
+    public void testBackupRecordsNoTokenOfAPartitionWithAnIndexChangeJobThatIsNotDone() {
+        Config.restore_state_token_track = true;
+        name("gggg");
+        BackupJobInfo info = backupJobInfoOfTheTestTable();
+        BackupJob job = backupJobOf(info);
+        BackupJobInfo.BackupPartitionInfo partInfo = info.getOlapTableInfo(table.getName())
+                .getPartInfo(partition.getName());
+        Assertions.assertEquals("gggg", partInfo.stateToken);
+
+        // a job that is created after the token was copied, and before the snapshots are all taken
+        PartitionStateToken.addPendingIndexJob(partition, 1L);
+        job.omitStateTokenOfTaintedPartitions();
+        Assertions.assertNull(partInfo.stateToken);
+
+        // a job that is there when the metadata is copied: no token to copy
+        Assertions.assertNull(backupJobInfoOfTheTestTable().getOlapTableInfo(table.getName())
+                .getPartInfo(partition.getName()).stateToken);
+        // and that is done by then
+        PartitionStateToken.invalidateAfterIndexJob(partition, 1L);
+        Assertions.assertNull(backupJobInfoOfTheTestTable().getOlapTableInfo(table.getName())
+                .getPartInfo(partition.getName()).stateToken);
+        name("hhhh");
+        Assertions.assertEquals("hhhh", backupJobInfoOfTheTestTable().getOlapTableInfo(table.getName())
+                .getPartInfo(partition.getName()).stateToken);
+    }
+
+    // the metadata of the test table that a backup copies, and the snapshots of its tablets
+    private BackupJobInfo backupJobInfoOfTheTestTable() {
+        BackupMeta meta = new BackupMeta(Lists.newArrayList(table), Lists.newArrayList());
+        Map<Long, SnapshotInfo> snapshots = Maps.newHashMap();
+        for (MaterializedIndex index : partition.getMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE)) {
+            for (Tablet tablet : index.getTablets()) {
+                snapshots.put(tablet.getId(), new SnapshotInfo(db.getId(), table.getId(), partition.getId(),
+                        index.getId(), tablet.getId(), 1L, 0, "/p", Lists.newArrayList()));
+            }
+        }
+        return BackupJobInfo.fromCatalog(1L, "l", db.getFullName(), db.getId(), BackupContent.ALL, meta, snapshots,
+                Maps.newHashMap());
+    }
+
+    private BackupJob backupJobOf(BackupJobInfo info) {
+        BackupJob job = new BackupJob();
+        Deencapsulation.setField(job, "env", env);
+        Deencapsulation.setField(job, "dbId", db.getId());
+        Deencapsulation.setField(job, "jobInfo", info);
+        return job;
     }
 
     // a new partition of the test table, at the initial version

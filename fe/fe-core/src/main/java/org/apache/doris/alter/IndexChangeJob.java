@@ -80,8 +80,15 @@ public class IndexChangeJob implements Writable {
 
     @SerializedName(value = "jobId")
     private long jobId;
+    // The state and the end time are read without a lock by the threads of a backup and a restore and by the one that
+    // removes the jobs that expired (isDone, isExpire, mayChangeIndexFilesSince), which must not wait for the job: it
+    // holds its own lock while it waits for the lock of the table. So they are volatile, and the job writes them, with
+    // the write lock of the table held, in the order that the readers rely on: the state token of the partition is
+    // changed (invalidated by a finish, tainted by a cancel), then the message of a cancel and the end time are set,
+    // and the state is the last thing that is set. A reader reads the state first: one that sees the job done sees
+    // all of that. See markFinished, markCancelled and mayChangeIndexFilesSince.
     @SerializedName(value = "jobState")
-    private JobState jobState;
+    private volatile JobState jobState;
 
     @SerializedName(value = "dbId")
     private long dbId;
@@ -99,7 +106,7 @@ public class IndexChangeJob implements Writable {
     @SerializedName(value = "createTimeMs")
     private long createTimeMs = -1;
     @SerializedName(value = "finishedTimeMs")
-    private long finishedTimeMs = -1;
+    private volatile long finishedTimeMs = -1;
     @SerializedName(value = "watershedTxnId")
     protected long watershedTxnId = -1;
 
@@ -202,6 +209,8 @@ public class IndexChangeJob implements Writable {
         return partitionName;
     }
 
+    // Takes no lock. The state is read before the end time: a job that is seen done has its end time, see jobState. A
+    // job that was seen done before it had one would be taken for one that ended long ago, and be removed at once.
     public boolean isExpire() {
         return isDone() && (System.currentTimeMillis() - finishedTimeMs) / 1000 > Config.history_job_keep_max_second;
     }
@@ -398,8 +407,7 @@ public class IndexChangeJob implements Writable {
         tbl.writeLockOrAlterCancelException();
         try {
             onFinished(tbl);
-            this.jobState = JobState.FINISHED;
-            this.finishedTimeMs = System.currentTimeMillis();
+            markFinished(System.currentTimeMillis());
 
             if (!FeConstants.runningUnitTest) {
                 Env.getCurrentEnv().getEditLog().logIndexChangeJob(this);
@@ -421,18 +429,19 @@ public class IndexChangeJob implements Writable {
 
         cancelInternal();
 
-        jobState = JobState.CANCELLED;
-        this.errMsg = errMsg;
-        this.finishedTimeMs = System.currentTimeMillis();
         // the database or the table may have been dropped, which is a reason to cancel
         OlapTable tbl = getTableNullable();
         if (tbl == null) {
+            markCancelled(errMsg, System.currentTimeMillis());
             logCancelledJob();
         } else {
-            // write the edit log with the write lock of the table held, as the state token changes with it
+            // The partition is tainted, and then the job is marked cancelled and the edit log written, with the write
+            // lock of the table held: the job is not seen done while it waits for the lock, and a thread that sees it
+            // done, which takes no lock, sees the partition tainted.
             tbl.writeLock();
             try {
                 onCancelled(tbl);
+                markCancelled(errMsg, System.currentTimeMillis());
                 logCancelledJob();
             } finally {
                 tbl.writeUnlock();
@@ -440,6 +449,20 @@ public class IndexChangeJob implements Writable {
         }
         LOG.info("cancel index job {}, err: {}", jobId, errMsg);
         return true;
+    }
+
+    // The end of the job, written by a finish and by a cancel, on the master and on replay: after the change of the
+    // state token of the partition, the message of a cancel and the end time first, and the state last, which is what
+    // a thread that takes no lock reads first (isDone, isExpire, mayChangeIndexFilesSince), see jobState.
+    private void markFinished(long finishedTimeMs) {
+        setFinishedTimeMs(finishedTimeMs);
+        setJobState(JobState.FINISHED);
+    }
+
+    private void markCancelled(String errMsg, long finishedTimeMs) {
+        this.errMsg = errMsg;
+        setFinishedTimeMs(finishedTimeMs);
+        setJobState(JobState.CANCELLED);
     }
 
     private void logCancelledJob() {
@@ -475,37 +498,57 @@ public class IndexChangeJob implements Writable {
      * are those of the clock of the master that set them, see BackupJob#omitStateTokenOfTaintedPartitions.
      *
      * <p>Takes no lock (a caller must not take the lock of the job, which is held while it takes the lock of the
-     * table): a state that is not seen yet is the one of a job that is not done, and the state is set before the end
-     * time (runRunningJob, cancelImpl), so a job that is done without an end time yet ended just now.
+     * table). The state and the end time are volatile, and the job writes them with the write lock of the table held,
+     * after the state token of the partition is changed, and the state last (runRunningJob, cancelImpl, and the
+     * replay of them, see markFinished and markCancelled). They are read here in the opposite order, the state first:
+     * a job that is seen done has its end time and its partition tainted or its token invalidated. A state that is
+     * not seen yet is the one of a job that is not done, which is the same: a job that waits for the lock of the
+     * table to end is not done.
      */
     public boolean mayChangeIndexFilesSince(long timeMs) {
-        return !isDone() || finishedTimeMs < 0 || finishedTimeMs >= timeMs;
+        return !isDone() || finishedTimeMs >= timeMs;
+    }
+
+    /**
+     * The job is created: its tasks write or delete the inverted index files of the rowsets of the partition on every
+     * replica, in place, one replica after the other, while the version stays the same and the table stays NORMAL, so
+     * the id of the job is pending in the state token of the partition until the job ends, see PartitionStateToken.
+     * The token is in the image, and the job is not: this is what a restart that loads the image does not forget.
+     * Adding the id twice changes nothing. The caller holds the write lock of the table, on the master and on replay.
+     * The partition may have been dropped (replay).
+     */
+    void onCreated(OlapTable tbl) {
+        Partition partition = tbl.getPartition(partitionId);
+        if (partition != null) {
+            PartitionStateToken.addPendingIndexJob(partition, jobId);
+        }
     }
 
     /**
      * The tasks wrote or deleted the inverted index files of the rowsets of the partition on every replica and the
-     * version stays the same: the state token no longer names the files, see PartitionStateToken. The caller holds
-     * the write lock of the table, on the master and on replay. The partition may have been dropped after the tasks
-     * finished; RECOVER PARTITION taints it.
+     * version stays the same: the state token no longer names the files, see PartitionStateToken, and the job is no
+     * longer pending. The caller holds the write lock of the table, on the master and on replay. The partition may
+     * have been dropped after the tasks finished; RECOVER PARTITION taints it.
      */
     private void onFinished(OlapTable tbl) {
         Partition partition = tbl.getPartition(partitionId);
         if (partition != null) {
-            PartitionStateToken.invalidate(partition);
+            PartitionStateToken.invalidateAfterIndexJob(partition, jobId);
         }
     }
 
     /**
      * Tasks that ran changed the inverted index files of the replicas they reached, and the cancel does not undo
-     * them: the replicas of the partition may differ, so the partition is tainted, see PartitionStateToken. Tainted
-     * in any state: the tasks are sent when WAITING_TXN passes to RUNNING, which is not logged, and a new master
-     * sends the tasks of a job again, so neither a follower nor a new master can tell whether some ran. The caller
-     * holds the write lock of the table, on the master and on replay. The partition may have been dropped.
+     * them: the replicas of the partition may differ, so the partition is tainted, see PartitionStateToken, and the
+     * job is no longer pending. Tainted in any state: the tasks are sent when WAITING_TXN passes to RUNNING, which is
+     * not logged, and a new master sends the tasks of a job again, so neither a follower nor a new master can tell
+     * whether some ran. The caller holds the write lock of the table, on the master and on replay. The partition may
+     * have been dropped.
      */
     private void onCancelled(OlapTable tbl) {
         Partition partition = tbl.getPartition(partitionId);
         if (partition != null) {
-            PartitionStateToken.taint(partition);
+            PartitionStateToken.taintAfterIndexJob(partition, jobId);
         }
     }
 
@@ -531,17 +574,17 @@ public class IndexChangeJob implements Writable {
     }
 
     private void replayCreateJob(IndexChangeJob replayedJob) throws MetaNotFoundException {
-        // do nothing, resend inverted index task to be. The state token of the partition is not changed until the job
-        // finishes (invalidated) or is cancelled (tainted), see mayChangeIndexFilesSince.
-        this.watershedTxnId = replayedJob.watershedTxnId;
-        this.jobState = JobState.WAITING_TXN;
+        // resend inverted index task to be. The state token of the partition has the id of the job pending until the
+        // job finishes (invalidated) or is cancelled (tainted), see PartitionStateToken.
+        replayUnderTableLock(this::onCreated, () -> {
+            this.watershedTxnId = replayedJob.watershedTxnId;
+            this.jobState = JobState.WAITING_TXN;
+        });
         LOG.info("replay waiting_txn inverted index job: {}, table id: {}", jobId, tableId);
     }
 
     private void replayRunningJob(IndexChangeJob replayedJob) {
-        changeStateTokenOnReplay(this::onFinished);
-        this.jobState = JobState.FINISHED;
-        this.finishedTimeMs = replayedJob.finishedTimeMs;
+        replayUnderTableLock(this::onFinished, () -> markFinished(replayedJob.finishedTimeMs));
         LOG.info("replay finished inverted index job: {} table id: {}", jobId, tableId);
     }
 
@@ -550,25 +593,25 @@ public class IndexChangeJob implements Writable {
      */
     private void replayCancelled(IndexChangeJob replayedJob) {
         cancelInternal();
-        changeStateTokenOnReplay(this::onCancelled);
-
-        this.jobState = JobState.CANCELLED;
-        this.errMsg = replayedJob.errMsg;
-        this.finishedTimeMs = replayedJob.finishedTimeMs;
+        replayUnderTableLock(this::onCancelled, () -> markCancelled(replayedJob.errMsg, replayedJob.finishedTimeMs));
         LOG.info("cancel index job {}, err: {}", jobId, errMsg);
     }
 
-    // The state token of the partition is changed with the write lock of the table held, as on the master. The table
-    // may have been dropped by a log that is replayed later than the one of the job (a cancel after the drop).
-    private void changeStateTokenOnReplay(Consumer<OlapTable> change) {
+    // As on the master, the state token of the partition is changed and then the state of the job, with the write lock
+    // of the table held. The table may have been dropped by a log that is replayed later than the one of the job (a
+    // cancel after the drop).
+    private void replayUnderTableLock(Consumer<OlapTable> changeStateToken, Runnable setState) {
         OlapTable tbl = getTableNullable();
-        if (tbl != null) {
-            tbl.writeLock();
-            try {
-                change.accept(tbl);
-            } finally {
-                tbl.writeUnlock();
-            }
+        if (tbl == null) {
+            setState.run();
+            return;
+        }
+        tbl.writeLock();
+        try {
+            changeStateToken.accept(tbl);
+            setState.run();
+        } finally {
+            tbl.writeUnlock();
         }
     }
 

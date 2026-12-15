@@ -3328,8 +3328,11 @@ public class SchemaChangeHandler extends AlterHandler {
                     indexChangeJob.setPartitionId(partitionId);
                     indexChangeJob.setPartitionName(partitionName);
 
-                    // The job does not change the state token of the partition, nor taint it, until it finishes or
-                    // is cancelled: a backup and a restore ask the jobs, see IndexChangeJob#mayChangeIndexFilesSince.
+                    // The job neither taints the partition nor invalidates its state token until it finishes or is
+                    // cancelled. Its id is pending in the token meanwhile, which is in the image when the job is not,
+                    // and a backup and a restore ask the jobs as well, see PartitionStateToken and
+                    // IndexChangeJob#mayChangeIndexFilesSince. The table is write locked, as the replay of the job.
+                    indexChangeJob.onCreated(olapTable);
                     addIndexChangeJob(indexChangeJob);
 
                     // write edit log

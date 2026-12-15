@@ -1140,9 +1140,11 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
      * place, one after the other, while the table stays NORMAL, so a snapshot taken meanwhile has the files of some
      * replicas as they were and of others as they are, and the token does not name them. The job does not taint the
      * partition for that, which only a download would undo (a DROP INDEX makes a job for every partition of the
-     * table). A job that ended before createTime is left alone: its tasks were all done before the tokens were
-     * copied. A job that was created after the snapshots were taken is looked at as well, which costs the token of
-     * this backup only.
+     * table). The id of a job that is not done is pending in the token of its partition, which is in the image when
+     * the job is not (PartitionStateToken), so a partition that has one is looked at as a tainted one, also when the
+     * frontend does not know the job any more. A job that ended before createTime is left alone: its tasks were all
+     * done before the tokens were copied. A job that was created after the snapshots were taken is looked at as
+     * well, which costs the token of this backup only.
      *
      * <p>The decision is recorded in the job info, which is what is uploaded, and nothing replays it: a follower that
      * replays the log of SAVE_META takes it again for its own copy of the job info, from the jobs it has replayed up
@@ -1172,9 +1174,11 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
             try {
                 for (BackupJobInfo.BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
                     Partition part = olapTbl.getPartition(partInfo.id);
-                    if (partInfo.stateToken != null && part != null && PartitionStateToken.isTainted(part)) {
-                        LOG.info("partition {} is tainted after its metadata was copied, no state token in the backup."
-                                + " {}", part.getId(), this);
+                    if (partInfo.stateToken != null && part != null
+                            && PartitionStateToken.isTaintedOrHasPendingIndexJob(part)) {
+                        LOG.info("partition {} is tainted or has an inverted index job that is not done after its "
+                                + "metadata was copied ({}), no state token in the backup. {}", part.getId(),
+                                part.getStateToken(), this);
                         partInfo.stateToken = null;
                     }
                 }

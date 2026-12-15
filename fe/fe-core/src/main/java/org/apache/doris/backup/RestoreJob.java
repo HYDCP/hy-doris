@@ -267,13 +267,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // clearTaintOfDownloadedPartitions. Persisted with that log: its replay clears these partitions only.
     @SerializedName("ctp")
     private Set<Long> taintClearedPartitionIds = Sets.newHashSet();
-    // The tables and partitions that this job restored, by id, fixed by the master where it commits the job (see
-    // recordRestoredOlapTables): backup table name -> the table that stands for it. The restore lineage and the state
-    // tokens are written to these objects only, and never to what the names stand for after the tables are released
-    // (a table swapped or created again under the name by a DDL meanwhile), on the master and on replay alike, see
-    // stampRestoreLineage. Persisted with the finished job, which has lost every other record of these ids (the
-    // restored tables and partitions are cleared from it). Null in a job that a frontend without this field
-    // committed: it stamps by name as that frontend did. Not null (also if empty) once this build has committed it.
+    // The tables and partitions that this job restores, by id, fixed by the master where it prepares the job (see
+    // checkAndPrepareMeta), when it chooses the tables and the partitions that the file mapping, the versions to set
+    // and the decisions of the reuse are made for: backup table name -> the table that stands for it, and its
+    // partitions by the name that they have in the backup. The existing tables and partitions are the local ones
+    // that are written, the partitions are the ones made for them, and the tables of an atomic restore are the staging
+    // tables. Nothing is found by what the names stand for after that, a DDL may have dropped a table (DROP TABLE
+    // FORCE is not refused in the RESTORE state) and renamed another table to its name: the commit cancels the job
+    // if an object is not there any more (checkRestoredOlapTables), and the restore lineage and the state tokens are
+    // written to these objects only, also after the tables are released, on the master and on replay alike, see
+    // stampRestoreLineage. Assigned once, and persisted with the journals of the job from the DOWNLOAD one on (the
+    // finished job has lost every other record of these ids, the restored tables and partitions are cleared from
+    // it); no new journal operation is needed, a frontend that does not know the field ignores it. Null before the
+    // job is prepared, and in a job that was prepared by a frontend without this field: its objects are found by name
+    // as that frontend did. Not null (also if empty) once this build has prepared it, until the job is cancelled.
     @SerializedName("rot")
     private Map<String, RestoredOlapTable> restoredOlapTables;
 
@@ -498,6 +505,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return Joiner.on(",").join(taskStatus.getErrorMsgs()).contains(RESTORE_MANIFEST_MISMATCH);
     }
 
+    // The backend says that retrying the task cannot succeed, with the prefix RESTORE_NOT_RETRYABLE in the message of
+    // the failed status (as for the tasks of the local source, see cancelOnLocalSourceTaskFailure).
+    @VisibleForTesting
+    static boolean isNotRetryable(TStatus taskStatus) {
+        if (taskStatus == null || taskStatus.getStatusCode() == TStatusCode.OK || !taskStatus.isSetErrorMsgs()) {
+            return false;
+        }
+        return Joiner.on(",").join(taskStatus.getErrorMsgs()).contains(RESTORE_NOT_RETRYABLE);
+    }
+
     // The finish report of a RESTORE_DIGEST task: the logical digest of one local replica, see
     // TFinishTaskRequest.logical_digest. A failed task, or a report without a valid digest, is recorded as a replica
     // without digest, and the partition is downloaded. Returns true to remove the task from AgentTaskQueue.
@@ -538,6 +555,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // The downloaded snapshot does not match the manifest of the backup even after the backend downloaded
             // it again: the backup is broken, waiting until the timeout does not help. Cancel the job at once.
             handleManifestMismatch(task, request);
+            return false;
+        }
+        if (isNotRetryable(request.getTaskStatus()) && task.getJobId() == jobId) {
+            // The backend says that the download cannot succeed if it is sent again (e.g. the request of an
+            // incremental download of a tablet carries no manifest root): the task would be resent until the job times
+            // out. Cancel the job at once, as for the tasks of the local source.
+            handleNotRetryableDownloadFailure(task, request);
             return false;
         }
         if (checkTaskStatus(task, task.getJobId(), request)) {
@@ -638,6 +662,26 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 task.getBackendId(), errMsg, this);
         status = new Status(ErrCode.COMMON_ERROR, "restore manifest check failed on backend "
                 + task.getBackendId() + ": " + errMsg);
+        cancelInternal(false);
+    }
+
+    // The failure of a download task which the backend says is useless to retry (RESTORE_NOT_RETRYABLE): cancel the
+    // job (cancelInternal removes the download tasks of the job from AgentTaskQueue), as for the failure of a task of
+    // the local source, see cancelOnLocalSourceTaskFailure. A report of another state is not the one the job waits
+    // for, and is ignored.
+    private void handleNotRetryableDownloadFailure(DownloadTask task, TFinishTaskRequest request) {
+        String errMsg = request.getTaskStatus().isSetErrorMsgs()
+                ? Joiner.on(",").join(request.getTaskStatus().getErrorMsgs()) : "";
+        taskErrMsg.put(task.getSignature(), errMsg);
+        if (state != RestoreJobState.DOWNLOADING) {
+            LOG.warn("ignore the failure of download task {} in state {}, retrying is useless: {}. {}",
+                    task.getSignature(), state, errMsg, this);
+            return;
+        }
+        LOG.warn("cancel restore job, download task {} failed on backend {}, retrying is useless: {}. {}",
+                task.getSignature(), task.getBackendId(), errMsg, this);
+        status = new Status(ErrCode.COMMON_ERROR, "the backend " + task.getBackendId()
+                + " cannot go on with the download: " + errMsg);
         cancelInternal(false);
     }
 
@@ -1113,6 +1157,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         //
         // If isAtomicRestore is not set, set all restored tbls' state to RESTORE,
         // the table's origin state must be NORMAL and does not have unfinished load job.
+        //
+        // The id of each local table that is set here, by the name of the table in the backup. The tables that are
+        // restored are fixed by id below, where they are looked at under the database lock: a table that is not the
+        // one set here (DROP TABLE FORCE, then another table renamed to the name) is not restored over.
+        Map<String, Long> tableIdsWithStateSet = Maps.newHashMap();
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
             Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
             if (tbl == null) {
@@ -1140,6 +1189,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     return;
                 }
 
+                tableIdsWithStateSet.put(tableName, olapTbl.getId());
                 if (isAtomicRestore) {
                     // We will create new OlapTable in atomic restore, so does not set the RESTORE state.
                     // Instead, set table in atomic restore state, to forbid the alter table operation.
@@ -1209,6 +1259,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
         // The tables that are restored but not committed, because the table name may be changed.
         List<Table> stagingRestoreTables = Lists.newArrayList();
+        // The tables and the partitions that this job restores, by id, fixed here where they are chosen, see
+        // restoredOlapTables: backup table name -> the table and, by the name that the partition has in the backup, its
+        // partitions. They are the existing tables and partitions that are written, and the partitions that are
+        // created for them, or the new tables, which are the staging tables of an atomic restore.
+        Map<String, RestoredOlapTable> restoredOlapTablesToFix = Maps.newHashMap();
         db.readLock();
         try {
             for (Map.Entry<String, BackupOlapTableInfo> olapTableEntry : jobInfo.backupOlapTableObjects.entrySet()) {
@@ -1217,6 +1272,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 Table remoteTbl = backupMeta.getTable(tableName);
                 Preconditions.checkNotNull(remoteTbl);
                 Table localTbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
+                // the table that was set to RESTORE above, or no table if there was none
+                Long tableIdWithStateSet = tableIdsWithStateSet.get(tableName);
+                if (localTbl == null ? tableIdWithStateSet != null
+                        : tableIdWithStateSet == null || tableIdWithStateSet != localTbl.getId()) {
+                    status = new Status(ErrCode.COMMON_ERROR, "Table " + jobInfo.getAliasByOriginNameIfSet(tableName)
+                            + " was dropped or replaced by another table while the restore job was prepared");
+                    return;
+                }
                 boolean isSchemaChanged = false;
                 if (localTbl != null && localTbl.getType() != TableType.OLAP) {
                     // table already exist, but is not OLAP
@@ -1229,6 +1292,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 if (localTbl != null) {
                     OlapTable localOlapTbl = (OlapTable) localTbl;
                     OlapTable remoteOlapTbl = (OlapTable) remoteTbl;
+                    // what a non-atomic restore writes: this table and its partitions. An atomic restore writes the
+                    // staging table, which is fixed below.
+                    RestoredOlapTable restoredLocalTbl = new RestoredOlapTable(localOlapTbl.getId());
 
                     localOlapTbl.readLock();
                     try {
@@ -1314,6 +1380,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                     // skip gen file mapping for atomic restore.
                                     continue;
                                 }
+                                restoredLocalTbl.getPartitionIds().put(partitionName, localPartition.getId());
 
                                 // Same partition, same range or a single partitioned table.
                                 if (genFileMappingWhenBackupReplicasEqual(localPartInfo, localPartition,
@@ -1347,6 +1414,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                             return;
                                         }
                                         restoredPartitions.add(Pair.of(localOlapTbl.getName(), restorePart));
+                                        restoredLocalTbl.getPartitionIds().put(partitionName, restorePart.getId());
                                     }
                                 } else {
                                     // It is impossible that a single partitioned table exist
@@ -1356,6 +1424,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                     return;
                                 }
                             }
+                        }
+                        if (!isAtomicRestore) {
+                            restoredOlapTablesToFix.put(tableName, restoredLocalTbl);
                         }
                     } finally {
                         localOlapTbl.readUnlock();
@@ -1391,6 +1462,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     // DO NOT set remote table's new name here, cause we will still need the origin name later
                     // remoteOlapTbl.setName(jobInfo.getAliasByOriginNameIfSet(tblInfo.name));
                     remoteOlapTbl.setState(allowLoad ? OlapTableState.RESTORE_WITH_LOAD : OlapTableState.RESTORE);
+
+                    // The new table (the staging table of an atomic restore) and its partitions, by the name that they
+                    // have in the backup: the name of the table is set below, which also renames the only partition
+                    // of an unpartitioned table, and the name of the staging table is not the one of the table after it
+                    // replaces the origin table.
+                    RestoredOlapTable restoredNewTbl = new RestoredOlapTable(remoteOlapTbl.getId());
+                    for (Partition remotePart : remoteOlapTbl.getPartitions()) {
+                        restoredNewTbl.getPartitionIds().put(remotePart.getName(), remotePart.getId());
+                    }
+                    restoredOlapTablesToFix.put(tableName, restoredNewTbl);
 
                     if (isAtomicRestore && localTbl != null && !isSchemaChanged) {
                         // bind the backends and base tablets from local tbl.
@@ -1528,6 +1609,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             return;
         }
 
+        // Fixed from here until the job is finished or cancelled. It is not changed any more, so the journals, which
+        // serialize the job without a lock, carry it as it is.
+        restoredOlapTables = restoredOlapTablesToFix;
+
         // The data of the existing partitions to overwrite is about to change. Their lineage must not outlive
         // the data it describes, e.g. if the job is cancelled after some tablets are moved in COMMITTING.
         // This is persisted with the DOWNLOAD edit log (replayed by replayCheckAndPrepareMeta), which is
@@ -1648,6 +1733,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         // added to or removed from this table during the restore process.
         for (Pair<String, Partition> entry : restoredPartitions) {
             OlapTable localTbl = (OlapTable) db.getTableNullable(entry.first);
+            if (restoredOlapTables != null
+                    && (localTbl == null || findBackupTableNameOfRestoredTable(localTbl) == null)) {
+                // the partition is made for a table that was fixed when the job was prepared, which a DDL has
+                // dropped and replaced by another table under the name (DROP TABLE FORCE, then a RENAME)
+                status = new Status(ErrCode.NOT_FOUND, "table " + entry.first
+                        + " was dropped or replaced by another table while the restore job was running");
+                return;
+            }
             localTbl.writeLock();
             try {
                 Partition restoredPart = entry.second;
@@ -3075,17 +3168,21 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             return new Status(ErrCode.NOT_FOUND, "database " + dbId + " does not exist");
         }
 
-        // The partitions that keep their local data must not have been written, or the restored data is not
-        // consistent with the backup. Never commit silently.
         if (!isReplay) {
+            // The tables and the partitions that were fixed when the job was prepared are all still there, or the
+            // job is cancelled: a table that was force dropped and replaced by another one of the name since the last
+            // check of the job is not restored over, and nothing is written to it. What is written below goes to the
+            // objects of these ids only, also after the next steps release the tables.
+            Status restoredStatus = checkRestoredOlapTables(db);
+            if (!restoredStatus.ok()) {
+                return restoredStatus;
+            }
+            // The partitions that keep their local data must not have been written, or the restored data is not
+            // consistent with the backup. Never commit silently.
             Status keptStatus = checkKeptPartitions();
             if (!keptStatus.ok()) {
                 return keptStatus;
             }
-            // The tables are still in the RESTORE state (the staging tables of an atomic restore are under their
-            // temp names): no DDL changes what the names stand for. They are not after the next steps, which
-            // release the tables before the lineage is written.
-            recordRestoredOlapTables(db);
         }
 
         // replace the origin tables in atomic.
@@ -3246,8 +3343,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     private Status dropAllNonRestoredTableAndPartitions(Database db) {
+        // by the name that the views have once restored, which is the alias if there is one
         Set<String> restoredViews = jobInfo.newBackupObjects.views.stream()
-                .map(view -> view.name).collect(Collectors.toSet());
+                .map(view -> restoredTableName(view.name)).collect(Collectors.toSet());
+        Set<String> restoredOlapTableNames = jobInfo.backupOlapTableObjects.keySet().stream()
+                .map(this::restoredTableName).collect(Collectors.toSet());
 
         try {
             for (Table table : db.getTables()) {
@@ -3255,17 +3355,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 String tableName = table.getName();
                 TableType tableType = table.getType();
                 if (tableType == TableType.OLAP) {
-                    BackupOlapTableInfo backupTableInfo = jobInfo.backupOlapTableObjects.get(tableName);
-                    if (backupTableInfo != null && !isRestoredOlapTable(tableName, tableId)) {
-                        // The tables are released before this step, and a DDL has put another table under the name of a
-                        // table of the backup since the master recorded the tables that this job restored (a follower
-                        // replays the journal of that DDL before the job). That table is neither one that this job
-                        // restored nor one that is not in the backup: its partitions are not this job's to clean.
+                    // The table that this job restored is found by its id, not by its name: it is not under the name
+                    // of the table in the backup if the table is restored as an alias.
+                    String backupTableName = findBackupTableNameOfRestoredTable(table);
+                    if (backupTableName == null && restoredOlapTableNames.contains(tableName)) {
+                        // The tables are released before this step, and a DDL has put another table under the name of
+                        // a table that this job restored since the job fixed the tables (a follower replays the
+                        // journal of that DDL before the job). That table is neither one that this job restored nor
+                        // one that is not in the backup: its partitions are not this job's to clean.
                         LOG.info("skip cleaning table {}, table id: {}, which is not the table that this job restored. "
                                 + "{}", tableName, tableId, this);
-                    } else if (tableType == TableType.OLAP && backupTableInfo != null) {
+                    } else if (backupTableName != null) {
                         // drop the non restored partitions.
-                        dropNonRestoredPartitions(db, (OlapTable) table, backupTableInfo);
+                        dropNonRestoredPartitions(db, (OlapTable) table,
+                                jobInfo.backupOlapTableObjects.get(backupTableName));
                     } else if (isCleanTables) {
                         // otherwise drop the entire table.
                         LOG.info("drop non restored table {}, table id: {}. {}", tableName, tableId, this);
@@ -3543,10 +3646,26 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * back since, as an older version, and the partition must not be kept (the download of it is the same job as
      * before). The caller holds the lock of the table.
      *
+     * <p>For the partition that is kept this is the capability of the local source. The one that appends the increment
+     * needs more of the backends, see {@link #findReplicaBackendReject(Partition, int)}.
+     *
      * @return REPLICA_BACKEND_DOWN, MIXED_VERSIONS, or null
      */
     @VisibleForTesting
     static String findReplicaBackendReject(Partition localPart) {
+        return findReplicaBackendReject(localPart, RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+    }
+
+    /**
+     * Like {@link #findReplicaBackendReject(Partition)}, for the capability that the way the partition is restored
+     * needs of the backends of its replicas: RESTORE_REUSE_CAPABILITY_MIN_REQUIRED for a partition that keeps its
+     * data (the snapshot task of the local source), RESTORE_REUSE_CAPABILITY_DIGEST for one that appends the
+     * increment, which the backend of an older version does not understand, whatever its digest said before.
+     *
+     * @param requiredCapability the capability that the backend of every replica must report
+     */
+    @VisibleForTesting
+    static String findReplicaBackendReject(Partition localPart, int requiredCapability) {
         SystemInfoService systemInfo = Env.getCurrentSystemInfo();
         for (MaterializedIndex index : localPart.getMaterializedIndices(IndexExtState.VISIBLE)) {
             for (Tablet tablet : index.getTablets()) {
@@ -3556,7 +3675,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                         return REPLICA_BACKEND_DOWN;
                     }
                     if (Config.restore_reuse_require_capability
-                            && backend.getRestoreReuseCapability() < RESTORE_REUSE_CAPABILITY_MIN_REQUIRED) {
+                            && backend.getRestoreReuseCapability() < requiredCapability) {
                         return MIXED_VERSIONS;
                     }
                 }
@@ -3642,8 +3761,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             RestoreReuseResult result = new RestoreReuseResult();
             List<ReuseCandidate> candidates = Lists.newArrayList();
             // The partitions that have an inverted index job that is not done, by table, asked once for all the
-            // partitions. The tables are held in the RESTORE state or in an atomic restore by now, for which no job
-            // is created any more (OlapTable#checkNormalStateForAlter), so a job that is done stays done.
+            // partitions (a partition that the frontend lost the job of by a restart has the id of the job pending
+            // in its state token, which is asked for each partition). The tables are held in the RESTORE state or in
+            // an atomic restore by now, for which no job is created any more (OlapTable#checkNormalStateForAlter),
+            // so a job that is done stays done.
             Map<Long, Set<Long>> indexJobPartitions = env.getSchemaChangeHandler()
                     .getPartitionIdsOfUnfinishedIndexChangeJobs();
             for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
@@ -3680,7 +3801,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 partEntry.getKey(), partEntry.getValue(), localOlapTbl, localPart, level);
                         in.atomicReject = atomicReject;
                         in.indexChangeJobUnfinished = RestoreReuseJudge.hasUnfinishedIndexChangeJob(
-                                indexJobPartitions, localOlapTbl.getId(), localPart.getId());
+                                indexJobPartitions, localOlapTbl.getId(), localPart);
                         boolean tokenEqual = RestoreReuseJudge.tokenEqual(in);
                         boolean keptByToken = false;
                         if (Config.restore_reuse_trust_state_token) {
@@ -4293,7 +4414,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * moved or added since the candidates were selected does not leave to it, and its failure would cancel the job.
      * Also atomic restore: a replica is on a backend that can not make the local source snapshot of it, which is sent
      * to the backend next (DOWNLOAD_BACKEND, see findReplicaBackendReject: the backend may have gone down or been
-     * started again as another version since the candidates were selected).
+     * started again as another version since the candidates were selected, for the one that appends the increment
+     * as a version below the capability of the digest as well).
      *
      * <p>No more is looked at, as no more can make the data of a kept partition wrong or its load fail. A non-atomic
      * restore holds the table and its partitions in the RESTORE state, which the tablet scheduler leaves alone and no
@@ -4320,7 +4442,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 return RestoreReuseResult.DOWNLOAD_CHANGED;
             }
             if (candidate.atomic) {
-                String backendReject = findReplicaBackendReject(part);
+                // the increment is appended by what only the capability of the digest understands: the digests that
+                // were reported do not tell that a backend is of an older version now
+                String backendReject = findReplicaBackendReject(part, candidate.incremental
+                        ? RESTORE_REUSE_CAPABILITY_DIGEST : RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
                 if (backendReject != null) {
                     LOG.warn("restore reuse: a replica of partition {}.{} is on a backend that can not take part in "
                             + "the reuse ({}), download it. job: {}", candidate.tableName, candidate.partitionName,
@@ -4348,7 +4473,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         if (RestoreReuseJudge.replicasUnhealthyAt(part, version) != null) {
             return "a tablet has no replica, or a replica is not healthy at version " + version;
         }
-        if (RestoreReuseJudge.hasUnfinishedIndexChangeJob(indexJobPartitions, tbl.getId(), part.getId())) {
+        if (RestoreReuseJudge.hasUnfinishedIndexChangeJob(indexJobPartitions, tbl.getId(), part)) {
             return "an inverted index job of it is not done";
         }
         if (candidate.kept && RestoreReuseResult.KEPT_STATE_TOKEN.equals(candidate.reason)
@@ -4803,48 +4928,48 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     /**
-     * Fix, by id, the tables and the partitions that this job restores: for each table of the backup the table that
-     * stands for it now, and for each partition of the backup in it the partition of that name. The master calls it
-     * where it commits the job, while the tables are in the RESTORE state (no DDL changes them or what their names
-     * stand for) and, in an atomic restore, the staging tables are under their temp names. After that the tables are
-     * released (they are NORMAL, and an atomic restore replaces the origin tables), and by the time the lineage is
-     * written a DDL may have swapped a table, dropped it and created it again, or replaced a partition, so that the
-     * name stands for an object this job did not restore. The result is persisted with the finished job: the replay
-     * has no other record of the ids (the restored tables and partitions are cleared from the job).
+     * Whether the tables and the partitions that were fixed by id when the job was prepared
+     * (see RestoreJob#restoredOlapTables) are all still there: found by id, not by name. A table that was force dropped
+     * and replaced by another table of the name since the last check of the job (checkIfNeedCancel) has another id,
+     * and is neither restored over nor stamped: the job is cancelled, as it is when it finds a restored object dropped
+     * at any other time. Called by the master where it commits the job, the replay has the decision of the master in
+     * the state of the job it replays.
      *
-     * <p>A table or partition that is not there is not recorded: nothing is written for it.
+     * <p>A job that was prepared by a frontend which did not fix them has no record: nothing is checked, and its
+     * objects are found by name as that frontend did.
      */
     @VisibleForTesting
-    void recordRestoredOlapTables(Database db) {
-        Map<String, RestoredOlapTable> recorded = Maps.newHashMap();
-        for (Map.Entry<String, BackupOlapTableInfo> tblEntry : jobInfo.backupOlapTableObjects.entrySet()) {
-            String name = jobInfo.getAliasByOriginNameIfSet(tblEntry.getKey());
-            if (Env.isStoredTableNamesLowerCase()) {
-                name = name.toLowerCase();
+    Status checkRestoredOlapTables(Database db) {
+        if (restoredOlapTables == null) {
+            return Status.OK;
+        }
+        for (Map.Entry<String, RestoredOlapTable> tblEntry : restoredOlapTables.entrySet()) {
+            RestoredOlapTable restored = tblEntry.getValue();
+            OlapTable olapTbl = asOlapTable(db.getTableNullable(restored.getTableId()));
+            if (olapTbl == null) {
+                return new Status(ErrCode.NOT_FOUND, "table " + tblEntry.getKey() + " (id " + restored.getTableId()
+                        + ") has been dropped or replaced by another table");
             }
-            if (isAtomicRestore) {
-                name = tableAliasWithAtomicRestore(name);
-            }
-            Table tbl = db.getTableNullable(name);
-            if (tbl == null || tbl.getType() != TableType.OLAP) {
-                continue;
-            }
-            OlapTable olapTbl = (OlapTable) tbl;
-            RestoredOlapTable restored = new RestoredOlapTable(olapTbl.getId());
             olapTbl.readLock();
             try {
-                for (String partName : tblEntry.getValue().partitions.keySet()) {
-                    Partition part = olapTbl.getPartition(partName, false);
-                    if (part != null) {
-                        restored.getPartitionIds().put(partName, part.getId());
+                for (Map.Entry<String, Long> partEntry : restored.getPartitionIds().entrySet()) {
+                    if (olapTbl.getPartition(partEntry.getValue()) == null) {
+                        return new Status(ErrCode.NOT_FOUND, "partition " + partEntry.getKey() + " (id "
+                                + partEntry.getValue() + ") of table " + tblEntry.getKey()
+                                + " has been dropped or replaced");
                     }
                 }
             } finally {
                 olapTbl.readUnlock();
             }
-            recorded.put(tblEntry.getKey(), restored);
         }
-        restoredOlapTables = recorded;
+        return Status.OK;
+    }
+
+    // The name that the table of the backup has once it is restored: the alias if there is one.
+    private String restoredTableName(String backupTableName) {
+        String name = jobInfo.getAliasByOriginNameIfSet(backupTableName);
+        return Env.isStoredTableNamesLowerCase() ? name.toLowerCase() : name;
     }
 
     // The OLAP table that the table of the backup is restored as, by name, null if there is none.
@@ -4853,7 +4978,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     // The table that this job restored for the table of the backup, null if it is not there (any more) or not an
-    // OLAP table. By the recorded id, or by name in a job committed without the record.
+    // OLAP table. By the id that was fixed when the job was prepared, or by name in a job that has no record.
     private OlapTable findRestoredOlapTable(Database db, String backupTableName) {
         if (restoredOlapTables == null) {
             return findOlapTableByName(db, backupTableName);
@@ -4866,14 +4991,24 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return tbl == null || tbl.getType() != TableType.OLAP ? null : (OlapTable) tbl;
     }
 
-    // Whether the table of the id is the one that this job restored for the table of the backup of the name: the one
-    // with the id that the master recorded, or any table of that name in a job committed without the record.
-    private boolean isRestoredOlapTable(String backupTableName, long tableId) {
+    // Whether the table is the one that this job restored for the table of the backup: the one of the id that was
+    // fixed when the job was prepared, or the one of the name in a job that has no record.
+    private boolean isRestoredOlapTable(String backupTableName, Table table) {
         if (restoredOlapTables == null) {
-            return true;
+            return table.getName().equals(restoredTableName(backupTableName));
         }
         RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
-        return restored != null && restored.getTableId() == tableId;
+        return restored != null && restored.getTableId() == table.getId();
+    }
+
+    // The name in the backup of the table that this job restored as the table, null if it did not restore the table.
+    private String findBackupTableNameOfRestoredTable(Table table) {
+        for (String backupTableName : jobInfo.backupOlapTableObjects.keySet()) {
+            if (isRestoredOlapTable(backupTableName, table)) {
+                return backupTableName;
+            }
+        }
+        return null;
     }
 
     // The partition that this job restored for the partition of the backup, in the table that
@@ -4892,10 +5027,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * job info of this job, and never inherited from the backup meta. Called on both master and replay.
      *
      * <p>It is written to the tables and partitions that this job restored, found by the ids that the master fixed
-     * where it committed the job (recordRestoredOlapTables), not by name: the tables are released by now, and a
+     * where it prepared the job (restoredOlapTables), not by name: the tables are released by now, and a
      * table that is not the one restored, which a DDL has put under the name meanwhile, must neither get the lineage
-     * nor adopt the state token of the backup, on the master and on a follower alike. A job committed by a frontend
-     * which did not record them is stamped by name, as that frontend did.
+     * nor adopt the state token of the backup, on the master and on a follower alike. A job prepared by a frontend
+     * which did not fix them is stamped by name, as that frontend did.
      */
     @VisibleForTesting
     void stampRestoreLineage(Database db, long restoreTime) {
@@ -4946,8 +5081,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      * </ul>
      */
     private void stampStateToken(OlapTable olapTbl, Partition part, BackupPartitionInfo partInfo) {
-        if (PartitionStateToken.isTainted(part)) {
-            LOG.info("restore: partition {} is tainted, it keeps the taint, job: {}", part.getId(), jobId);
+        if (PartitionStateToken.isTaintedOrHasPendingIndexJob(part)) {
+            LOG.info("restore: partition {} is tainted or has a pending inverted index job ({}), keeps it, job: {}",
+                    part.getId(), part.getStateToken(), jobId);
             return;
         }
         if (!stampStateTokens) {
@@ -4986,9 +5122,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     /**
      * Non-atomic restore: the partitions in restoredVersionInfo that are downloaded as a whole (not an incremental
      * append, whose base is the local data) get all their replicas from the backup, so their taint is cleared
-     * (invalid until stampStateToken). Done on the master where the DOWNLOAD state is logged, and on the replay of
-     * that log. If the job is cancelled from then on, the partitions are tainted again (taintOverwrittenPartitions),
-     * as their tablets may be in part moved.
+     * (invalid until stampStateToken), and so are the inverted index jobs that are pending in their state token (what
+     * is left of a job that a restart of the frontend lost, see PartitionStateToken, which is why no partition with a
+     * pending job is kept or appended to, see RestoreReuseJudge#checkIndexChangeJob). Done on the master where the
+     * DOWNLOAD state is logged, and on the replay of that log. If the job is cancelled from then on, the partitions
+     * are tainted again (taintOverwrittenPartitions), as their tablets may be in part moved.
      *
      * <p>An operation that taints holds the write lock of the table and logs under it. Where the master logs the
      * DOWNLOAD journal (logDownloadJournalIfUnchanged), it write locks the tables of getTablesToClearTaint() together
@@ -5008,7 +5146,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             Preconditions.checkState(tbl.isWriteLockHeldByCurrentThread(), tbl.getName());
             for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = ((OlapTable) tbl).getPartition(partId);
-                if (part != null && PartitionStateToken.isTainted(part)
+                if (part != null && PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
                         && !isIncrementalPartition(tbl.getId(), partId)) {
                     part.setStateToken(PartitionStateToken.invalid());
                     taintClearedPartitionIds.add(partId);
@@ -5040,7 +5178,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return tables;
     }
 
-    // whether a partition of the table in restoredVersionInfo is tainted, under the read lock of the table
+    // whether a partition of the table in restoredVersionInfo is tainted, or has an inverted index job pending in its
+    // state token, which a download clears (clearTaintOfDownloadedPartitions), under the read lock of the table
     private boolean hasTaintedPartitionToDownload(OlapTable tbl) {
         if (!tbl.readLockIfExist()) {
             return false;
@@ -5048,7 +5187,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         try {
             for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = tbl.getPartition(partId);
-                if (part != null && PartitionStateToken.isTainted(part)
+                if (part != null && PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
                         && !isIncrementalPartition(tbl.getId(), partId)) {
                     return true;
                 }
@@ -5226,7 +5365,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             restoredPartitions.clear();
             restoredTbls.clear();
             restoredResources.clear();
-            // fixed where the commit started, which has failed: nothing is stamped by a cancelled job
+            // fixed where the job was prepared, and the job is cancelled: nothing is stamped by it
             restoredOlapTables = null;
             clearReuseWorkingState();
 
@@ -5719,11 +5858,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     protected void setTableStateToNormalAndUpdateProperties(Database db, boolean committed, boolean isReplay) {
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
-            // A committed job finds the tables and the partitions that it restored by the ids that the master recorded
-            // where it committed (see recordRestoredOlapTables), as its replay runs after the journals of the DDLs that
-            // ran since the master released the tables, and a name may stand for another table by then. A job that is
-            // rolled back finds the tables that it set to RESTORE, or that it is going to replace, by name: the
-            // recorded ones of an atomic restore are the staging tables.
+            // A committed job finds the tables and the partitions that it restored by the ids that the master fixed
+            // where it prepared the job (see restoredOlapTables), as its replay runs after the journals of the DDLs
+            // that ran since the master released the tables, and a name may stand for another table by then. A job
+            // that is rolled back finds the tables that it set to RESTORE, or that it is going to replace, by name:
+            // the fixed ones of an atomic restore are the staging tables.
             OlapTable olapTbl = committed ? findRestoredOlapTable(db, tableName) : findOlapTableByName(db, tableName);
             if (olapTbl == null) {
                 LOG.warn("table {} is not found and skip set state to normal", tableName);
