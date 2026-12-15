@@ -60,7 +60,15 @@ public class ExternalDatabaseResetTest {
         Mockito.when(catalog.listTableNames(null, "db")).thenReturn(Collections.singletonList("OldOrders"))
                 .thenReturn(Collections.singletonList("NewOrders"));
         Mockito.when(catalog.fromRemoteTableName(Mockito.eq("db"), Mockito.anyString())).thenReturn("orders");
-        TestExternalDatabase db = new TestExternalDatabase(catalog, 1L, "db", "db");
+        TestExternalDatabase db = new TestExternalDatabase(catalog, 1L, "db", "db") {
+            @Override
+            public void setLastUpdateTime(long lastUpdateTime) {
+                // The table cache is installed, but initialization is still in progress.
+                Assert.assertFalse(isTableCacheReset());
+                super.setLastUpdateTime(lastUpdateTime);
+            }
+        };
+        Assert.assertFalse(db.isTableCacheReset());
         long tableId = Util.genIdByName("catalog", "db", "orders");
 
         Env env = Mockito.mock(Env.class);
@@ -84,7 +92,9 @@ public class ExternalDatabaseResetTest {
 
             Mockito.doAnswer(call -> {
                 Assert.assertFalse(Thread.holdsLock(db));
+                Assert.assertTrue(db.isTableCacheReset());
                 Assert.assertEquals("NewOrders", db.getTableNullable("orders").getRemoteName());
+                Assert.assertFalse(db.isTableCacheReset());
                 return null;
             }).when(manager).invalidateDbCache(7L, "db");
 

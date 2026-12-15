@@ -20,6 +20,7 @@ package org.apache.doris.service;
 
 import org.apache.doris.analysis.CreateDbStmt;
 import org.apache.doris.analysis.CreateTableStmt;
+import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -29,12 +30,16 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.InternalCatalog.CtasRollbackResult;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.ha.MasterInfo;
 import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.tablefunction.BackendsTableValuedFunction;
 import org.apache.doris.thrift.TBackendsMetadataParams;
@@ -75,6 +80,7 @@ import org.apache.doris.thrift.TShowUserRequest;
 import org.apache.doris.thrift.TShowUserResult;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTableStatus;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.UtFrameUtils;
 
@@ -129,6 +135,24 @@ public class FrontendServiceImplTest {
     private static void createTable(String sql) throws Exception {
         CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
         Env.getCurrentEnv().createTable(createTableStmt);
+    }
+
+    @Test
+    public void testCancellationBeforeForwardRegistration() {
+        FrontendServiceImpl.ForwardedQueries queries = new FrontendServiceImpl.ForwardedQueries();
+        TUniqueId id = new TUniqueId(1, 2);
+        ConnectContext first = Mockito.mock(ConnectContext.class);
+        queries.cancel(id, Status.TIMEOUT, true);
+        queries.cancel(id, Status.CANCELLED, true);
+        queries.register(id, first);
+        Mockito.verify(first).cancelForwardedQuery(Status.TIMEOUT);
+        queries.remove(id, first);
+
+        ConnectContext next = Mockito.mock(ConnectContext.class);
+        queries.register(id, next);
+        Mockito.verify(next, Mockito.never()).cancelForwardedQuery(Mockito.any());
+        queries.cancel(id, Status.CANCELLED, true);
+        Mockito.verify(next).cancelForwardedQuery(Status.CANCELLED);
     }
 
     @Test
@@ -477,6 +501,74 @@ public class FrontendServiceImplTest {
         Assert.assertEquals(partition.getStatus().getStatusCode(), TStatusCode.OK);
         List<Partition> pbs = (List<Partition>) table.getAllPartitions();
         Assert.assertEquals(pbs.size(), 1);
+    }
+
+    @Test
+    public void testCtasAutoPartitionDoesNotAdoptAnotherWritersPartition() throws Exception {
+        FrontendServiceImpl service = new FrontendServiceImpl(exeEnv);
+        InternalCatalog catalog = Env.getCurrentInternalCatalog();
+        Database db = catalog.getDbOrAnalysisException("test");
+        for (String mismatch : Arrays.asList("query", "txn", "published")) {
+            CreateTableStmt stmt = createAutoPartitionTarget("ctas_auto_" + mismatch);
+            OlapTable table = (OlapTable) db.getTableNullable(stmt.getCreatedOlapTableId());
+            TUniqueId queryId = new TUniqueId(43, table.getId());
+            long txnId = 1234L;
+            registerCtasQuery(stmt, queryId, txnId);
+            try {
+                TUniqueId firstQuery = mismatch.equals("query") ? new TUniqueId(44, table.getId()) : queryId;
+                long firstTxn = mismatch.equals("txn") ? txnId + 1 : txnId;
+                Assert.assertEquals(TStatusCode.OK, service.createPartition(
+                        autoPartitionRequest(stmt, firstQuery, firstTxn, "a")).getStatus().getStatusCode());
+                if (mismatch.equals("published")) {
+                    table.writeLock();
+                    try {
+                        Partition partition = table.getPartitions().iterator().next();
+                        partition.setNextVersion(partition.getNextVersion() + 1);
+                        partition.updateVisibleVersion(partition.getCommittedVersion());
+                    } finally {
+                        table.writeUnlock();
+                    }
+                }
+                // Retrying the same value must not claim an existing partition or reset its version.
+                Assert.assertEquals(TStatusCode.OK, service.createPartition(
+                        autoPartitionRequest(stmt, queryId, txnId, "a")).getStatus().getStatusCode());
+            } finally {
+                QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+            }
+            Assert.assertEquals(CtasRollbackResult.SKIPPED_CHANGED,
+                    catalog.tryRollbackCreatedOlapTable(stmt.getCtasRollbackGuard()));
+            Assert.assertSame(table, db.getTableNullable(table.getId()));
+        }
+    }
+
+    private CreateTableStmt createAutoPartitionTarget(String name) throws Exception {
+        String sql = "create table test." + name + " (k varchar(20) not null) duplicate key(k) "
+                + "auto partition by list(k) () distributed by hash(k) buckets 1 properties('replication_num'='1')";
+        CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseAndAnalyzeStmt(sql, connectContext);
+        stmt.enableCtasRollbackGuard();
+        Assert.assertFalse(Env.getCurrentEnv().createTable(stmt));
+        return stmt;
+    }
+
+    private void registerCtasQuery(CreateTableStmt stmt, TUniqueId queryId, long txnId) throws Exception {
+        Coordinator coordinator = new Coordinator(0L, queryId, new DescriptorTable(), Collections.emptyList(),
+                Collections.emptyList(), "UTC", false, false);
+        coordinator.setTxnId(txnId);
+        coordinator.setCtasRollbackGuard(stmt.getCtasRollbackGuard());
+        QeProcessorImpl.INSTANCE.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coordinator));
+    }
+
+    private TCreatePartitionRequest autoPartitionRequest(CreateTableStmt stmt, TUniqueId queryId, long txnId,
+            String... values) {
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDbId(stmt.getCreatedOlapTableDbId());
+        request.setTableId(stmt.getCreatedOlapTableId());
+        request.setQueryId(queryId);
+        request.setTxnId(txnId);
+        for (String value : values) {
+            request.addToPartitionValues(Collections.singletonList(new TNullableStringLiteral().setValue(value)));
+        }
+        return request;
     }
 
     @Test

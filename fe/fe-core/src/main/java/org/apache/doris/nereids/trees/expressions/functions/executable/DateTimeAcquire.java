@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.executable;
 
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.ExecFunction;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -26,24 +27,28 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.util.DateUtils;
 
 import java.time.LocalDateTime;
-import java.time.ZoneId;
+import java.time.ZoneOffset;
 
 /**
  * executable functions:
  * unclassified date function
  */
 public class DateTimeAcquire {
+    private static LocalDateTime localNow() {
+        return LocalDateTime.ofInstant(StatementContext.currentInstant(), DateUtils.getTimeZone());
+    }
+
     /**
      * date acquire function: now
      */
     @ExecFunction(name = "now")
     public static Expression now() {
-        return DateTimeLiteral.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateTimeLiteral.fromJavaDateType(localNow());
     }
 
     @ExecFunction(name = "now")
     public static Expression now(IntegerLiteral precision) {
-        return DateTimeV2Literal.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()),
+        return DateTimeV2Literal.fromJavaDateType(localNow(),
                 precision.getValue());
     }
 
@@ -52,12 +57,12 @@ public class DateTimeAcquire {
      */
     @ExecFunction(name = "current_timestamp")
     public static Expression currentTimestamp() {
-        return DateTimeLiteral.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateTimeLiteral.fromJavaDateType(localNow());
     }
 
     @ExecFunction(name = "current_timestamp")
     public static Expression currentTimestamp(IntegerLiteral precision) {
-        return DateTimeV2Literal.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()), precision.getValue());
+        return DateTimeV2Literal.fromJavaDateType(localNow(), precision.getValue());
     }
 
     /**
@@ -65,12 +70,12 @@ public class DateTimeAcquire {
      */
     @ExecFunction(name = "localtime")
     public static Expression localTime() {
-        return DateTimeLiteral.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateTimeLiteral.fromJavaDateType(localNow());
     }
 
     @ExecFunction(name = "localtimestamp")
     public static Expression localTimestamp() {
-        return DateTimeV2Literal.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateTimeV2Literal.fromJavaDateType(localNow());
     }
 
     /**
@@ -78,12 +83,12 @@ public class DateTimeAcquire {
      */
     @ExecFunction(name = "curdate")
     public static Expression curDate() {
-        return DateLiteral.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateLiteral.fromJavaDateType(localNow());
     }
 
     @ExecFunction(name = "current_date")
     public static Expression currentDate() {
-        return DateLiteral.fromJavaDateType(LocalDateTime.now(DateUtils.getTimeZone()));
+        return DateLiteral.fromJavaDateType(localNow());
     }
 
     // comment these function temporally until we support TimeLiteral
@@ -105,7 +110,7 @@ public class DateTimeAcquire {
      */
     @ExecFunction(name = "unix_timestamp")
     public static Expression unixTimestamp() {
-        return new IntegerLiteral((int) (System.currentTimeMillis() / 1000L));
+        return new IntegerLiteral((int) StatementContext.currentInstant().getEpochSecond());
     }
 
     /**
@@ -113,6 +118,7 @@ public class DateTimeAcquire {
      */
     @ExecFunction(name = "utc_timestamp")
     public static Expression utcTimestamp() {
-        return DateTimeLiteral.fromJavaDateType(LocalDateTime.now(ZoneId.of("UTC+0")));
+        return DateTimeLiteral.fromJavaDateType(
+                LocalDateTime.ofInstant(StatementContext.currentInstant(), ZoneOffset.UTC));
     }
 }

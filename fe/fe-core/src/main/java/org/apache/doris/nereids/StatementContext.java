@@ -21,24 +21,35 @@ import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.constraint.TableIdentifier;
+import org.apache.doris.cluster.ClusterNamespace;
 import org.apache.doris.common.FormatOptions;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalSplitPreparation;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.analysis.ColumnAliasGenerator;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -56,10 +67,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.Statistics;
+import org.apache.doris.thrift.TQueryGlobals;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
@@ -68,6 +81,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
@@ -75,6 +89,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.Closeable;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
@@ -119,6 +134,10 @@ public class StatementContext implements Closeable {
     @GuardedBy("this")
     private final Map<String, Supplier<Object>> contextCacheMap = Maps.newLinkedHashMap();
 
+    // Shared by CTAS schema inference, preview, final planning and the single retry.
+    private Instant statementInstant;
+    private Set<SelectHintSetVar> earlySplitHints = Collections.emptySet();
+
     private OriginStatement originStatement;
     // NOTICE: we set the plan parsed by DorisParser to parsedStatement and if the plan is command, create a
     // LogicalPlanAdapter with the logical plan in the command.
@@ -140,9 +159,9 @@ public class StatementContext implements Closeable {
     private boolean hasUnknownColStats = false;
 
     private final IdGenerator<ExprId> exprIdGenerator;
-    private final IdGenerator<ObjectId> objectIdGenerator = ObjectId.createGenerator();
-    private final IdGenerator<RelationId> relationIdGenerator = RelationId.createGenerator();
-    private final IdGenerator<CTEId> cteIdGenerator = CTEId.createGenerator();
+    private final IdGenerator<ObjectId> objectIdGenerator;
+    private final IdGenerator<RelationId> relationIdGenerator;
+    private final IdGenerator<CTEId> cteIdGenerator;
     private final IdGenerator<TableId> talbeIdGenerator = TableId.createGenerator();
 
     private final Map<CTEId, Set<LogicalCTEConsumer>> cteIdToConsumers = new HashMap<>();
@@ -153,7 +172,7 @@ public class StatementContext implements Closeable {
     private final Map<CTEId, LogicalPlan> rewrittenCteProducer = new HashMap<>();
     private final Map<CTEId, LogicalPlan> rewrittenCteConsumer = new HashMap<>();
     private final Set<String> viewDdlSqlSet = Sets.newHashSet();
-    private final SqlCacheContext sqlCacheContext;
+    private SqlCacheContext sqlCacheContext;
 
     // generate for next id for prepared statement's placeholders, which is connection level
     private final IdGenerator<PlaceholderId> placeHolderIdGenerator = PlaceholderId.createGenerator();
@@ -228,6 +247,7 @@ public class StatementContext implements Closeable {
     private boolean privChecked;
 
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
+    private Map<List<String>, CtasSourceSnapshot> ctasSources = Collections.emptyMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
@@ -260,19 +280,227 @@ public class StatementContext implements Closeable {
      * StatementContext
      */
     public StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId) {
+        this(connectContext, originStatement, initialId, null);
+    }
+
+    private StatementContext(ConnectContext connectContext, OriginStatement originStatement, int initialId,
+            StatementContext original) {
         this.connectContext = connectContext;
         this.originStatement = originStatement;
-        exprIdGenerator = ExprId.createGenerator(initialId);
-        if (connectContext != null && connectContext.getSessionVariable() != null
-                && CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
-            // cannot set the queryId here because the queryId for the current query is set in the subsequent steps.
-            this.sqlCacheContext = new SqlCacheContext(
-                    connectContext.getCurrentUserIdentity());
-            if (originStatement != null) {
-                this.sqlCacheContext.setOriginSql(originStatement.originStmt);
+        exprIdGenerator = original == null ? ExprId.createGenerator(initialId) : original.exprIdGenerator;
+        objectIdGenerator = original == null ? ObjectId.createGenerator() : original.objectIdGenerator;
+        relationIdGenerator = original == null ? RelationId.createGenerator() : original.relationIdGenerator;
+        cteIdGenerator = original == null ? CTEId.createGenerator() : original.cteIdGenerator;
+        sqlCacheContext = createSqlCacheContext();
+    }
+
+    private SqlCacheContext createSqlCacheContext() {
+        if (connectContext == null || connectContext.getSessionVariable() == null
+                || !CacheAnalyzer.canUseSqlCache(connectContext.getSessionVariable())) {
+            return null;
+        }
+        SqlCacheContext cacheContext = new SqlCacheContext(connectContext.getCurrentUserIdentity());
+        if (originStatement != null) {
+            cacheContext.setOriginSql(originStatement.originStmt);
+        }
+        return cacheContext;
+    }
+
+    public boolean markEarlySplitHint(SelectHintSetVar hint) {
+        if (earlySplitHints.isEmpty()) {
+            earlySplitHints = Sets.newIdentityHashSet();
+        }
+        return earlySplitHints.add(hint);
+    }
+
+    public boolean hasEarlySplitHint(SelectHintSetVar hint) {
+        return earlySplitHints.contains(hint);
+    }
+
+    /** The outer query retry reuses the parsed hints after restoring the original session variables. */
+    public void clearEarlySplitHints() {
+        earlySplitHints = Collections.emptySet();
+    }
+
+    void pinStatementTime(Instant instant) {
+        if (statementInstant == null) {
+            statementInstant = instant;
+        }
+    }
+
+    /** Use a stable instant only for admitted multi-pass statements. */
+    public static Instant currentInstant() {
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        return statement == null || statement.statementInstant == null ? Instant.now() : statement.statementInstant;
+    }
+
+    /** Keep remote constant folding and execution on the same clock as the FE. */
+    public static void applyStatementTime(ConnectContext context, TQueryGlobals globals) {
+        StatementContext statement = context.getStatementContext();
+        if (statement != null && statement.statementInstant != null) {
+            Instant instant = statement.statementInstant;
+            globals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(instant));
+            globals.setTimestampMs(instant.toEpochMilli());
+            globals.setNanoSeconds(instant.getNano());
+        }
+    }
+
+    StatementContext newExternalSplitPreview() {
+        StatementContext preview = new StatementContext(connectContext, originStatement, 0, this);
+        preview.snapshots.putAll(snapshots);
+        preview.ctasSources = ctasSources;
+        preview.statementInstant = statementInstant;
+        preview.earlySplitHints = earlySplitHints;
+        preview.parsedStatement = parsedStatement;
+        return preview;
+    }
+
+    <T> T collectExternalSplitRequests(Supplier<T> collect) {
+        try {
+            return collect.get();
+        } finally {
+            releasePlannerResources();
+        }
+    }
+
+    void clearCollectedTables() {
+        tables.clear();
+        insertTargetTables.clear();
+        mtmvRelatedTables.clear();
+        candidateMTMVs.clear();
+        viewInfos.clear();
+        externalTablePreloadInfos.clear();
+        insertTargetSchema.clear();
+    }
+
+    /**
+     * Reset the discarded planning attempt on the statement context shared by the planner and executor.
+     * Keep the parsed inputs, ID generators, timeout and pinned snapshots for unchanged bindings.
+     */
+    synchronized void resetForPlanRetry() {
+        clearCollectedTables();
+        externalMetadataPreloadResult = null;
+        cteIdToConsumers.clear();
+        cteIdToOutputIds.clear();
+        consumerIdToFilters.clear();
+        cteIdToConsumerGroup.clear();
+        rewrittenCteProducer.clear();
+        rewrittenCteConsumer.clear();
+        joinCount = 0;
+        maxNAryInnerJoin = 0;
+        isDpHyp = false;
+        hasNondeterministic = false;
+        hasUnknownColStats = false;
+        disableJoinReorderReason = null;
+        joinFilters.clear();
+        hints.clear();
+        hintForcePreAggOn = false;
+        keySlots.clear();
+        tableIdMapping.clear();
+        relationIdToStatisticsMap.clear();
+        tableUsedPartitionNameMap.clear();
+        mvCanRewritePartitionsMap.clear();
+        viewDdlSqlSet.clear();
+        isShortCircuitQuery = false;
+        shortCircuitQueryContext = null;
+        privChecked = false;
+        contextCacheMap.clear();
+        disableRules = null;
+        materializedViewStopwatch.reset();
+        materializedViewRewriteDuration = 0L;
+        SqlCacheContext newCacheContext = createSqlCacheContext();
+        if (newCacheContext != null && sqlCacheContext != null) {
+            // Cache lookup before planning may already have selected a variable-aware cache key.
+            newCacheContext.setCacheKeyType(sqlCacheContext.getCacheKeyType());
+        }
+        sqlCacheContext = newCacheContext;
+    }
+
+    void discardSnapshotsForReplacedTables(Map<List<String>, TableIf> previousBindings) {
+        // Snapshot keys are name-based; retain the statement's snapshot only for the same table object.
+        previousBindings.forEach((name, table) -> {
+            if (table instanceof MvccTable && table != tables.get(name)) {
+                snapshots.remove(new MvccTableInfo(table));
             }
-        } else {
-            this.sqlCacheContext = null;
+        });
+    }
+
+    // CTAS expands SELECT * before creating the target. Its INSERT binds those columns positionally.
+    // Capture the original schema under the source locks and keep it across recollection and retries.
+    void pinCtasSources() {
+        ImmutableMap.Builder<List<String>, CtasSourceSnapshot> sources = ImmutableMap.builder();
+        tables.forEach((name, table) -> {
+            if (table instanceof OlapTable) {
+                sources.put(ImmutableList.copyOf(name), new CtasSourceSnapshot((OlapTable) table));
+            }
+        });
+        ctasSources = sources.build();
+        // A source can be replaced between initial collection and acquiring its read lock.
+        verifyOlapBindings(tables);
+    }
+
+    private static final class CtasSourceSnapshot {
+        private final OlapTable table;
+        private final long tableId;
+        private final long baseIndexId;
+        private final int schemaVersion;
+
+        private CtasSourceSnapshot(OlapTable table) {
+            this.table = table;
+            tableId = table.getId();
+            baseIndexId = table.getBaseIndexId();
+            schemaVersion = table.getBaseSchemaVersion();
+        }
+
+        private boolean matches(TableIf current) {
+            return table == current && tableId == table.getId() && baseIndexId == table.getBaseIndexId()
+                    && schemaVersion == table.getBaseSchemaVersion();
+        }
+    }
+
+    // Before acquiring locks only compare object identity. Check the schema once the locks are held.
+    void verifyCtasSourceBindings() {
+        ctasSources.forEach((name, source) -> {
+            if (tables.get(name) != source.table) {
+                throw ctasSourceChanged(name);
+            }
+        });
+    }
+
+    private static AnalysisException ctasSourceChanged(List<String> name) {
+        return new AnalysisException("CTAS source table metadata changed after schema inference. Retry the statement: "
+                + String.join(".", name));
+    }
+
+    void verifyCollectedOlapBindings() {
+        verifyOlapBindings(tables);
+        verifyOlapBindings(mtmvRelatedTables);
+    }
+
+    private void verifyOlapBindings(Map<List<String>, TableIf> bindings) {
+        for (Map.Entry<List<String>, TableIf> binding : bindings.entrySet()) {
+            if (binding.getValue() instanceof OlapTable) {
+                List<String> name = binding.getKey();
+                CtasSourceSnapshot source = ctasSources.get(name);
+                TableIf current;
+                try {
+                    current = RelationUtil.getTable(name, connectContext.getEnv());
+                } catch (AnalysisException e) {
+                    if (source != null) {
+                        throw ctasSourceChanged(name);
+                    }
+                    throw new NereidsPlanner.RetryPaimonPlanning(
+                            "OLAP table disappeared during split planning: " + String.join(".", name));
+                }
+                if (source != null && (current != binding.getValue() || !source.matches(current))) {
+                    throw ctasSourceChanged(name);
+                }
+                if (current != binding.getValue()) {
+                    throw new NereidsPlanner.RetryPaimonPlanning(
+                            "OLAP table changed during split planning: " + String.join(".", name));
+                }
+            }
         }
     }
 
@@ -354,7 +582,46 @@ public class StatementContext implements Closeable {
         }
         return tables.computeIfAbsent(tableQualifier, k -> PlanningDiagnostics.operation(connectContext,
                 "resolve_table", () -> String.join(".", k), -1,
-                () -> RelationUtil.getTable(k, connectContext.getEnv())));
+                () -> resolveTable(k)));
+    }
+
+    private TableIf resolveTable(List<String> name) {
+        PlanningDeadline deadline = PlanningDeadline.forContext(connectContext);
+        if (!deadline.isActive() || InternalCatalog.INTERNAL_CATALOG_NAME.equals(name.get(0))) {
+            return RelationUtil.getTable(name, connectContext.getEnv());
+        }
+        // Never initialize a catalog/database or list tables synchronously on the planning thread.
+        deadline.check();
+        CatalogIf<?> catalog = connectContext.getCatalog(name.get(0));
+        if (!(catalog instanceof PaimonExternalCatalog) || !((PaimonExternalCatalog) catalog).isInitialized()) {
+            throw NereidsPlanner.paimonBindingChanged(name);
+        }
+        String dbName = ClusterNamespace.getNameFromFullName(name.get(1));
+        String tableName = name.get(2);
+        ExternalDatabase<?> db = ((PaimonExternalCatalog) catalog).getDbForReplay(dbName).orElse(null);
+        if (db != null) {
+            // A name-only lookup can recreate an evicted database without initializing its tables.
+            // Only a reset of an existing table cache requires an immediate retry.
+            if (db.isTableCacheReset()) {
+                throw NereidsPlanner.paimonBindingChanged(name);
+            }
+            TableIf cached = db.getTableForReplay(tableName).orElse(null);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        // A small MetaCache may evict a database or table within one SQL. Bound the reload and let
+        // verifySplitBindings check the reloaded identity before reusing the original snapshot.
+        try {
+            return ExternalSplitPreparation.loadSharedMetadata(deadline, () -> {
+                DatabaseIf<?> reloaded = catalog.getDbOrException(dbName,
+                        missing -> NereidsPlanner.paimonBindingChanged(name));
+                deadline.check();
+                return reloaded.getTableOrException(tableName, missing -> NereidsPlanner.paimonBindingChanged(name));
+            });
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
     }
 
     /**
@@ -635,7 +902,12 @@ public class StatementContext implements Closeable {
     /**
      * lock all table collect by TableCollector
      */
-    public synchronized void lock() {
+    public void lock() {
+        lock(null);
+    }
+
+    /** Lock collected tables within the statement planning deadline. */
+    public synchronized void lock(PlanningDeadline deadline) {
         if (!needLockTables
                 || (tables.isEmpty() && mtmvRelatedTables.isEmpty() && insertTargetTables.isEmpty())
                 || !plannerResources.isEmpty()) {
@@ -647,31 +919,42 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
-        while (!tableIfs.isEmpty()) {
-            TableIf tableIf = tableIfs.poll();
-            if (!tableIf.needReadLockWhenPlan()) {
-                continue;
+        try {
+            while (!tableIfs.isEmpty()) {
+                TableIf tableIf = tableIfs.poll();
+                if (!tableIf.needReadLockWhenPlan()) {
+                    continue;
+                }
+                String fullTableName = tableIf.getNameWithFullQualifiers();
+                PlanningDiagnostics.operation(connectContext, "read_lock_wait", fullTableName,
+                        TimeUnit.MINUTES.toMillis(1), () -> {
+                            boolean acquired = deadline == null ? tableIf.tryReadLock(1, TimeUnit.MINUTES)
+                                    : deadline.tryReadLock(tableIf, 1, TimeUnit.MINUTES);
+                            if (!acquired) {
+                                throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
+                            }
+                            return null;
+                        });
+                PlanningDiagnostics diagnostics = PlanningDiagnostics.current(connectContext);
+                PlanningDiagnostics.LockHold hold =
+                        diagnostics == null ? null : diagnostics.acquiredLock(fullTableName);
+                String resourceName = "tableReadLock(" + fullTableName + ")";
+                plannerResources.push(new CloseableResource(
+                        resourceName, Thread.currentThread().getName(),
+                        originStatement == null ? null : originStatement.originStmt, () -> {
+                            tableIf.readUnlock();
+                            if (hold != null) {
+                                hold.close();
+                            }
+                        }));
             }
-            String fullTableName = tableIf.getNameWithFullQualifiers();
-            PlanningDiagnostics.operation(connectContext, "read_lock_wait", fullTableName,
-                    TimeUnit.MINUTES.toMillis(1), () -> {
-                        if (!tableIf.tryReadLock(1, TimeUnit.MINUTES)) {
-                            close();
-                            throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
-                        }
-                        return null;
-                    });
-            PlanningDiagnostics diagnostics = PlanningDiagnostics.current(connectContext);
-            PlanningDiagnostics.LockHold hold = diagnostics == null ? null : diagnostics.acquiredLock(fullTableName);
-            String resourceName = "tableReadLock(" + fullTableName + ")";
-            plannerResources.push(new CloseableResource(
-                    resourceName, Thread.currentThread().getName(),
-                    originStatement == null ? null : originStatement.originStmt, () -> {
-                        tableIf.readUnlock();
-                        if (hold != null) {
-                            hold.close();
-                        }
-                    }));
+        } catch (RuntimeException e) {
+            try {
+                close();
+            } catch (RuntimeException releaseFailure) {
+                e.addSuppressed(releaseFailure);
+            }
+            throw e;
         }
     }
 

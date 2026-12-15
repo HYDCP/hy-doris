@@ -25,7 +25,10 @@ import org.apache.doris.statistics.BasicAsyncCacheLoader;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.github.benmanes.caffeine.cache.Ticker;
+import com.google.common.annotations.VisibleForTesting;
 import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -33,22 +36,41 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class ExternalRowCountCache {
 
     private static final Logger LOG = LogManager.getLogger(ExternalRowCountCache.class);
-    private final AsyncLoadingCache<RowCountKey, Optional<Long>> rowCountCache;
+    private final AsyncLoadingCache<RowCountKey, CachedRowCount> rowCountCache;
+    private final Ticker ticker;
+    private final long refreshAfterWriteNanos;
 
     public ExternalRowCountCache(ExecutorService executor) {
-        // 1. set expireAfterWrite to 1 day, avoid too many entries
-        // 2. set refreshAfterWrite to 10min(default), so that the cache will be refreshed after 10min
+        this(executor, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    public ExternalRowCountCache(ExecutorService executor, Ticker ticker) {
+        this.ticker = ticker;
+        long refreshSeconds = TimeUnit.MINUTES.toSeconds(Config.external_cache_refresh_time_minutes);
+        refreshAfterWriteNanos = TimeUnit.SECONDS.toNanos(refreshSeconds);
         CacheFactory rowCountCacheFactory = new CacheFactory(
                 OptionalLong.of(Config.external_cache_expire_time_seconds_after_access),
-                OptionalLong.of(Config.external_cache_refresh_time_minutes * 60),
+                OptionalLong.of(refreshSeconds),
                 Config.max_external_table_row_count_cache_num,
                 false,
-                null);
-        rowCountCache = rowCountCacheFactory.buildAsyncCache(new RowCountCacheLoader(), executor);
+                ticker);
+        RowCountCacheLoader loader = new RowCountCacheLoader();
+        rowCountCache = rowCountCacheFactory.buildAsyncCache((key, pool) -> loader.asyncLoad(key, pool)
+                .thenApply(value -> value == null ? null
+                        : new CachedRowCount(value.orElse(TableIf.UNKNOWN_ROW_COUNT), ticker.read())), executor);
+    }
+
+    // Keep age and count together. Quiet reads must not trigger the cache's asynchronous refresh.
+    @RequiredArgsConstructor
+    static final class CachedRowCount {
+        private final long count;
+        private final long loadedNanos;
     }
 
     @Getter
@@ -96,13 +118,7 @@ public class ExternalRowCountCache {
                     LOG.warn(message);
                 }
 
-                // Return Optional.empty() will cache this empty value in memory,
-                // so we can't try to load the row count until the cache expire.
-                // Throw an exception here will cause too much stack log in fe.out.
-                // So we return null when exception happen.
-                // Null may raise NPE in caller, but that is expected.
-                // We catch that NPE and return a default value -1 without keep the value in cache,
-                // so we can trigger the load function to fetch row count again next time in this exception case.
+                // Caffeine removes null results so the next regular lookup can retry the load.
                 return null;
             }
         }
@@ -116,41 +132,33 @@ public class ExternalRowCountCache {
     public long getCachedRowCount(long catalogId, long dbId, long tableId) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
         try {
-            CompletableFuture<Optional<Long>> f = rowCountCache.get(key);
+            CompletableFuture<CachedRowCount> f = rowCountCache.get(key);
             // Get row count synchronously by default.
             if (ConnectContext.get() == null
-                    || ConnectContext.get().getSessionVariable().fetchHiveRowCountSync) {
-                return f.get().orElse(TableIf.UNKNOWN_ROW_COUNT);
-            } else {
-                if (f.isDone()) {
-                    return f.get().orElse(TableIf.UNKNOWN_ROW_COUNT);
-                }
-                LOG.info("Row count for table {}.{}.{} is still processing.", catalogId, dbId, tableId);
+                    || ConnectContext.get().getSessionVariable().fetchHiveRowCountSync || f.isDone()) {
+                CachedRowCount cached = f.get();
+                return cached == null ? TableIf.UNKNOWN_ROW_COUNT : cached.count;
             }
+            LOG.info("Row count for table {}.{}.{} is still processing.", catalogId, dbId, tableId);
         } catch (Exception e) {
             LOG.warn("Unexpected exception while returning row count", e);
         }
         return TableIf.UNKNOWN_ROW_COUNT;
     }
 
-    /**
-     * Get cached row count for the given table if present. Return -1 if cached not loaded.
-     * This method will not trigger async loading if cache is missing.
-     * @return Cached row count or -1 if not exist
-     */
+    /** Read only a completed estimate. Even getIfPresent can trigger a refresh and a remote scan. */
     public long getCachedRowCountIfPresent(long catalogId, long dbId, long tableId) {
+        return getCachedRowCountIfPresent(catalogId, dbId, tableId, false);
+    }
+
+    /** Callers with a local estimate can skip values due for refresh without starting a remote scan. */
+    public long getCachedRowCountIfPresent(long catalogId, long dbId, long tableId, boolean requireFresh) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
-        try {
-            CompletableFuture<Optional<Long>> f = rowCountCache.getIfPresent(key);
-            if (f == null) {
-                return -1;
-            } else if (f.isDone()) {
-                return f.get().orElse(-1L);
-            }
-        } catch (Exception e) {
-            LOG.warn("Unexpected exception while returning row count if present", e);
+        CachedRowCount cached = rowCountCache.synchronous().policy().getIfPresentQuietly(key);
+        if (cached == null || (requireFresh && ticker.read() - cached.loadedNanos >= refreshAfterWriteNanos)) {
+            return TableIf.UNKNOWN_ROW_COUNT;
         }
-        return -1;
+        return cached.count;
     }
 
 }

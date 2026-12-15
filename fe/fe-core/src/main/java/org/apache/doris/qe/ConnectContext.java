@@ -183,6 +183,8 @@ public class ConnectContext {
     protected volatile ConnectScheduler connectScheduler;
     // Executor
     protected volatile StmtExecutor executor;
+    private final Object forwardedCancellationLock = new Object();
+    private Status pendingForwardedCancellation;
     // Command this connection is processing.
     protected volatile MysqlCommand command;
     // Timestamp in millisecond last command starts at
@@ -858,7 +860,13 @@ public class ConnectContext {
     }
 
     public void setExecutor(StmtExecutor executor) {
-        this.executor = executor;
+        synchronized (forwardedCancellationLock) {
+            if (executor != null && pendingForwardedCancellation != null) {
+                executor.recordPlanningCancellation(pendingForwardedCancellation);
+                pendingForwardedCancellation = null;
+            }
+            this.executor = executor;
+        }
     }
 
     public StmtExecutor getExecutor() {
@@ -1047,7 +1055,7 @@ public class ConnectContext {
     }
 
     // kill operation with no protect by timeout.
-    private void killByTimeout(boolean killConnection) {
+    private void killByTimeout(boolean killConnection, long elapsedMillis) {
         if (killConnection) {
             LOG.warn("kill wait timeout connection, connection type: {}, connectionId: {}, remote: {}, "
                             + "wait timeout: {}",
@@ -1062,8 +1070,12 @@ public class ConnectContext {
                             + " connection type: {}, connectionId: {}",
                     getRemoteHostPortString(), killConnection,
                     getConnectType(), connectionId);
-            executorRef.cancel(new Status(TStatusCode.TIMEOUT,
-                    "query is timeout, killed by timeout checker"));
+            Status reason = new Status(TStatusCode.TIMEOUT, "query is timeout, killed by timeout checker");
+            if (killConnection) {
+                executorRef.cancel(reason);
+            } else {
+                executorRef.cancelByTimeoutChecker(reason, elapsedMillis);
+            }
         }
     }
 
@@ -1072,6 +1084,21 @@ public class ConnectContext {
         if (executorRef != null) {
             executorRef.cancel(cancelReason);
         }
+    }
+
+    /** A forwarding cancellation may arrive after proxy registration but before executor construction. */
+    public void cancelForwardedQuery(Status reason) {
+        StmtExecutor executorRef;
+        synchronized (forwardedCancellationLock) {
+            executorRef = executor;
+            if (executorRef == null) {
+                if (pendingForwardedCancellation == null) {
+                    pendingForwardedCancellation = new Status(reason);
+                }
+                return;
+            }
+        }
+        executorRef.cancel(reason);
     }
 
     // Published independently of StatementContext's monitor, which is held during table-lock acquisition.
@@ -1127,7 +1154,7 @@ public class ConnectContext {
         }
 
         if (killFlag) {
-            killByTimeout(killConnection);
+            killByTimeout(killConnection, delta);
         }
     }
 

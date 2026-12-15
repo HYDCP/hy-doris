@@ -19,6 +19,7 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.GeneratedColumnInfo;
@@ -81,6 +82,10 @@ public class CreateTableStmt extends DdlStmt implements NotFallbackInParser {
 
     protected boolean ifNotExists;
     private boolean isExternal;
+    private long createdOlapTableDbId;
+    private long createdOlapTableId;
+    private boolean guardCtasRollback;
+    private CtasRollbackGuard ctasRollbackGuard;
     private boolean isTemp;
     protected TableName tableName;
     protected List<ColumnDef> columnDefs;
@@ -225,6 +230,32 @@ public class CreateTableStmt extends DdlStmt implements NotFallbackInParser {
 
     public boolean isSetIfNotExists() {
         return ifNotExists;
+    }
+
+    public void enableCtasRollbackGuard() {
+        guardCtasRollback = true;
+    }
+
+    public boolean shouldGuardCtasRollback() {
+        return guardCtasRollback;
+    }
+
+    public CtasRollbackGuard getCtasRollbackGuard() {
+        return ctasRollbackGuard;
+    }
+
+    public void setCreatedOlapTable(long dbId, long tableId, CtasRollbackGuard guard) {
+        ctasRollbackGuard = guard;
+        createdOlapTableDbId = dbId;
+        createdOlapTableId = tableId;
+    }
+
+    public long getCreatedOlapTableDbId() {
+        return createdOlapTableDbId;
+    }
+
+    public long getCreatedOlapTableId() {
+        return createdOlapTableId;
     }
 
     public boolean isExternal() {

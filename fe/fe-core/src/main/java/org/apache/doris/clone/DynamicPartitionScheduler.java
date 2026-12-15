@@ -26,6 +26,7 @@ import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.analysis.RandomDistributionDesc;
 import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DistributionInfo;
@@ -112,8 +113,14 @@ public class DynamicPartitionScheduler extends MasterDaemon {
     }
 
     public void executeDynamicPartitionFirstTime(Long dbId, Long tableId) throws DdlException {
+        executeDynamicPartitionFirstTime(dbId, tableId, null);
+    }
+
+    /** Only synchronous initialization belongs to the creating statement. */
+    public void executeDynamicPartitionFirstTime(Long dbId, Long tableId,
+            CtasRollbackGuard rollbackGuard) throws DdlException {
         List<Pair<Long, Long>> tempDynamicPartitionTableInfo = Lists.newArrayList(Pair.of(dbId, tableId));
-        executeDynamicPartition(tempDynamicPartitionTableInfo, true);
+        executeDynamicPartition(tempDynamicPartitionTableInfo, true, rollbackGuard);
     }
 
     public void registerDynamicPartitionTable(Long dbId, Long tableId) {
@@ -612,6 +619,12 @@ public class DynamicPartitionScheduler extends MasterDaemon {
     // make public just for fe ut
     public void executeDynamicPartition(Collection<Pair<Long, Long>> dynamicPartitionTableInfoCol,
             boolean executeFirstTime) throws DdlException {
+        executeDynamicPartition(dynamicPartitionTableInfoCol, executeFirstTime, null);
+    }
+
+    private void executeDynamicPartition(Collection<Pair<Long, Long>> dynamicPartitionTableInfoCol,
+            boolean executeFirstTime, CtasRollbackGuard rollbackGuard)
+            throws DdlException {
         Iterator<Pair<Long, Long>> iterator = dynamicPartitionTableInfoCol.iterator();
         while (iterator.hasNext()) {
             Pair<Long, Long> tableInfo = iterator.next();
@@ -692,7 +705,18 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                     continue;
                 }
                 try {
+                    Partition expired = null;
+                    if (rollbackGuard != null) {
+                        expired = olapTable.getPartition(dropPartitionClause.getPartitionName(), false);
+                        if (expired == null || !rollbackGuard.matchesInitialPartition(expired)) {
+                            // A concurrent change is outside CTAS ownership. Leave it to normal scheduling.
+                            continue;
+                        }
+                    }
                     Env.getCurrentEnv().dropPartition(db, olapTable, dropPartitionClause);
+                    if (rollbackGuard != null) {
+                        rollbackGuard.recordInitialPartitionDrop(expired.getId());
+                    }
                 } catch (Exception e) {
                     recordDropPartitionFailedMsg(db.getFullName(), tableName, e.getMessage(), olapTable.getId());
                     LOG.warn("db [{}-{}], table [{}-{}]'s dynamic partition has error",
@@ -725,7 +749,7 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                                 Env.getCurrentEnv().addPartition(db, tableName, addPartitionClauses.get(i),
                                     executeFirstTime,
                                     executeFirstTime && Config.isCloudMode() ? generatedPartitionIds.get(i) : 0,
-                                    needWriteEditLog);
+                                    needWriteEditLog, rollbackGuard);
                         if (info == null) {
                             throw new Exception("null persisted partition returned");
                         }

@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.Analyzer;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.StorageBackend;
+import org.apache.doris.catalog.CtasRollbackGuard;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.common.Config;
@@ -42,6 +43,7 @@ import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
@@ -242,6 +244,7 @@ public class Coordinator implements CoordInterface {
     private String trackingUrl;
     // related txnId and label of group commit
     private long txnId;
+    private Pair<Long, CtasRollbackGuard> ctasRollback;
     private String label;
 
     // for export
@@ -352,6 +355,7 @@ public class Coordinator implements CoordInterface {
         this.queryGlobals.setNowString(TimeUtils.getDatetimeFormatWithTimeZone().format(LocalDateTime.now()));
         this.queryGlobals.setTimestampMs(System.currentTimeMillis());
         this.queryGlobals.setNanoSeconds(LocalDateTime.now().getNano());
+        StatementContext.applyStatementTime(context, queryGlobals);
         this.queryGlobals.setLoadZeroTolerance(false);
         if (context.getSessionVariable().getTimeZone().equals("CST")) {
             this.queryGlobals.setTimeZone(TimeUtils.DEFAULT_TIME_ZONE);
@@ -477,6 +481,15 @@ public class Coordinator implements CoordInterface {
 
     public void setTxnId(long txnId) {
         this.txnId = txnId;
+    }
+
+    /** Capture the INSERT transaction before query registration. BE reports can later update txnId. */
+    public void setCtasRollbackGuard(CtasRollbackGuard guard) {
+        ctasRollback = Pair.of(txnId, guard);
+    }
+
+    public CtasRollbackGuard getCtasRollbackGuard(long requestTxnId) {
+        return ctasRollback != null && ctasRollback.first == requestTxnId ? ctasRollback.second : null;
     }
 
     public String getLabel() {
@@ -792,6 +805,8 @@ public class Coordinator implements CoordInterface {
     private void sendPipelineCtx() throws TException, RpcException, UserException {
         lock();
         try {
+            // Cancellation may arrive during workload admission or fragment assignment.
+            PlanningDeadline.forContext(context).check();
             Multiset<TNetworkAddress> hostCounter = HashMultiset.create();
             for (FragmentExecParams params : fragmentExecParamsMap.values()) {
                 for (FInstanceExecParam fi : params.instanceExecParams) {

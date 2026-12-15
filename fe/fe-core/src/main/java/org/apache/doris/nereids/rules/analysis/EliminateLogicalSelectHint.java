@@ -34,15 +34,23 @@ import org.apache.doris.nereids.properties.SelectHintUseCboRule;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.rewrite.OneRewriteRuleFactory;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -60,7 +68,7 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             for (Entry<String, SelectHint> hint : selectHintPlan.getHints().entrySet()) {
                 String hintName = hint.getKey();
                 if (hintName.equalsIgnoreCase("SET_VAR")) {
-                    setVar((SelectHintSetVar) hint.getValue(), ctx.statementContext);
+                    setVar((SelectHintSetVar) hint.getValue(), ctx.statementContext, false);
                 } else if (hintName.equalsIgnoreCase("ORDERED")) {
                     if (!ctx.cascadesContext.getConnectContext().getSessionVariable()
                                 .setVarOnce(SessionVariable.DISABLE_JOIN_REORDER, "true")) {
@@ -83,18 +91,129 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         }).toRule(RuleType.ELIMINATE_LOGICAL_SELECT_HINT);
     }
 
-    private void setVar(SelectHintSetVar selectHint, StatementContext context) {
+    private static String canonicalVariableName(String key) {
+        VariableMgr.VarContext variable = VariableMgr.getVarContext(key);
+        return variable == null ? key : variable.getField().getAnnotation(VariableMgr.VarAttr.class).name();
+    }
+
+    private static boolean isPlanningKey(String name) {
+        return SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE.equalsIgnoreCase(name)
+                || SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equalsIgnoreCase(name)
+                || SessionVariable.QUERY_TIMEOUT.equalsIgnoreCase(name)
+                || SessionVariable.MAX_EXECUTION_TIME.equalsIgnoreCase(name)
+                || SessionVariable.INSERT_TIMEOUT.equalsIgnoreCase(name);
+    }
+
+    private static final class PlanningHints {
+        private final List<SelectHintSetVar> hints = new ArrayList<>();
+        private boolean hasGroupingSubquery;
+    }
+
+    /** Defer to the regular analyzer if the early pass cannot see every input or resolve competing hints. */
+    public static boolean applySplitPlanningHints(Plan plan, StatementContext context) {
+        PlanningHints collected = new PlanningHints();
+        collectPlanningHints(plan, collected);
+        List<SelectHintSetVar> hints = collected.hints;
+        if (hints.isEmpty()) {
+            return !collected.hasGroupingSubquery;
+        }
+        SessionVariable session = context.getConnectContext().getSessionVariable();
+        if (session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.OFF
+                && hints.stream().noneMatch(hint -> hint.getParameters().keySet().stream()
+                        .map(EliminateLogicalSelectHint::canonicalVariableName)
+                        .anyMatch(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE::equalsIgnoreCase))) {
+            return !collected.hasGroupingSubquery;
+        }
+        StmtExecutor executor = context.getConnectContext().getExecutor();
+        if (executor != null && hints.stream().anyMatch(hint -> hint.getParameters().keySet().stream()
+                .map(EliminateLogicalSelectHint::canonicalVariableName)
+                .anyMatch(SessionVariable.MAX_EXECUTION_TIME::equalsIgnoreCase))) {
+            // Capture before any hint mutates either timeout alias.
+            executor.preserveSplitQueryTimeout();
+        }
+        // CTE analysis and LEADING alias pull-up can reorder blocks. Decide before applying any hint.
+        if (collected.hasGroupingSubquery || (hints.size() > 1 && hasConflictingPlanningHints(hints))) {
+            return false;
+        }
+        for (SelectHintSetVar hint : hints) {
+            if (context.markEarlySplitHint(hint)) {
+                setVar(hint, context, true);
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasConflictingPlanningHints(List<SelectHintSetVar> hints) {
+        Map<String, String> previous = new HashMap<>();
+        for (SelectHintSetVar hint : hints) {
+            // Within one SET_VAR the last assignment wins, including the two query timeout aliases.
+            Map<String, String> block = new HashMap<>();
+            hint.getParameters().forEach((key, value) -> {
+                String name = canonicalVariableName(key);
+                if (value.isPresent() && isPlanningKey(name)) {
+                    block.put(name, value.get());
+                    if (SessionVariable.MAX_EXECUTION_TIME.equalsIgnoreCase(name)) {
+                        block.put(SessionVariable.QUERY_TIMEOUT, value.get() + "ms");
+                    }
+                }
+            });
+            for (Entry<String, String> entry : block.entrySet()) {
+                String prior = previous.putIfAbsent(entry.getKey(), entry.getValue());
+                if (prior != null && !prior.equalsIgnoreCase(entry.getValue())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // LogicalAggregate.getExpressions() omits grouping keys. CollectRelation therefore cannot
+    // guarantee that the sources and hints of a grouping subquery are known before binding.
+    public static boolean hasGroupingSubquery(Plan plan) {
+        return plan instanceof LogicalAggregate && ((LogicalAggregate<?>) plan).getGroupByExpressions().stream()
+                .anyMatch(expr -> expr.anyMatch(SubqueryExpr.class::isInstance));
+    }
+
+    private static void collectPlanningHints(Plan plan, PlanningHints collected) {
+        // Still collect visible timeout aliases for restoration when early application is skipped.
+        collected.hasGroupingSubquery |= hasGroupingSubquery(plan);
+        if (plan instanceof LogicalCTE) {
+            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), collected));
+        }
+        if (plan instanceof LogicalSelectHint) {
+            ((LogicalSelectHint<?>) plan).getHints().values().stream()
+                    .filter(SelectHintSetVar.class::isInstance).map(SelectHintSetVar.class::cast)
+                    .filter(h -> h.getParameters().keySet().stream()
+                            .map(EliminateLogicalSelectHint::canonicalVariableName)
+                            .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
+                    .forEach(collected.hints::add);
+        }
+        plan.children().forEach(child -> collectPlanningHints(child, collected));
+        // Filter subqueries are already reached through their expressions.
+        plan.getExpressions().forEach(expr -> expr.foreach(node -> {
+            if (node instanceof SubqueryExpr) {
+                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), collected);
+            }
+        }));
+    }
+
+    private static void setVar(SelectHintSetVar selectHint, StatementContext context, boolean early) {
         SessionVariable sessionVariable = context.getConnectContext().getSessionVariable();
         // set temporary session value, and then revert value in the 'finally block' of StmtExecutor#execute
         sessionVariable.setIsSingleSetVar(true);
+        boolean appliedEarly = context.hasEarlySplitHint(selectHint);
         try {
             for (Entry<String, Optional<String>> kv : selectHint.getParameters().entrySet()) {
                 String key = kv.getKey();
+                String name = appliedEarly ? canonicalVariableName(key) : key;
+                if (appliedEarly && early != isPlanningKey(name)) {
+                    continue;
+                }
                 Optional<String> value = kv.getValue();
                 if (value.isPresent()) {
                     try {
                         VariableMgr.setVar(sessionVariable, new SetVar(key, new StringLiteral(value.get())));
-                        context.invalidCache(key);
+                        context.invalidCache(name);
                     } catch (Throwable t) {
                         throw new AnalysisException("Can not set session variable '"
                             + key + "' = '" + value.get() + "'", t);

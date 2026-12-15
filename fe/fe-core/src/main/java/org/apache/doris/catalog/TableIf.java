@@ -100,6 +100,10 @@ public interface TableIf {
         return true;
     }
 
+    default boolean tryReadLockInterruptibly(long timeout, TimeUnit unit) throws InterruptedException {
+        return tryReadLock(timeout, unit);
+    }
+
     default void readUnlock() {
     }
 

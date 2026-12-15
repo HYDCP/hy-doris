@@ -23,6 +23,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TExpr;
@@ -52,7 +53,8 @@ import java.util.Map;
 public class FEOpExecutor {
     private static final Logger LOG = LogManager.getLogger(FEOpExecutor.class);
 
-    protected static final float RPC_TIMEOUT_COEFFICIENT = 1.2f;
+    // Allow 20% extra time for forwarding. Multiply in long before capping the millisecond timeout.
+    private static final long RPC_TIMEOUT_MS_PER_SECOND = 1200L;
 
     protected final OriginStatement originStmt;
     protected final ConnectContext ctx;
@@ -69,7 +71,7 @@ public class FEOpExecutor {
         this.feAddr = feAddress;
         this.originStmt = originStmt;
         this.ctx = ctx;
-        this.thriftTimeoutMs = (int) (ctx.getExecTimeout() * 1000 * RPC_TIMEOUT_COEFFICIENT);
+        this.thriftTimeoutMs = (int) Math.min(Integer.MAX_VALUE, ctx.getExecTimeout() * RPC_TIMEOUT_MS_PER_SECOND);
         // if isQuery=false, we shouldn't retry twice when catch exception because of Idempotency
         this.shouldNotRetry = !isQuery;
     }
@@ -90,13 +92,24 @@ public class FEOpExecutor {
     }
 
     public void cancel() throws Exception {
+        cancel(null);
+    }
+
+    public void cancel(Status reason) throws Exception {
+        forwardCancellation(reason);
+    }
+
+    protected TMasterOpResult forwardCancellation(Status reason) throws Exception {
         TUniqueId queryId = ctx.queryId();
         if (queryId == null) {
-            return;
+            return null;
         }
         Preconditions.checkNotNull(feAddr, "query with id %s is not forwarded to fe", queryId);
         TMasterOpRequest request = new TMasterOpRequest();
         request.setCancelQeury(true);
+        if (reason != null) {
+            request.setPlanningCancelStatus(reason.getErrorCode());
+        }
         request.setQueryId(queryId);
         request.setDb(ctx.getDatabase());
         request.setUser(ctx.getQualifiedUser());
@@ -104,7 +117,7 @@ public class FEOpExecutor {
         request.setClientNodePort(Env.getCurrentEnv().getSelfNode().getPort());
         // just make the protocol happy
         request.setSql("");
-        result = forward(request);
+        return forward(request);
     }
 
     // Send request to specific fe
@@ -126,7 +139,7 @@ public class FEOpExecutor {
 
         boolean isReturnToPool = false;
         try {
-            final TMasterOpResult result = client.forward(params);
+            final TMasterOpResult result = forwardWithRemainingBudget(client, params);
             isReturnToPool = true;
             return result;
         } catch (TTransportException e) {
@@ -143,7 +156,7 @@ public class FEOpExecutor {
             } else {
                 LOG.warn(forwardMsg.append(" twice").toString(), e);
                 try {
-                    TMasterOpResult result = client.forward(params);
+                    TMasterOpResult result = forwardWithRemainingBudget(client, params);
                     isReturnToPool = true;
                     return result;
                 } catch (TException ex) {
@@ -157,6 +170,18 @@ public class FEOpExecutor {
                 ClientPool.frontendPool.invalidateObject(feAddr, client);
             }
         }
+    }
+
+    private TMasterOpResult forwardWithRemainingBudget(FrontendService.Client client, TMasterOpRequest params)
+            throws TException {
+        // Borrowing or reopening the Thrift client can consume much of the statement budget.
+        if (params.isSetPlanningRemainingMs() && ctx.getExecutor() != null) {
+            Long remaining = ctx.getExecutor().getForwardPlanningRemainingMillis();
+            if (remaining != null) {
+                params.setPlanningRemainingMs(Math.min(remaining, params.getPlanningRemainingMs()));
+            }
+        }
+        return client.forward(params);
     }
 
     protected TMasterOpRequest buildStmtForwardParams() throws AnalysisException {
@@ -193,6 +218,11 @@ public class FEOpExecutor {
         // session variables
         params.setSessionVariables(ctx.getSessionVariable().getForwardVariables());
         params.setUserVariables(getForwardUserVariables(ctx.getUserVars()));
+        StmtExecutor executor = ctx.getExecutor();
+        Long planningRemainingMillis = executor == null ? null : executor.getForwardPlanningRemainingMillis();
+        if (planningRemainingMillis != null) {
+            params.setPlanningRemainingMs(planningRemainingMillis);
+        }
         if (null != ctx.queryId()) {
             params.setQueryId(ctx.queryId());
         }

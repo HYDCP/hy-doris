@@ -18,18 +18,72 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.ExternalRowCountCache.CachedRowCount;
 
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.google.common.util.concurrent.MoreExecutors;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ExternalRowCountCacheTest {
+    @Test
+    public void testPeekDoesNotLoadOrRefreshRowCount() {
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger loads = new AtomicInteger();
+        ExecutorService executor = MoreExecutors.newDirectExecutorService();
+        try {
+            ExternalRowCountCache cache = new ExternalRowCountCache(executor, clock::get);
+            new MockUp<ExternalRowCountCache.RowCountCacheLoader>() {
+                @Mock
+                protected Optional<Long> doLoad(ExternalRowCountCache.RowCountKey key) {
+                    loads.incrementAndGet();
+                    return Optional.of(99L);
+                }
+            };
+            AsyncLoadingCache<ExternalRowCountCache.RowCountKey, CachedRowCount> rows =
+                    Deencapsulation.getField(cache, "rowCountCache");
+            ExternalRowCountCache.RowCountKey key = new ExternalRowCountCache.RowCountKey(1, 2, 3);
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            CompletableFuture<CachedRowCount> pending = new CompletableFuture<>();
+            rows.put(key, pending);
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            pending.complete(new CachedRowCount(42L, clock.get()));
+
+            clock.set(TimeUnit.MINUTES.toNanos(Config.external_cache_refresh_time_minutes) - 1);
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            clock.incrementAndGet();
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3, false));
+            clock.incrementAndGet();
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            Assertions.assertEquals(42L, cache.getCachedRowCountIfPresent(1, 2, 3));
+            Assertions.assertEquals(0, loads.get());
+
+            // Ordinary lookups can still refresh the entry. The refreshed count starts its own interval.
+            cache.getCachedRowCount(1, 2, 3);
+            Assertions.assertEquals(1, loads.get());
+            Assertions.assertEquals(99L, cache.getCachedRowCountIfPresent(1, 2, 3, true));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(Config.external_cache_expire_time_seconds_after_access) + 1);
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(1, 2, 3));
+            Assertions.assertEquals(1, loads.get());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     public void testLoadWithException() throws Exception {
         ThreadPoolExecutor executor = ThreadPoolManager.newDaemonFixedThreadPool(

@@ -134,6 +134,11 @@ public interface GlobalTransactionMgrIface extends Writable {
     public void finishTransaction(long dbId, long transactionId, Map<Long, Long> partitionVisibleVersions,
             Map<Long, Set<Long>> backendPartitions) throws UserException;
 
+    /** Best-effort DDL cleanup must not block on the transaction manager. Unknown means unsafe. */
+    default boolean tryConfirmNoRunningTransactions(long dbId, long tableId) {
+        return false;
+    }
+
     public boolean isPreviousTransactionsFinished(long endTransactionId, long dbId, List<Long> tableIdList)
             throws AnalysisException;
 

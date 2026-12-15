@@ -2420,6 +2420,23 @@ public class DatabaseTransactionMgr {
         return unFishedTxns;
     }
 
+    boolean tryConfirmNoRunningTransactions(long tableId) {
+        if (!transactionLock.readLock().tryLock()) {
+            return false;
+        }
+        try {
+            for (TransactionState state : idToRunningTransactionState.values()) {
+                if (state.getDbId() == dbId && !state.getTransactionStatus().isFinalStatus()
+                        && !state.tryConfirmTableExcluded(tableId)) {
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            readUnlock();
+        }
+    }
+
     public boolean isPreviousTransactionsFinished(long endTransactionId, List<Long> tableIdList) {
         readLock();
         try {

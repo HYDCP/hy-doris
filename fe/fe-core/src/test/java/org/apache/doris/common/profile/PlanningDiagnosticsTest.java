@@ -124,6 +124,29 @@ public class PlanningDiagnosticsTest {
     }
 
     @Test
+    public void externalSplitWaitIdentifiesOperationAndLockScopeBeforeItCompletes() {
+        try (TestLogAppender appender = TestLogAppender.attach(PlanningDiagnostics.class, Level.WARN)) {
+            run(() -> PlanningDiagnostics.runPhase(context, Phase.PREPARE_EXTERNAL_SPLITS,
+                    () -> PlanningDiagnostics.scanOperation(context, "paimon_plan_splits",
+                            () -> "catalog.db.paimon [scan 0]", "outside_lock", () -> {
+                                advance(6000);
+                                CompletableFuture.runAsync(context.getPlanningDiagnostics()::reportIfSlow).join();
+                                JsonObject progress = eventJson(events(appender).get(0));
+                                Assertions.assertEquals("paimon_plan_splits",
+                                        progress.get("operation").getAsString());
+                                Assertions.assertEquals("outside_lock", progress.get("path").getAsString());
+                                Assertions.assertEquals(0L, progress.get("held_locks").getAsLong());
+                                Assertions.assertEquals(6000L, progress.get("operation_elapsed_ms").getAsLong());
+                                return null;
+                            })));
+            JsonObject metric = summary.getPlanningDetails().getAsJsonObject("external_scan_split_metrics")
+                    .getAsJsonObject("paimon_plan_splits/outside_lock");
+            Assertions.assertEquals(6000L, metric.get("total_ms").getAsLong());
+            Assertions.assertEquals(1L, metric.get("calls").getAsLong());
+        }
+    }
+
+    @Test
     public void testSetVarUpdatesRunningAndFinishedTimeout() throws Exception {
         context.getSessionVariable().setQueryTimeoutS(20);
         try (TestLogAppender appender = TestLogAppender.attach(PlanningDiagnostics.class, Level.WARN)) {

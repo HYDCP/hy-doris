@@ -606,6 +606,10 @@ struct TMasterOpRequest {
     31: optional binary prepareExecuteBuffer
     32: optional bool moreResultExists // Server has more result to send
 
+    // Relative cap on the receiving FE's local planning deadline. Omitted by older FEs.
+    33: optional i64 planning_remaining_ms
+    34: optional Status.TStatusCode planning_cancel_status
+
     // selectdb cloud
     1000: optional string cloud_cluster
     1001: optional bool noAuth;

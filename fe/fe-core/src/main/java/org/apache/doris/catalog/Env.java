@@ -3509,6 +3509,16 @@ public class Env {
             isCreateTable, generatedPartitionId, writeEditLog);
     }
 
+    public PartitionPersistInfo addPartition(Database db, String tableName, AddPartitionClause clause,
+            boolean isCreateTable, long generatedPartitionId, boolean writeEditLog, CtasRollbackGuard rollbackGuard)
+            throws DdlException {
+        if (rollbackGuard == null) {
+            return addPartition(db, tableName, clause, isCreateTable, generatedPartitionId, writeEditLog);
+        }
+        return getInternalCatalog().addPartition(db, tableName, clause, isCreateTable, generatedPartitionId,
+                writeEditLog, rollbackGuard);
+    }
+
     public void addMultiPartitions(Database db, String tableName, AlterMultiPartitionClause multiPartitionClause)
             throws DdlException {
         getInternalCatalog().addMultiPartitions(db, tableName, multiPartitionClause);

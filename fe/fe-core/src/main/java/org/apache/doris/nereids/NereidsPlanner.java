@@ -21,7 +21,12 @@ import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.InsertTargetSnapshot;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.View;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FormatOptions;
@@ -34,7 +39,23 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalSplitPreparation;
+import org.apache.doris.datasource.FileQueryScanNode;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
+import org.apache.doris.datasource.paimon.source.PaimonScanNode;
+import org.apache.doris.datasource.paimon.source.PaimonScanNode.PreparedSplits;
+import org.apache.doris.datasource.paimon.source.PaimonScanNode.SplitRequest;
+import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.FieldInfo;
+import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.nereids.analyzer.UnboundFunction;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
@@ -52,38 +73,55 @@ import org.apache.doris.nereids.minidump.NereidsTracer;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.processor.pre.PlanPreprocessors;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.analysis.EliminateLogicalSelectHint;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
+import org.apache.doris.nereids.rules.exploration.mv.InitConsistentMaterializationContextHook;
+import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
 import org.apache.doris.nereids.stats.StatsCalculator;
+import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.ComputeResultSet;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
+import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.distribute.DistributePlanner;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSqlCache;
 import org.apache.doris.nereids.trees.plans.physical.TopnFilter;
+import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.thrift.TQueryCacheParam;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.logging.log4j.LogManager;
@@ -93,8 +131,11 @@ import java.io.IOException;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -121,6 +162,29 @@ public class NereidsPlanner extends Planner {
     // The cost of optimized plan
     private double cost = 0;
     private LogicalPlanAdapter logicalPlanAdapter;
+    private InsertTargetSnapshot insertTargetSnapshot;
+    private boolean ctasSchema;
+    private boolean prepareExternalSplits;
+    private boolean externalSplitPlanningAdmitted;
+    private PlanningDeadline splitPlanningDeadline;
+    private PreparedPaimonSplits preparedExternalSplits;
+    private Map<List<String>, TableIf> splitSourceBindings;
+
+    static final class RetryPaimonPlanning extends RuntimeException {
+        RetryPaimonPlanning(String reason) {
+            super(reason);
+        }
+    }
+
+    private static final class PreparedPaimonSplits {
+        final Map<SplitRequest, PreparedSplits> requests = new LinkedHashMap<>();
+        int attempts;
+        int requestedScans;
+        int preparedRequests;
+        int reusedRequests;
+        int appliedScans;
+        String retryReason = "";
+    }
 
     public NereidsPlanner(StatementContext statementContext) {
         this.statementContext = statementContext;
@@ -149,15 +213,34 @@ public class NereidsPlanner extends Planner {
         PhysicalProperties requireProperties = buildInitRequireProperties();
         statementContext.getStopwatch().reset().start();
         try {
+            externalSplitPlanningAdmitted = false;
             boolean showPlanProcess = showPlanProcess(queryStmt.getExplainOptions());
-            planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, plan -> {
+            prepareExternalSplits = explainLevel == ExplainLevel.NONE && supportsPaimonPlanning(statementContext);
+            Consumer<Plan> finishPlan = plan -> {
                 setOptimizedPlan(plan);
                 if (plan instanceof PhysicalPlan) {
                     physicalPlan = (PhysicalPlan) plan;
                     distribute(physicalPlan, explainLevel);
                 }
-            });
+            };
+            planWithExternalSplitRetry(parsedPlan, requireProperties, explainLevel,
+                    showPlanProcess, finishPlan);
+            if (preparedExternalSplits != null) {
+                splitPlanningDeadline.check();
+                if (preparedExternalSplits.appliedScans > 0) {
+                    recordSplitPlanning("used", preparedExternalSplits.retryReason);
+                } else {
+                    recordSplitPlanning("skipped", "no external scans in the final plan");
+                }
+            }
+        } catch (RuntimeException e) {
+            recordSplitFailure(e);
+            throw e;
         } finally {
+            prepareExternalSplits = false;
+            splitPlanningDeadline = null;
+            preparedExternalSplits = null;
+            splitSourceBindings = null;
             statementContext.getStopwatch().stop();
         }
     }
@@ -168,6 +251,81 @@ public class NereidsPlanner extends Planner {
             plan(queryStmt, statementContext.getConnectContext().getSessionVariable().toThrift());
         } catch (Exception e) {
             throw new NereidsException(e.getMessage(), e);
+        }
+    }
+
+    private void planWithExternalSplitRetry(LogicalPlan parsedPlan, PhysicalProperties requireProperties,
+            ExplainLevel explainLevel, boolean showPlanProcess, Consumer<Plan> finishPlan) {
+        try {
+            planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+        } catch (RetryPaimonPlanning first) {
+            // planWithLock has released all table locks. Retain any compatible connector work.
+            splitPlanningDeadline.check();
+            ExternalSplitPreparation.RETRY.increase(1L);
+            preparedExternalSplits.retryReason = first.getMessage();
+            recordSplitPlanning("retrying", first.getMessage());
+            statementContext.resetForPlanRetry();
+            try {
+                planWithLock(parsedPlan, requireProperties, explainLevel, showPlanProcess, finishPlan);
+            } catch (RetryPaimonPlanning second) {
+                splitPlanningDeadline.check();
+                throw new AnalysisException("External scan inputs changed during planning. Please retry the statement: "
+                        + second.getMessage(), second);
+            }
+        }
+    }
+
+    /** Whether the execution plan entered lock-free external split preparation. */
+    public boolean wasExternalSplitPlanningAdmitted() {
+        return externalSplitPlanningAdmitted;
+    }
+
+    public void setInsertTargetSnapshot(InsertTargetSnapshot snapshot) {
+        insertTargetSnapshot = snapshot;
+    }
+
+    /** Called with the target locked. A normalized sink cannot be rebound to a different schema on retry. */
+    public void verifyInsertTarget(List<String> name, TableIf target) {
+        Pair<DatabaseIf<?>, TableIf> current = RelationUtil.getDbAndTable(
+                name, statementContext.getConnectContext().getEnv());
+        if (current.second != target || !insertTargetSnapshot.matches(current.first.getId(), target)) {
+            throw new AnalysisException("Insert target metadata changed during planning. Retry the statement.");
+        }
+    }
+
+    private void verifyLockedBindings(StatementContext context) {
+        context.getInsertTargetTables().forEach(this::verifyInsertTarget);
+        context.verifyCollectedOlapBindings();
+    }
+
+    private static boolean supportsPaimonPlanning(StatementContext statementContext) {
+        if (statementContext.getParsedStatement() instanceof LogicalPlanAdapter) {
+            Plan statement = ((LogicalPlanAdapter) statementContext.getParsedStatement()).getLogicalPlan();
+            if (statement instanceof Command && !(statement instanceof InsertIntoTableCommand)
+                    && !(statement instanceof CreateTableCommand && ((CreateTableCommand) statement).isCtasCommand())) {
+                return false;
+            }
+        }
+        MysqlCommand command = statementContext.getConnectContext().getCommand();
+        return !Config.isCloudMode() && !statementContext.isPrepareStage()
+                && command != MysqlCommand.COM_STMT_PREPARE && command != MysqlCommand.COM_STMT_EXECUTE
+                && statementContext.getPlaceholders().isEmpty()
+                && statementContext.getPlannerHooks().stream().allMatch(hook ->
+                        hook == InitMaterializationContextHook.INSTANCE
+                                || hook == InitConsistentMaterializationContextHook.INSTANCE);
+    }
+
+    /** Infer the schema under the same budget as the INSERT, without generating scan ranges. */
+    public Plan planCtasSchema(LogicalPlan query, boolean olapTarget) {
+        ctasSchema = olapTarget && supportsPaimonPlanning(statementContext);
+        try {
+            return planWithLock(query, PhysicalProperties.ANY, ExplainLevel.NONE);
+        } catch (RuntimeException e) {
+            recordSplitFailure(e);
+            throw e;
+        } finally {
+            ctasSchema = false;
+            splitPlanningDeadline = null;
         }
     }
 
@@ -374,9 +532,84 @@ public class NereidsPlanner extends Planner {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Start collect and lock table");
         }
-        PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.COLLECT_TABLES,
-                () -> keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector().collect()));
-        ExternalMetadataPreloadResult preloadResult = new PreloadExternalMetadata().executePreload(statementContext);
+        collectTables(showPlanProcess);
+        SessionVariable session = statementContext.getConnectContext().getSessionVariable();
+        boolean candidate = isPaimonSplitCandidate();
+        boolean uncached = candidate && hasUncachedPaimonSource();
+        boolean deferHints = false;
+        if (candidate && !uncached && preparedExternalSplits == null) {
+            boolean preload = session.isEnablePreloadExternalMetadata();
+            deferHints = !EliminateLogicalSelectHint.applySplitPlanningHints(
+                    cascadesContext.getRewritePlan(), statementContext);
+            if (!preload && session.isEnablePreloadExternalMetadata()) {
+                // The first collection did not register scan parameters while preload was disabled.
+                recollectTables(showPlanProcess);
+                candidate = isPaimonSplitCandidate();
+                uncached = candidate && hasUncachedPaimonSource();
+            }
+        }
+        statementContext.verifyCtasSourceBindings();
+        if (splitSourceBindings != null) {
+            restorePaimonBindings(statementContext.getTables(), splitSourceBindings);
+            statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
+        }
+        ExternalScanSplitOutsideLockMode mode = session.getExternalScanSplitOutsideLockMode();
+        boolean enabled = candidate && !uncached && !deferHints && isPaimonPlanningEnabled(session);
+        boolean restCatalog = enabled && statementContext.getExternalTablePreloadInfos().stream()
+                .anyMatch(info -> isPaimonRest(info.getTable().getCatalog()));
+        // A cold MV plan uses its own context without the pinned snapshot. A later SET_VAR can
+        // enable external MV rewriting, so exclude its candidates before taking OLAP locks.
+        boolean externalMv = enabled && statementContext.getCandidateMTMVs().stream()
+                .anyMatch(MTMVUtil::mtmvContainsExternalTable);
+        boolean admitted = enabled && !restCatalog && !externalMv && canPrepareExternalSplits();
+        if (admitted) {
+            statementContext.pinStatementTime(Instant.now());
+            statementContext.getConnectContext().getExecutor().startPaimonPlanning();
+            splitPlanningDeadline = PlanningDeadline.forContext(statementContext.getConnectContext());
+        }
+        boolean eligible = admitted && prepareExternalSplits;
+        if (eligible) {
+            splitSourceBindings = new LinkedHashMap<>(statementContext.getTables());
+            if (preparedExternalSplits == null) {
+                externalSplitPlanningAdmitted = true;
+                preparedExternalSplits = new PreparedPaimonSplits();
+                recordSplitPlanning("preparing", "");
+            }
+            splitPlanningDeadline.check();
+            preparedExternalSplits.attempts++;
+        } else if (preparedExternalSplits != null) {
+            throw new AnalysisException("External scan is no longer eligible for lock-free split preparation");
+        } else if (prepareExternalSplits && (candidate || mode != ExternalScanSplitOutsideLockMode.OFF)) {
+            if (mode == ExternalScanSplitOutsideLockMode.OFF) {
+                recordSplitPlanning("disabled", "");
+            } else if (uncached) {
+                recordSplitPlanning("skipped", "META_CACHE_DISABLED");
+            } else if (deferHints) {
+                recordSplitPlanning("skipped", "conflicting planning hints or GROUP BY subquery");
+            } else if (externalMv) {
+                recordSplitPlanning("skipped", "external materialized view candidate");
+            } else {
+                recordSplitPlanning("skipped", restCatalog
+                        ? "Paimon REST credentials may require refresh" : "statement or scan not eligible");
+            }
+        }
+
+        ExternalMetadataPreloadResult preloadResult = new PreloadExternalMetadata()
+                .executePreload(statementContext, admitted && ctasSchema, admitted);
+        if (eligible) {
+            splitPlanningDeadline.check();
+            Map<List<String>, TableIf> originalBindings = splitSourceBindings;
+            Map<List<String>, TableIf> originalTargets = new LinkedHashMap<>(statementContext.getInsertTargetTables());
+            Stopwatch timer = statementContext.getStopwatch();
+            timer.stop();
+            try {
+                prepareSplitsOutsideLock(originalBindings, originalTargets);
+            } finally {
+                timer.start();
+            }
+            recollectTables(showPlanProcess);
+            verifySplitBindings(statementContext, originalBindings, originalTargets);
+        }
         statementContext.setExternalMetadataPreloadResult(preloadResult);
         if (statementContext.getConnectContext().getExecutor() != null && preloadResult.isExecuted()) {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
@@ -399,7 +632,19 @@ public class NereidsPlanner extends Planner {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsLockTableStartTime(TimeUtils.getStartTimeMs());
         }
-        PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES, statementContext::lock);
+        if (admitted) {
+            splitPlanningDeadline.check();
+            PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES,
+                    () -> statementContext.lock(splitPlanningDeadline));
+            if (ctasSchema) {
+                statementContext.pinCtasSources();
+            } else if (eligible) {
+                verifyLockedBindings(statementContext);
+            }
+        } else {
+            PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.LOCK_TABLES,
+                    statementContext::lock);
+        }
         cascadesContext.setCteContext(new CTEContext());
         NereidsTracer.logImportantTime("EndCollectAndLockTables");
         if (LOG.isDebugEnabled()) {
@@ -409,6 +654,322 @@ public class NereidsPlanner extends Planner {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsLockTableFinishTime(TimeUtils.getStartTimeMs());
         }
+    }
+
+    private void recollectTables(boolean showPlanProcess) {
+        statementContext.clearCollectedTables();
+        // A CTE name is not visible inside its own definition. Do not inherit it from a previous pass.
+        cascadesContext.setCteContext(new CTEContext());
+        collectTables(showPlanProcess);
+    }
+
+    private void collectTables(boolean showPlanProcess) {
+        PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.COLLECT_TABLES,
+                () -> keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector().collect()));
+    }
+
+    private boolean isPaimonSplitCandidate() {
+        return (prepareExternalSplits || ctasSchema)
+                && statementContext.getTables().values().stream().anyMatch(PaimonExternalTable.class::isInstance)
+                && (ctasSchema || statementContext.hasAnyPlanReadLockTable())
+                && statementContext.getInsertTargetTables().values().stream()
+                        .allMatch(table -> table.getClass() == OlapTable.class)
+                && statementContext.getTables().entrySet().stream().allMatch(entry ->
+                        entry.getValue().getClass() == OlapTable.class
+                                || (entry.getValue() instanceof PaimonExternalTable && !isSystemTable(entry.getKey())));
+    }
+
+    // A system table resolves to the base table during collection, then becomes a TVF during binding.
+    private static boolean isSystemTable(List<String> name) {
+        return !SysTable.getTableNameWithSysTableName(name.get(name.size() - 1)).second.isEmpty();
+    }
+
+    // A table restored from an image without MetaCache has no local Paimon handle for hasFallbackBranch().
+    private boolean hasUncachedPaimonSource() {
+        return statementContext.getTables().values().stream().anyMatch(table -> table instanceof PaimonExternalTable
+                && !((PaimonExternalTable) table).getCatalog().getUseMetaCache().orElse(false));
+    }
+
+    private boolean canPrepareExternalSplits() {
+        Plan plan = cascadesContext.getRewritePlan();
+        boolean insert = plan.anyMatch(UnboundLogicalSink.class::isInstance);
+        return statementContext.getConnectContext().getExecutor() != null
+                && (!insert || (insertTargetSnapshot != null && statementContext.getInsertTargetTables().size() == 1))
+                && !hasUnsupportedSplitInput(plan, null, null)
+                && !statementContext.getExternalTablePreloadInfos().isEmpty()
+                && statementContext.getExternalTablePreloadInfos().stream()
+                        .allMatch(info -> info.getTable() instanceof PaimonExternalTable
+                                && info.shouldPreloadLatestSnapshot()
+                                && !((PaimonExternalTable) info.getTable()).hasFallbackBranch());
+    }
+
+    private static boolean isPaimonRest(CatalogIf<?> catalog) {
+        return catalog instanceof PaimonExternalCatalog && PaimonExternalCatalog.PAIMON_REST.equalsIgnoreCase(
+                catalog.getProperties().get(PaimonExternalCatalog.PAIMON_CATALOG_TYPE));
+    }
+
+    /** Check only parsed inputs and local catalogs before the very first target lock. Admission is decided later. */
+    public static boolean preparePaimonInsert(StatementContext context, LogicalPlan input) {
+        ConnectContext connection = context.getConnectContext();
+        if (connection.getExecutor() == null || !supportsPaimonPlanning(context)) {
+            return false;
+        }
+        SessionVariable session = connection.getSessionVariable();
+        InsertInputs inputs = new InsertInputs();
+        if (hasUnsupportedSplitInput(input, inputs, new CTEContext())
+                || (!inputs.hasHints && !isPaimonPlanningEnabled(session))) {
+            return false;
+        }
+        boolean paimon = false;
+        for (UnboundRelation source : inputs.sources) {
+            List<String> name = source.getNameParts();
+            CatalogIf<?> catalog = connection.getCatalog(name.size() == 3 ? name.get(0) : null);
+            if (catalog instanceof PaimonExternalCatalog) {
+                if (!((PaimonExternalCatalog) catalog).getUseMetaCache().orElse(false)
+                        || isSystemTable(name) || isPaimonRest(catalog)
+                        || source.getTableSnapshot().isPresent() || source.getScanParams() != null) {
+                    return false;
+                }
+                paimon = true;
+            } else if (catalog instanceof InternalCatalog) {
+                // No view expansion or remote table lookup before the normalization lock.
+                Database db = ((InternalCatalog) catalog).getDbNullable(
+                        name.size() == 1 ? connection.getDatabase() : name.get(name.size() - 2));
+                if (db != null && db.getTableNullable(name.get(name.size() - 1)) instanceof View) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return paimon && (!inputs.hasHints || EliminateLogicalSelectHint.applySplitPlanningHints(input, context))
+                && isPaimonPlanningEnabled(session);
+    }
+
+    private static boolean isPaimonPlanningEnabled(SessionVariable session) {
+        return session.isEnablePreloadExternalMetadata()
+                && session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.PAIMON;
+    }
+
+    private static final class InsertInputs {
+        private final List<UnboundRelation> sources = new ArrayList<>();
+        private boolean hasHints;
+    }
+
+    // Before normalization only, distinguish physical sources from CTE references using collector visibility rules.
+    private static boolean hasUnsupportedSplitInput(Plan plan, InsertInputs inputs, CTEContext scope) {
+        // Only CTE definitions need a separate traversal. LogicalFilter.extraPlans() repeats
+        // the scalar subqueries already visited through the filter expressions below.
+        if (plan instanceof LogicalCTE) {
+            CTEContext visible = scope;
+            for (LogicalSubQueryAlias<Plan> alias : ((LogicalCTE<?>) plan).getAliasQueries()) {
+                if (hasUnsupportedSplitInput(alias.child(), inputs, visible)) {
+                    return true;
+                }
+                if (inputs != null) {
+                    visible = new CTEContext(CTEId.DEFAULT, alias, visible);
+                }
+            }
+            return hasUnsupportedSplitInput(plan.child(0), inputs, visible);
+        }
+        if (inputs != null) {
+            if (plan instanceof UnboundRelation) {
+                UnboundRelation relation = (UnboundRelation) plan;
+                List<String> name = relation.getNameParts();
+                if (name.size() != 1 || !scope.findCTEContext(name.get(0)).isPresent()) {
+                    inputs.sources.add(relation);
+                }
+            }
+            inputs.hasHints |= plan instanceof LogicalSelectHint;
+        }
+        // TVFs have no catalog binding. Volatile functions may change the request on every pass.
+        return plan instanceof UnboundTVFRelation || EliminateLogicalSelectHint.hasGroupingSubquery(plan)
+                || plan.children().stream().anyMatch(child -> hasUnsupportedSplitInput(child, inputs, scope))
+                || plan.getExpressions().stream().anyMatch(expr -> expr.anyMatch(node -> {
+                    if (node instanceof SubqueryExpr) {
+                        return hasUnsupportedSplitInput(((SubqueryExpr) node).getQueryPlan(), inputs, scope);
+                    }
+                    if (node instanceof UnboundFunction) {
+                        String name = ((UnboundFunction) node).getName();
+                        return name.equalsIgnoreCase("rand") || name.equalsIgnoreCase("random")
+                                || name.equalsIgnoreCase("uuid") || name.equalsIgnoreCase("uuid_numeric");
+                    }
+                    return false;
+                }));
+    }
+
+    private void recordSplitFailure(RuntimeException failure) {
+        if (splitPlanningDeadline == null) {
+            return;
+        }
+        PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(failure);
+        if (terminal != null) {
+            boolean timeout = terminal.getStatus().getErrorCode() == TStatusCode.TIMEOUT;
+            (timeout ? ExternalSplitPreparation.TIMEOUT : ExternalSplitPreparation.CANCEL).increase(1L);
+            recordSplitPlanning(timeout ? "timeout" : "cancelled", terminal.getMessage());
+        } else {
+            recordSplitPlanning("failed", failure instanceof AnalysisException
+                    && failure.getCause() instanceof RetryPaimonPlanning
+                    ? failure.getCause().getMessage() : failure.getClass().getSimpleName());
+        }
+    }
+
+    private void recordSplitPlanning(String status, String reason) {
+        ConnectContext context = statementContext.getConnectContext();
+        SummaryProfile summary = SummaryProfile.getSummaryProfile(context);
+        if (summary != null) {
+            summary.setExternalScanSplitPlanning(
+                    context.getSessionVariable().getExternalScanSplitOutsideLockMode().name(), status, reason);
+            if (preparedExternalSplits != null) {
+                summary.setPaimonSplitCounts(preparedExternalSplits.attempts, preparedExternalSplits.requestedScans,
+                        preparedExternalSplits.preparedRequests, preparedExternalSplits.reusedRequests,
+                        preparedExternalSplits.retryReason);
+            }
+        }
+    }
+
+    static void verifySplitBindings(StatementContext state, Map<List<String>, TableIf> source,
+            Map<List<String>, TableIf> target) {
+        state.verifyCtasSourceBindings();
+        restorePaimonBindings(state.getTables(), source);
+        if (!sameSplitBindings(state.getInsertTargetTables(), target)) {
+            throw new AnalysisException("Insert target changed during split preparation. Retry the statement.");
+        }
+        if (!sameSplitBindings(state.getTables(), source)) {
+            throw new RetryPaimonPlanning("table binding changed during split preparation");
+        }
+        for (ExternalTablePreloadInfo info : state.getExternalTablePreloadInfos()) {
+            if (info.getTable() instanceof PaimonExternalTable
+                    && (!info.shouldPreloadLatestSnapshot() || !state.getSnapshot(info.getTable())
+                            .filter(PaimonMvccSnapshot.class::isInstance).map(PaimonMvccSnapshot.class::cast)
+                            .filter(PaimonMvccSnapshot::isPinnedForSplitPlanning).isPresent())) {
+                throw new RetryPaimonPlanning("Paimon latest snapshot could not be reused");
+            }
+        }
+    }
+
+    private static void restorePaimonBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
+        for (Map.Entry<List<String>, TableIf> entry : saved.entrySet()) {
+            TableIf original = entry.getValue();
+            TableIf current = actual.get(entry.getKey());
+            if (!(original instanceof PaimonExternalTable) || current == original) {
+                continue;
+            }
+            if (!(current instanceof PaimonExternalTable)
+                    || !((PaimonExternalTable) original).sameSplitBinding((PaimonExternalTable) current)) {
+                throw paimonBindingChanged(entry.getKey());
+            }
+            // BindRelation and SplitRequest must use the same object as the pinned statement snapshot.
+            actual.put(entry.getKey(), original);
+        }
+    }
+
+    static AnalysisException paimonBindingChanged(List<String> name) {
+        return new AnalysisException("Paimon table changed during split preparation. Retry the statement: "
+                + String.join(".", name));
+    }
+
+    private static boolean sameSplitBindings(Map<List<String>, TableIf> actual, Map<List<String>, TableIf> saved) {
+        return actual.size() == saved.size() && saved.entrySet().stream()
+                .allMatch(entry -> actual.get(entry.getKey()) == entry.getValue());
+    }
+
+    private void prepareSplitsOutsideLock(Map<List<String>, TableIf> sources,
+            Map<List<String>, TableIf> targets) {
+        ConnectContext context = statementContext.getConnectContext();
+        StatementContext original = context.getStatementContext();
+        SessionVariable session = context.getSessionVariable();
+        LogicalPlan plan = (LogicalPlan) cascadesContext.getRewritePlan();
+        PhysicalProperties properties = cascadesContext.getCurrentJobContext().getRequiredProperties();
+        StatementContext previewContext = statementContext.newExternalSplitPreview();
+        previewContext.getPlannerHooks().addAll(statementContext.getPlannerHooks());
+        NereidsPlanner preview = new NereidsPlanner(previewContext);
+        try {
+            context.setSessionVariable(VariableMgr.cloneSessionVariable(session));
+            context.setStatementContext(previewContext);
+            Map<SplitRequest, PaimonScanNode> paimonRequests = new LinkedHashMap<>();
+            PlanningDiagnostics.runPhase(context, Phase.EXTERNAL_SPLIT_PREVIEW, () -> {
+                previewContext.getStopwatch().start();
+                try {
+                    previewContext.collectExternalSplitRequests(() -> {
+                        preview.initCascadesContext(plan, properties);
+                        preview.collectTables(false);
+                        verifySplitBindings(previewContext, sources, targets);
+                        PlanningDiagnostics.runPhase(context, Phase.LOCK_TABLES,
+                                () -> previewContext.lock(splitPlanningDeadline));
+                        verifyLockedBindings(previewContext);
+                        preview.cascadesContext.setCteContext(new CTEContext());
+                        PhysicalPlan physical = (PhysicalPlan) preview.planWithoutLock(plan, properties,
+                                ExplainLevel.NONE, false);
+                        PlanTranslatorContext translation = new PlanTranslatorContext(preview.cascadesContext);
+                        new PhysicalPlanTranslator(translation, null).translatePlan(physical, nodes -> {
+                            for (ScanNode node : nodes) {
+                                if (node instanceof PaimonScanNode) {
+                                    PaimonScanNode scan = (PaimonScanNode) node;
+                                    if (!scan.supportsSplitPreparation()) {
+                                        throw new AnalysisException(
+                                                "Paimon scan does not support lock-free split preparation");
+                                    }
+                                    SplitRequest request = scan.splitRequest();
+                                    preparedExternalSplits.requestedScans++;
+                                    if (preparedExternalSplits.requests.containsKey(request)
+                                            || paimonRequests.putIfAbsent(request, scan) != null) {
+                                        preparedExternalSplits.reusedRequests++;
+                                        ExternalSplitPreparation.REUSE.increase(1L);
+                                    }
+                                } else if (node instanceof FileQueryScanNode) {
+                                    throw new AnalysisException(
+                                            "External file scan does not support lock-free split preparation");
+                                }
+                            }
+                        }, false);
+                        return null;
+                    });
+                } finally {
+                    previewContext.getStopwatch().stop();
+                }
+            });
+            PlanningDiagnostics.runPhase(context, Phase.PREPARE_EXTERNAL_SPLITS, () -> {
+                try {
+                    for (Map.Entry<SplitRequest, PaimonScanNode> entry : paimonRequests.entrySet()) {
+                        splitPlanningDeadline.check();
+                        preparedExternalSplits.preparedRequests++;
+                        ExternalSplitPreparation.PREPARE.increase(1L);
+                        preparedExternalSplits.requests.put(entry.getKey(),
+                                entry.getValue().prepareSplits(entry.getKey()));
+                    }
+                } catch (UserException e) {
+                    throw new AnalysisException(e.getMessage(), e);
+                }
+                splitPlanningDeadline.check();
+            });
+        } finally {
+            context.setStatementContext(original);
+            context.setSessionVariable(session);
+        }
+    }
+
+    private void usePreparedExternalSplits(List<ScanNode> scanNodes) {
+        splitPlanningDeadline.check();
+        Map<PaimonScanNode, PreparedSplits> paimonMatches = new LinkedHashMap<>();
+        for (ScanNode node : scanNodes) {
+            if (node instanceof PaimonScanNode) {
+                PaimonScanNode scan = (PaimonScanNode) node;
+                if (!scan.supportsSplitPreparation()) {
+                    throw new AnalysisException("Paimon scan does not support lock-free split preparation");
+                }
+                PreparedSplits splits = preparedExternalSplits.requests.get(scan.splitRequest());
+                if (splits == null) {
+                    throw new RetryPaimonPlanning("Paimon scan inputs changed during planning");
+                }
+                paimonMatches.put(scan, splits);
+            } else if (node instanceof FileQueryScanNode) {
+                throw new AnalysisException("External file scan does not support lock-free split preparation");
+            }
+        }
+        splitPlanningDeadline.check();
+        paimonMatches.forEach(PaimonScanNode::usePreparedSplits);
+        preparedExternalSplits.appliedScans = paimonMatches.size();
     }
 
     protected void analyze(boolean showPlanProcess) {
@@ -491,7 +1052,8 @@ public class NereidsPlanner extends Planner {
         if (sessionVariable.isPlayNereidsDump()) {
             return;
         }
-        PlanFragment root = physicalPlanTranslator.translatePlan(physicalPlan);
+        PlanFragment root = preparedExternalSplits == null ? physicalPlanTranslator.translatePlan(physicalPlan)
+                : physicalPlanTranslator.translatePlan(physicalPlan, this::usePreparedExternalSplits, true);
 
         if (statementContext.getConnectContext().getExecutor() != null) {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()

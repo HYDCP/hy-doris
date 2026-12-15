@@ -352,6 +352,16 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_NEREIDS_PLANNER = "enable_nereids_planner";
     public static final String ENABLE_PRELOAD_EXTERNAL_METADATA = "enable_preload_external_metadata";
+    public static final String EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE = "external_scan_split_outside_lock_mode";
+
+    public enum ExternalScanSplitOutsideLockMode {
+        OFF, PAIMON;
+
+        static ExternalScanSplitOutsideLockMode parse(String value) {
+            return valueOf(value.trim().toUpperCase(Locale.ROOT));
+        }
+    }
+
     public static final String ENABLE_NEREIDS_DISTRIBUTE_PLANNER = "enable_nereids_distribute_planner";
     public static final String DISABLE_NEREIDS_RULES = "disable_nereids_rules";
     public static final String ENABLE_NEREIDS_RULES = "enable_nereids_rules";
@@ -1543,6 +1553,14 @@ public class SessionVariable implements Serializable, Writable {
                         + "plan-time read locks are acquired"
             })
     private boolean enablePreloadExternalMetadata = false;
+
+    @VariableMgr.VarAttr(name = EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL,
+            checker = "checkExternalScanSplitOutsideLockMode", options = {"OFF", "PAIMON"},
+            description = {"混合查询的 Paimon 锁外分片模式，需要启用外表元数据预加载且所有 Paimon Catalog 开启 use_meta_cache",
+                    "Plan Paimon splits outside OLAP read locks (requires external metadata preload "
+                            + "and use_meta_cache=true on all Paimon catalogs)"})
+    private String externalScanSplitOutsideLockMode = "OFF";
 
     @VariableMgr.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)
     private String disableNereidsRules = "";
@@ -3974,6 +3992,12 @@ public class SessionVariable implements Serializable, Writable {
         if (connectContext == null) {
             return false;
         }
+        // Binding SQL parsed inside StmtExecutor (forwarded and internal queries) must not change its planner.
+        // The distributed planner expects file ranges even when a batch scan supplies only a split source.
+        StmtExecutor executor = connectContext.getExecutor();
+        if (executor != null && executor.isParsedByExecutor()) {
+            return false;
+        }
         StatementContext statementContext = connectContext.getStatementContext();
         if (statementContext == null) {
             return false;
@@ -3997,6 +4021,20 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setEnableNereidsDistributePlanner(boolean enableNereidsDistributePlanner) {
         this.enableNereidsDistributePlanner = enableNereidsDistributePlanner;
+    }
+
+    public ExternalScanSplitOutsideLockMode getExternalScanSplitOutsideLockMode() {
+        // Older experimental builds may forward a removed mode. Only PAIMON opts in.
+        return "PAIMON".equalsIgnoreCase(externalScanSplitOutsideLockMode.trim())
+                ? ExternalScanSplitOutsideLockMode.PAIMON : ExternalScanSplitOutsideLockMode.OFF;
+    }
+
+    public void checkExternalScanSplitOutsideLockMode(String value) {
+        try {
+            ExternalScanSplitOutsideLockMode.parse(value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Expected OFF or PAIMON", e);
+        }
     }
 
     public boolean isEnablePreloadExternalMetadata() {

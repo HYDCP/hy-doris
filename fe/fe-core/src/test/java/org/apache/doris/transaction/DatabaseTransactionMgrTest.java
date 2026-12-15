@@ -29,6 +29,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.meta.MetaContext;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.task.PublishVersionTask;
 import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.transaction.GlobalTransactionMgrTest.SubTransactionInfo;
@@ -51,6 +52,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class DatabaseTransactionMgrTest {
     private static final Logger LOG = LogManager.getLogger(DatabaseTransactionMgrTest.class);
@@ -213,6 +217,87 @@ public class DatabaseTransactionMgrTest {
         TransactionState transactionState2 = masterDbTransMgr.getTransactionState(txnId2);
         Assert.assertEquals(txnId2.longValue(), transactionState2.getTransactionId());
         Assert.assertEquals(TransactionStatus.PREPARE, transactionState2.getTransactionStatus());
+    }
+
+    @Test
+    public void testCtasRollbackDuringSubTransaction() throws Exception {
+        DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        TransactionState state = mgr.getTransactionState(LabelToTxnId.get(CatalogTestUtil.testTxnLabel2));
+        long target = CatalogTestUtil.testTableId2;
+        long unrelated = target + 1;
+        CountDownLatch adding = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        state.setTableIdList(new ArrayList<Long>(state.getTableIdList()) {
+            @Override
+            public boolean add(Long id) {
+                adding.countDown();
+                try {
+                    Assert.assertTrue(resume.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return super.add(id);
+            }
+        });
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+        CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> state.addTableId(unrelated));
+        try {
+            Assert.assertTrue(adding.await(5, TimeUnit.SECONDS));
+            // While membership is changing, skip cleanup without waiting for this unrelated writer.
+            Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+        } finally {
+            resume.countDown();
+            writer.get(5, TimeUnit.SECONDS);
+        }
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(unrelated));
+        state.removeTableId(unrelated);
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(unrelated));
+        state.setTableIdList(new ArrayList<>());
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+    }
+
+    @Test
+    public void testCtasRollbackAfterFirstSubTransactionAbort() throws UserException {
+        DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        long target = CatalogTestUtil.testTableId2;
+        long unrelated = CatalogTestUtil.testTableId1;
+        TransactionState state = beginTransactionWithSubTxn(CatalogTestUtil.testTxnLabel5,
+                Lists.newArrayList(unrelated)).first;
+        state.removeTableId(unrelated, true);
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+
+        String json = GsonUtils.GSON.toJson(state);
+        Assert.assertFalse(json.contains("firstSubTransactionAborted"));
+        TransactionState restored = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        Assert.assertFalse(restored.tryConfirmTableExcluded(target));
+
+        // Reusing the parent for another INSERT must protect its target until that statement aborts.
+        state.addTableId(target);
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+        state.removeTableId(target);
+        Assert.assertTrue(mgr.tryConfirmNoRunningTransactions(target));
+
+        // Replacing the list loses its provenance. Aborting a later INSERT cannot recover it.
+        state.setTableIdList(new ArrayList<>());
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+        state.addTableId(unrelated);
+        state.removeTableId(unrelated);
+        Assert.assertFalse(mgr.tryConfirmNoRunningTransactions(target));
+    }
+
+    @Test
+    public void testCtasRollbackAfterTransactionReplay() throws UserException {
+        DatabaseTransactionMgr mgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        TransactionState state = mgr.getTransactionState(LabelToTxnId.get(CatalogTestUtil.testTxnLabel2));
+        String json = GsonUtils.GSON.toJson(state);
+        Assert.assertFalse(json.contains("tableIdLock"));
+        TransactionState restored = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        Assert.assertFalse(restored.tryConfirmTableExcluded(CatalogTestUtil.testTableId1));
+        Assert.assertTrue(restored.tryConfirmTableExcluded(CatalogTestUtil.testTableId2));
+        restored.addTableId(CatalogTestUtil.testTableId2);
+        Assert.assertFalse(restored.tryConfirmTableExcluded(CatalogTestUtil.testTableId2));
     }
 
     @Test

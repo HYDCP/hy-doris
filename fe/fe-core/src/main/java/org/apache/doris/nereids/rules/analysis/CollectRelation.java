@@ -23,6 +23,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.PlannerHook;
@@ -45,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.RelationUtil;
+import org.apache.doris.qe.PlanningDeadline;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -233,6 +235,13 @@ public class CollectRelation implements AnalysisRuleFactory {
                 cascadesContext.getStatementContext().getMtmvRelatedTables().put(mtmv.getFullQualifiers(), mtmv);
                 mtmv.readMvLock();
                 try {
+                    // A new candidate can appear after admission, including between CTAS and its INSERT.
+                    // Stop before resolving its external base tables under the MV lock.
+                    if (PlanningDeadline.forContext(cascadesContext.getConnectContext()).isActive()
+                            && MTMVUtil.mtmvContainsExternalTable(mtmv)) {
+                        throw new AnalysisException("External materialized view appeared during split preparation. "
+                                + "Retry the statement.");
+                    }
                     for (BaseTableInfo baseTableInfo : mtmv.getRelation().getBaseTables()) {
                         if (!baseTableInfo.isValid()) {
                             continue;

@@ -402,7 +402,8 @@ public class TransactionEntry {
                     LOG.error("Failed to remove table_id={} from txn_id={}", table.getId(), transactionId, e);
                 }
             } else {
-                this.transactionState.removeTableId(table.getId());
+                // Only the first subtransaction shares its ID with the parent transaction.
+                this.transactionState.removeTableId(table.getId(), subTransactionId == transactionId);
             }
             Env.getCurrentGlobalTransactionMgr().removeSubTransaction(table.getDatabase().getId(), subTransactionId);
         }

@@ -231,6 +231,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -267,6 +268,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      * @return Stale Planner PlanFragment tree
      */
     public PlanFragment translatePlan(PhysicalPlan physicalPlan) {
+        return translatePlan(physicalPlan, scanNodes -> { }, true);
+    }
+
+    /** Expose the translated scans before finalization, which can issue external IO. */
+    public PlanFragment translatePlan(PhysicalPlan physicalPlan, Consumer<List<ScanNode>> prepareScans,
+            boolean finalizeScans) {
         PlanFragment rootFragment = physicalPlan.accept(this, context);
         if (CollectionUtils.isEmpty(rootFragment.getOutputExprs())) {
             List<Expr> outputExprs = Lists.newArrayList();
@@ -284,6 +291,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 scans.forEach(builder::append);
                 throw new AnalysisException("tables with unknown column stats: " + builder);
             }
+        }
+        prepareScans.accept(context.getScanNodes());
+        if (!finalizeScans) {
+            return rootFragment;
         }
         for (ScanNode scanNode : context.getScanNodes()) {
             try {

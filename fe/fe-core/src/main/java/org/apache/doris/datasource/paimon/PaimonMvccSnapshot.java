@@ -17,13 +17,42 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 
 public class PaimonMvccSnapshot implements MvccSnapshot {
     private final PaimonSnapshotCacheValue snapshotCacheValue;
+    // Only the statement owns this reference. Eviction of the shared schema cache must not
+    // turn a later pass over the same snapshot into a schema lookup under an OLAP lock.
+    private final PaimonSchemaCacheValue pinnedSchema;
+    private final long pinnedRowCount;
 
     public PaimonMvccSnapshot(PaimonSnapshotCacheValue snapshotCacheValue) {
+        this(snapshotCacheValue, null, TableIf.UNKNOWN_ROW_COUNT);
+    }
+
+    PaimonMvccSnapshot(PaimonSnapshotCacheValue snapshotCacheValue, PaimonSchemaCacheValue pinnedSchema,
+            long pinnedRowCount) {
         this.snapshotCacheValue = snapshotCacheValue;
+        this.pinnedSchema = pinnedSchema;
+        this.pinnedRowCount = pinnedRowCount;
+    }
+
+    public boolean isPinnedForSplitPlanning() {
+        return pinnedSchema != null;
+    }
+
+    public boolean isConfirmedEmpty() {
+        return isPinnedForSplitPlanning()
+                && snapshotCacheValue.getSnapshot().getSnapshotId() == PaimonSnapshot.INVALID_SNAPSHOT_ID;
+    }
+
+    public PaimonSchemaCacheValue getPinnedSchema() {
+        return pinnedSchema;
+    }
+
+    public long getPinnedRowCount() {
+        return pinnedRowCount;
     }
 
     public PaimonSnapshotCacheValue getSnapshotCacheValue() {

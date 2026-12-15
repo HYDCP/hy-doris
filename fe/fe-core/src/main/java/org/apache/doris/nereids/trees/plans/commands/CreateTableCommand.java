@@ -23,20 +23,20 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.InternalCatalog.CtasRollbackResult;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSinkCreator;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
-import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -53,10 +53,12 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PlanningDeadline;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -95,12 +97,19 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             Env.getCurrentEnv().createTable(createTableStmt);
             return;
         }
+        PlanningDeadline deadline = PlanningDeadline.forContext(ctx);
+        deadline.check();
         LogicalPlan query = ctasQuery.get();
         List<String> ctasCols = createTableInfo.getCtasColumns();
         NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
         // must disable constant folding by be, because be constant folding may return wrong type
         ctx.getSessionVariable().setVarOnce(SessionVariable.ENABLE_FOLD_CONSTANT_BY_BE, "false");
-        Plan plan = planner.planWithLock(new UnboundResultSink<>(query), PhysicalProperties.ANY, ExplainLevel.NONE);
+        List<String> qualifierTableName = RelationUtil.getQualifierName(ctx, createTableInfo.getTableNameParts());
+        boolean olapTarget = InternalCatalog.INTERNAL_CATALOG_NAME.equals(qualifierTableName.get(0))
+                && (Strings.isNullOrEmpty(createTableInfo.getEngineName())
+                        || CreateTableInfo.ENGINE_OLAP.equalsIgnoreCase(createTableInfo.getEngineName()));
+        Plan plan = planner.planCtasSchema(new UnboundResultSink<>(query), olapTarget);
+        deadline.check();
         if (ctasCols == null) {
             // we should analyze the plan firstly to get the columns' name.
             ctasCols = plan.getOutput().stream().map(NamedExpression::getName).collect(Collectors.toList());
@@ -157,46 +166,81 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             // if the column is an expression, we set it to nullable, otherwise according to the nullable of the slot.
             columnsOfQuery.add(new ColumnDefinition(s.getName(), dataType, !s.isColumnFromTable() || s.nullable()));
         }
-        List<String> qualifierTableName = RelationUtil.getQualifierName(ctx, createTableInfo.getTableNameParts());
         createTableInfo.validateCreateTableAsSelect(qualifierTableName, columnsOfQuery.build(), ctx);
         CreateTableStmt createTableStmt = createTableInfo.translateToLegacyStmt();
+        // An internal CTAS can race a rename or another writer even with split preparation disabled.
+        if (olapTarget && Config.isNotCloudMode()) {
+            createTableStmt.enableCtasRollbackGuard();
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("Nereids start to execute the ctas command, query id: {}, tableName: {}",
                     ctx.queryId(), createTableInfo.getTableName());
         }
+        deadline.check();
         try {
             if (Env.getCurrentEnv().createTable(createTableStmt)) {
                 return;
             }
         } catch (Exception e) {
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+            if (terminal != null) {
+                throw terminal;
+            }
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
 
-        query = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
-                ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
         try {
+            deadline.check();
             if (!FeConstants.runningUnitTest) {
-                new InsertIntoTableCommand(query, Optional.empty(), Optional.empty(),
-                        Optional.empty(), true, Optional.empty()).run(ctx, executor);
-            }
-            if (ctx.getState().getStateType() == MysqlStateType.ERR) {
-                handleFallbackFailedCtas(ctx);
+                query = UnboundTableSinkCreator.createUnboundTableSink(createTableInfo.getTableNameParts(),
+                        ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), query);
+                InsertIntoTableCommand insert = new InsertIntoTableCommand(query, Optional.empty(),
+                        Optional.empty(), Optional.empty(), true, Optional.empty());
+                insert.setCtasTarget(createTableStmt.getCreatedOlapTableId(), createTableStmt.getCtasRollbackGuard());
+                insert.run(ctx, executor);
             }
         } catch (Exception e) {
-            handleFallbackFailedCtas(ctx);
-            throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
+            String suffix = rollbackFailedCtas(ctx, createTableStmt);
+            PlanningDeadline.TerminalException terminal = PlanningDeadline.terminalCause(e);
+            if (terminal != null) {
+                throw terminal.withMessageSuffix(suffix);
+            }
+            throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage() + suffix, e);
+        }
+        if (ctx.getState().getStateType() == MysqlStateType.ERR) {
+            ctx.getState().setMsg(ctx.getState().getErrorMessage() + rollbackFailedCtas(ctx, createTableStmt));
         }
     }
 
-    void handleFallbackFailedCtas(ConnectContext ctx) {
+    private String rollbackFailedCtas(ConnectContext ctx, CreateTableStmt stmt) {
+        long dbId = stmt.getCreatedOlapTableDbId();
+        long tableId = stmt.getCreatedOlapTableId();
+        CtasRollbackResult result;
         try {
-            Env.getCurrentEnv().dropTable(new DropTableStmt(false, false,
-                    new TableName(createTableInfo.getCtlName(),
-                            createTableInfo.getDbName(), createTableInfo.getTableName()), true));
+            if (stmt.shouldGuardCtasRollback()) {
+                result = stmt.getCtasRollbackGuard() == null ? CtasRollbackResult.FAILED
+                        : Env.getCurrentInternalCatalog().tryRollbackCreatedOlapTable(stmt.getCtasRollbackGuard());
+            } else if (tableId != 0) {
+                result = Env.getCurrentInternalCatalog().rollbackCreatedOlapTable(stmt);
+            } else {
+                Env.getCurrentEnv().dropTable(new DropTableStmt(false, false,
+                        new TableName(createTableInfo.getCtlName(),
+                                createTableInfo.getDbName(), createTableInfo.getTableName()), true));
+                return "";
+            }
         } catch (Exception e) {
-            // TODO: refactor it with normal error process.
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
+            LOG.warn("Failed to roll back CTAS target {} after the insert failed", createTableInfo.getTableName(), e);
+            if (!stmt.shouldGuardCtasRollback() && tableId == 0) {
+                return "";
+            }
+            result = CtasRollbackResult.FAILED;
         }
+        if (result == CtasRollbackResult.DROPPED || result == CtasRollbackResult.NOT_FOUND) {
+            return "";
+        }
+        LOG.warn("CTAS rollback {}, query id {}, db id {}, table id {}", result, ctx.queryId(), dbId, tableId);
+        return ". CTAS cleanup " + result + ". Check target dbId=" + dbId + ", tableId=" + tableId
+                + " before retrying";
     }
 
     public boolean isCtasCommand() {
