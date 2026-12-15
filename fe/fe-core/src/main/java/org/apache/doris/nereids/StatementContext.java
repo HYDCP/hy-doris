@@ -243,6 +243,7 @@ public class StatementContext implements Closeable {
     private final Map<BaseTableInfo, Collection<Partition>> mvCanRewritePartitionsMap = new HashMap<>();
 
     private boolean prepareStage = false;
+    private boolean buildingMvCache = false;
 
     public StatementContext() {
         this(ConnectContext.get(), null, 0);
@@ -911,5 +912,13 @@ public class StatementContext implements Closeable {
 
     public boolean isPrepareStage() {
         return prepareStage;
+    }
+
+    public void setBuildingMvCache(boolean buildingMvCache) {
+        this.buildingMvCache = buildingMvCache;
+    }
+
+    public boolean isBuildingMvCache() {
+        return buildingMvCache;
     }
 }
