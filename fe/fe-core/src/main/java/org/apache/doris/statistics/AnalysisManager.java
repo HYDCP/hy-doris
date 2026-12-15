@@ -486,6 +486,11 @@ public class AnalysisManager implements Writable {
             if (analysisJobIdToTaskMap.get(info.jobId) != tasks) {
                 return;
             }
+            // A non-final batch can finish before its worker returns from notifying followers.
+            // A timeout during that wait must not undo a published task's success.
+            if (info.state == AnalysisState.FINISHED && taskState == AnalysisState.FAILED) {
+                return;
+            }
             info.state = taskState;
             info.message = message;
             // Update the task cost time when task finished or failed. And only log the final state.
