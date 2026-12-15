@@ -62,16 +62,17 @@ class TableStatsMetaTest {
 
         tableMeta.update(builder.setAnalysisMethod(AnalysisMethod.SAMPLE).setEnablePartition(true).build(), table);
         ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setForceFull(true).setAnalysisMethod(AnalysisMethod.FULL).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
 
-        builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE);
+        builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE).setUpdateRows(12);
         tableMeta.update(builder.setEnablePartition(false).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(12, columnMeta.updatedRows);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
         tableMeta.update(builder.setEnablePartition(true).build(), table);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
     }
 
     @Test
@@ -86,13 +87,37 @@ class TableStatsMetaTest {
 
         tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
         ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setPartitionNames(Collections.emptySet()).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
+    }
+
+    @Test
+    void testPartitionSnapshotSurvivesSampleAndReload() throws IOException {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
+        TableStatsMeta meta = new TableStatsMeta();
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM)
+                .setJobColumns(Collections.singleton(Pair.of("t", "v"))).setEnablePartition(true)
+                .setUpdateRows(60).setPartitionUpdateRows(Collections.singletonMap(1L, 60L))
+                .setForceFull(true).setAnalysisMethod(AnalysisMethod.FULL);
+        meta.update(builder.build(), table);
+        meta.update(builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE)
+                .setEnablePartition(false).setUpdateRows(80).build(), table);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            meta.write(out);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            ColStatsMeta column = TableStatsMeta.read(in).findColumnStatsMeta("t", "v");
+            Assertions.assertEquals(80, column.updatedRows);
+            Assertions.assertEquals(60L, column.partitionSnapshotRows);
+            Assertions.assertFalse(column.canReusePartitionStats(builder.build()));
+        }
     }
 
     @Test
@@ -111,7 +136,7 @@ class TableStatsMetaTest {
         Assertions.assertEquals(42, column.updatedTime);
         Assertions.assertEquals(10, column.rowCount);
         Assertions.assertEquals(AnalysisMethod.SAMPLE, column.analysisMethod);
-        Assertions.assertTrue(column.fullPartitionSnapshot);
+        Assertions.assertNull(column.partitionSnapshotRows);
         bytes.reset();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             restored.write(out);

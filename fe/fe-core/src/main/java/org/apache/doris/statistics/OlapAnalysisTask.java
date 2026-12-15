@@ -335,33 +335,33 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
                 || columnStats.partitionUpdateRows.isEmpty()) {
             return;
         }
-        // When a partition was dropped, partitionChanged will be set to true.
-        // So we don't need to check dropped partition if partitionChanged is false.
-        if (!tableStats.partitionChanged.get()
-                && columnStats.partitionUpdateRows.size() == table.getPartitions().size()) {
-            return;
-        }
-        Set<Long> expiredPartition = Sets.newHashSet();
-        String columnCondition = "AND col_id = " + StatisticsUtil.quote(col.getName());
-        for (long partId : columnStats.partitionUpdateRows.keySet()) {
-            Partition partition = table.getPartition(partId);
-            if (partition == null) {
-                columnStats.partitionUpdateRows.remove(partId);
-                tableStats.partitionUpdateRows.remove(partId);
-                jobInfo.partitionUpdateRows.remove(partId);
-                expiredPartition.add(partId);
-                if (expiredPartition.size() == Config.max_allowed_in_element_num_of_delete) {
-                    String partitionCondition = " AND part_id in (" + Joiner.on(", ").join(expiredPartition) + ")";
-                    StatisticsRepository.dropPartitionsColumnStatistics(info.catalogId, info.dbId, info.tblId,
-                            columnCondition, partitionCondition);
-                    expiredPartition.clear();
+        // A table-level sample can reset partitionChanged even when a partition was replaced.
+        Set<Long> expired = Sets.newHashSet();
+        for (long id : columnStats.partitionUpdateRows.keySet()) {
+            if (table.getPartition(id) == null) {
+                expired.add(id);
+                if (expired.size() == Config.max_allowed_in_element_num_of_delete) {
+                    deleteExpiredPartitions(expired, columnStats, tableStats, jobInfo);
+                    expired.clear();
                 }
             }
         }
-        if (expiredPartition.size() > 0) {
-            String partitionCondition = " AND part_id in (" + Joiner.on(", ").join(expiredPartition) + ")";
-            StatisticsRepository.dropPartitionsColumnStatistics(info.catalogId, info.dbId, info.tblId,
-                    columnCondition, partitionCondition);
+        if (!expired.isEmpty()) {
+            deleteExpiredPartitions(expired, columnStats, tableStats, jobInfo);
+        }
+    }
+
+    private void deleteExpiredPartitions(Set<Long> expired, ColStatsMeta columnStats, TableStatsMeta tableStats,
+            AnalysisInfo jobInfo) throws DdlException {
+        String columnCondition = "AND col_id = " + StatisticsUtil.quote(col.getName());
+        String partitionCondition = " AND part_id in (" + Joiner.on(", ").join(expired) + ")";
+        StatisticsRepository.dropPartitionsColumnStatistics(info.catalogId, info.dbId, info.tblId,
+                columnCondition, partitionCondition);
+        // Retain the IDs on failure so that the next analysis retries the deletion before merging.
+        for (long id : expired) {
+            columnStats.partitionUpdateRows.remove(id);
+            tableStats.partitionUpdateRows.remove(id);
+            jobInfo.partitionUpdateRows.remove(id);
         }
     }
 

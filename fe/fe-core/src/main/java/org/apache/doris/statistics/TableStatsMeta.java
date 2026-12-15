@@ -181,8 +181,8 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         if (analyzedJob.userInject) {
             userInjected = true;
         }
-        boolean fullPartitionSnapshot = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
-                && tableIf != null && tableIf.isPartitionedTable();
+        Long partitionSnapshotRows = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
+                && tableIf != null && tableIf.isPartitionedTable() ? analyzedJob.updateRows : null;
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);
             if (colStatsMeta == null) {
@@ -190,7 +190,7 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                         analyzedJob.analysisType, analyzedJob.jobType, 0, analyzedJob.rowCount,
                         analyzedJob.updateRows, analyzedJob.tableVersion,
                         analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null);
-                colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
+                colStatsMeta.partitionSnapshotRows = partitionSnapshotRows;
                 colToColStatsMeta.put(colPair, colStatsMeta);
             } else {
                 colStatsMeta.updatedTime = analyzedJob.createTime;
@@ -201,12 +201,12 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                 colStatsMeta.rowCount = analyzedJob.rowCount;
                 colStatsMeta.tableVersion = analyzedJob.tableVersion;
                 if (analyzedJob.enablePartition) {
-                    colStatsMeta.fullPartitionSnapshot = false;
+                    colStatsMeta.partitionSnapshotRows = null;
                     if (colStatsMeta.partitionUpdateRows == null) {
                         colStatsMeta.partitionUpdateRows = new ConcurrentHashMap<>();
                     }
                     colStatsMeta.partitionUpdateRows.putAll(analyzedJob.partitionUpdateRows);
-                    colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
+                    colStatsMeta.partitionSnapshotRows = partitionSnapshotRows;
                 }
             }
         }

@@ -367,9 +367,8 @@ public abstract class BaseAnalysisTask {
         ColStatsMeta columnStatsMeta = tableStatsStatus == null
                 ? null : tableStatsStatus.findColumnStatsMeta(idxName, col.getName());
         boolean forceFullAutoAnalyze = info.isForcedFullAutoAnalyze();
-        // A legacy snapshot may contain update counters for partitions it never analyzed.
         boolean canReusePartitionStats = columnStatsMeta != null
-                && (!info.requiresFullPartitionCoverage() || columnStatsMeta.fullPartitionSnapshot);
+                && (!info.requiresFullPartitionCoverage() || columnStatsMeta.canReusePartitionStats(jobInfo));
         boolean hasHughPartition = false;
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();
