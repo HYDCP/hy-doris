@@ -798,6 +798,10 @@ public class StatementContext implements Closeable {
         return externalTablePreloadInfos.size();
     }
 
+    public boolean hasAcquiredPlanLocks() {
+        return !plannerResources.isEmpty();
+    }
+
     public boolean hasAnyPlanReadLockTable() {
         return containsPlanReadLockTable(tables.values())
                 || containsPlanReadLockTable(mtmvRelatedTables.values())

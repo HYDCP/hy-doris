@@ -21,17 +21,23 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.thrift.TFileAttributes;
 
 import com.google.common.annotations.VisibleForTesting;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.Table;
+
+import java.util.Optional;
 
 
 public class PaimonSource {
     private final PaimonExternalTable paimonExtTable;
     private final Table originTable;
+    private final Snapshot validatedSnapshot;
     private final TupleDescriptor desc;
 
     @VisibleForTesting
@@ -39,12 +45,21 @@ public class PaimonSource {
         this.desc = null;
         this.paimonExtTable = null;
         this.originTable = null;
+        this.validatedSnapshot = null;
     }
 
     public PaimonSource(TupleDescriptor desc) {
         this.desc = desc;
         this.paimonExtTable = (PaimonExternalTable) desc.getTable();
-        this.originTable = paimonExtTable.getPaimonTable(MvccUtil.getSnapshotFromContext(paimonExtTable));
+        Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(paimonExtTable);
+        this.originTable = paimonExtTable.getPaimonTable(snapshot);
+        this.validatedSnapshot = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
+                .map(PaimonMvccSnapshot.class::cast)
+                .map(value -> value.getValidatedSnapshot(paimonExtTable, originTable)).orElse(null);
+    }
+
+    Snapshot getValidatedSnapshot() {
+        return validatedSnapshot;
     }
 
     public TupleDescriptor getDesc() {

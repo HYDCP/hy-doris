@@ -21,6 +21,9 @@ import org.apache.doris.common.profile.PlanningDiagnostics;
 import org.apache.doris.common.profile.PlanningDiagnostics.Phase;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
@@ -102,7 +105,17 @@ public class PreloadExternalMetadata {
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
         if (preloadLatestSnapshot) {
+            // Leave pre-existing snapshots (e.g. MTMV refresh) and nested planning under locks alone.
+            boolean validate = table instanceof PaimonExternalTable
+                    && statementContext.getConnectContext().getSessionVariable().isEnablePaimonSnapshotPreload()
+                    && !statementContext.hasAcquiredPlanLocks() && !statementContext.getSnapshot(table).isPresent();
             statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
+            if (validate) {
+                statementContext.getSnapshot(table).filter(PaimonMvccSnapshot.class::isInstance)
+                        .map(PaimonMvccSnapshot.class::cast)
+                        .map(snapshot -> snapshot.validateForScan((PaimonExternalTable) table))
+                        .ifPresent(snapshot -> statementContext.setSnapshot(new MvccTableInfo(table), snapshot));
+            }
         }
         if (preloadSchema) {
             table.getBaseSchema();

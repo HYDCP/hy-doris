@@ -351,6 +351,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String NTH_OPTIMIZED_PLAN = "nth_optimized_plan";
 
     public static final String ENABLE_NEREIDS_PLANNER = "enable_nereids_planner";
+    public static final String ENABLE_PAIMON_SNAPSHOT_PRELOAD = "enable_paimon_snapshot_preload";
     public static final String ENABLE_PRELOAD_EXTERNAL_METADATA = "enable_preload_external_metadata";
     public static final String ENABLE_NEREIDS_DISTRIBUTE_PLANNER = "enable_nereids_distribute_planner";
     public static final String DISABLE_NEREIDS_RULES = "disable_nereids_rules";
@@ -1535,6 +1536,13 @@ public class SessionVariable implements Serializable, Writable {
      */
     @VariableMgr.VarAttr(name = ENABLE_NEREIDS_PLANNER, needForward = true, varType = VariableAnnotation.REMOVED)
     private boolean enableNereidsPlanner = true;
+
+    @VariableMgr.VarAttr(name = ENABLE_PAIMON_SNAPSHOT_PRELOAD,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL, description = {
+                "外表元数据预加载时，在获取内表读锁前校验并在语句内复用 Paimon 最新快照",
+                "Validate and reuse the pinned Paimon snapshot during external metadata preload"
+            })
+    private boolean enablePaimonSnapshotPreload = false;
 
     @VariableMgr.VarAttr(name = ENABLE_PRELOAD_EXTERNAL_METADATA,
             needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL, description = {
@@ -3997,6 +4005,14 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setEnableNereidsDistributePlanner(boolean enableNereidsDistributePlanner) {
         this.enableNereidsDistributePlanner = enableNereidsDistributePlanner;
+    }
+
+    public boolean isEnablePaimonSnapshotPreload() {
+        return enablePaimonSnapshotPreload;
+    }
+
+    public void setEnablePaimonSnapshotPreload(boolean enablePaimonSnapshotPreload) {
+        this.enablePaimonSnapshotPreload = enablePaimonSnapshotPreload;
     }
 
     public boolean isEnablePreloadExternalMetadata() {

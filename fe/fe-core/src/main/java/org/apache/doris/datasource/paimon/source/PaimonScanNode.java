@@ -413,7 +413,10 @@ public class PaimonScanNode extends FileQueryScanNode {
                         .indexOf(slot.getColumn().getName()))
                 .filter(i -> i >= 0)
                 .toArray();
-        ReadBuilder readBuilder = paimonTable.newReadBuilder();
+        ReadBuilder readBuilder = getScanParams() == null && getQueryTableSnapshot() == null
+                && source.getValidatedSnapshot() != null
+                ? new PaimonSnapshotScanTable(paimonTable, source.getValidatedSnapshot()).newReadBuilder()
+                : paimonTable.newReadBuilder();
         return readBuilder.withFilter(predicates)
                 .withProjection(projected)
                 .newScan().plan().splits();
