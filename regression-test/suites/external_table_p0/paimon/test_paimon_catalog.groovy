@@ -318,28 +318,30 @@ suite("test_paimon_catalog", "p0,external,doris,external_docker,external_docker_
         sql """ drop database if exists ${view_db}"""
         sql """ create database if not exists ${view_db}"""
         sql """use ${view_db}"""
-        // Mixed CTAS: both Paimon scans must use the same pinned snapshot with independent predicates.
+        // Label the disjoint scans so swapping their predicates changes the result even if the keys are unchanged.
         sql """ create table snapshot_keys (k int) distributed by hash(k) buckets 1
                 properties ("replication_num" = "1") """
-        sql """ insert into snapshot_keys values (1), (2), (10) """
-        def mixedQuery = """ select k.k, count(*) as n
+        sql """ insert into snapshot_keys values (1), (10) """
+        def mixedQuery = """ select k.k as k, 'a' as scan_src
                 from snapshot_keys k
                 join ${catalog_name}.db1.all_table a on a.c1 = k.k
+                where a.c2 = 2
+                union all
+                select k.k as k, 'b' as scan_src
+                from snapshot_keys k
                 join ${catalog_name}.db1.all_table b on b.c1 = k.k
-                where a.c2 > 0 and b.c3 is not null group by k.k """
+                where b.c2 = 20 """
+        def expected = [[1, "a"], [10, "b"]]
         try {
             sql "set enable_preload_external_metadata=true"
             sql "set enable_paimon_snapshot_preload=false"
-            def expected = sql("${mixedQuery} order by k.k")
-            assertFalse(expected.isEmpty())
+            assertEquals(expected, sql("${mixedQuery} order by k, scan_src"))
             sql "set enable_paimon_snapshot_preload=true"
             sql """ create table snapshot_result properties ("replication_num" = "1") as ${mixedQuery} """
-            assertEquals(expected, sql("select k, n from snapshot_result order by k"))
+            assertEquals(expected, sql("select k, scan_src from snapshot_result order by k, scan_src"))
         } finally {
             sql "set enable_paimon_snapshot_preload=default"
             sql "set enable_preload_external_metadata=default"
-            sql "drop table if exists snapshot_result"
-            sql "drop table if exists snapshot_keys"
         }
 
         sql """ create view test_tst_1 as select * from ${catalog_name}.`db1`.all_table; """
