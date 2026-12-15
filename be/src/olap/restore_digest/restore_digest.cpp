@@ -1536,6 +1536,9 @@ size_t RestoreDigestCache::KeyHash::operator()(const Key& k) const {
 }
 
 RestoreDigestCache::RestoreDigestCache(int64_t capacity)
+        : RestoreDigestCache(capacity, /*register_to_cache_manager=*/false) {}
+
+RestoreDigestCache::RestoreDigestCache(int64_t capacity, bool register_to_cache_manager)
         : CachePolicy(CachePolicy::CacheType::RESTORE_DIGEST_CACHE,
                       static_cast<size_t>(std::max<int64_t>(
                               0, capacity > 0 ? capacity : config::restore_digest_cache_capacity)),
@@ -1543,7 +1546,9 @@ RestoreDigestCache::RestoreDigestCache(int64_t capacity)
           _capacity(capacity) {
     _mem_tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE, type_string(_type));
-    CacheManager::instance()->register_cache(this);
+    if (register_to_cache_manager) {
+        CacheManager::instance()->register_cache(this);
+    }
 }
 
 RestoreDigestCache::~RestoreDigestCache() {
@@ -1552,7 +1557,8 @@ RestoreDigestCache::~RestoreDigestCache() {
 }
 
 RestoreDigestCache* RestoreDigestCache::instance() {
-    static RestoreDigestCache* cache = new RestoreDigestCache();
+    static RestoreDigestCache* cache =
+            new RestoreDigestCache(/*capacity=*/0, /*register_to_cache_manager=*/true);
     return cache;
 }
 

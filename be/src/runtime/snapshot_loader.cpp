@@ -555,6 +555,13 @@ Status write_prefix_digest_file(const std::string& content, const std::string& p
 Status write_snapshot_manifest(SnapshotManifest& manifest, const std::string& path,
                                std::string* root) {
     std::string content = manifest.serialize();
+    if (static_cast<int64_t>(content.size()) > config::restore_meta_file_max_bytes) {
+        LOG(WARNING) << "snapshot manifest of tablet " << manifest.tablet_id << " ("
+                     << content.size()
+                     << " bytes) is larger than config restore_meta_file_max_bytes ("
+                     << config::restore_meta_file_max_bytes
+                     << " bytes); restoring from this backup needs a larger limit";
+    }
     io::FileWriterPtr writer;
     RETURN_IF_ERROR(io::global_local_filesystem()->create_file(path, &writer));
     RETURN_IF_ERROR(writer->append(Slice(content)));
@@ -564,13 +571,14 @@ Status write_snapshot_manifest(SnapshotManifest& manifest, const std::string& pa
 }
 
 // The error of a manifest or decomposed digest file larger than
-// config::restore_meta_file_max_bytes. It is an error of the file, as the other errors of the
-// manifest: the same file is as large the next time, so the restore job is cancelled at once
-// instead of the task being resent.
+// config::restore_meta_file_max_bytes. Returned as RESTORE_NOT_RETRYABLE rather than
+// RESTORE_MANIFEST_MISMATCH so the repository download does not clear local snapshot files and
+// retry the same oversized file; FE cancels a DOWNLOAD job at once, while a VERIFYING digest
+// task falls back that partition to a full download.
 static Status meta_file_too_large(const std::string& what) {
-    return Status::Error<ErrorCode::RESTORE_MANIFEST_MISMATCH, false>(
+    return restore_not_retryable(fmt::format(
             "{} is larger than the limit {} bytes (config restore_meta_file_max_bytes)", what,
-            config::restore_meta_file_max_bytes);
+            config::restore_meta_file_max_bytes));
 }
 
 // Read a manifest or decomposed digest file downloaded from a repository into memory. `name` is
@@ -628,7 +636,7 @@ static Status fetch_meta_file(const std::string& url, const std::string& what,
         RETURN_IF_ERROR(client->init(url));
         client->set_timeout_ms(config::download_binlog_meta_timeout_ms);
         Status st = client->execute([&too_large, content, limit](const void* data, size_t length) {
-            if (static_cast<int64_t>(content->size() + length) > limit) {
+            if (limit < 0 || length > static_cast<size_t>(limit) - content->size()) {
                 too_large = true;
                 return false;
             }
@@ -1432,8 +1440,9 @@ Status SnapshotHttpDownloader::_link_same_rowset_files() {
             } else {
                 auto it = _local_files.find(local_file);
                 if (it != _local_files.end()) {
-                    _local_files[remote_file] = it->second;
-                    _linked_files[remote_file] = static_cast<int64_t>(it->second.size);
+                    const LocalFileStat stat = it->second;
+                    _local_files[remote_file] = stat;
+                    _linked_files[remote_file] = static_cast<int64_t>(stat.size);
                 } else {
                     std::string msg =
                             fmt::format("local file {} don't exist in _local_files, err: {}",
@@ -1734,6 +1743,13 @@ Status SnapshotHttpDownloader::download() {
         RETURN_IF_ERROR(_snapshot_loader._clear_local_snapshot_files(_local_path));
     }
     RETURN_IF_ERROR(_load_existing_files());
+
+    if (_incremental && !_use_manifest()) {
+        return restore_not_retryable(fmt::format(
+                "the incremental restore of tablet {} needs the manifest root of the backup in the "
+                "request",
+                _local_tablet_id));
+    }
 
     // Step 3: Validate remote tablet snapshot paths && remote files map. With a manifest, the files
     // to download are those in the manifest.
@@ -2325,6 +2341,13 @@ Status SnapshotLoader::_upload_prefix_digest(const std::string& src_path,
     // The root and the size are taken from the file as it is read in chunks: it is as large as the
     // digest of the tablet is, and nothing here needs it in memory.
     RETURN_IF_ERROR(compute_file_digests(local_file, nullptr, root, size));
+    if (*size > config::restore_meta_file_max_bytes) {
+        LOG(WARNING) << "decomposed digest of tablet " << tablet_id << " (" << *size
+                     << " bytes) is larger than config restore_meta_file_max_bytes ("
+                     << config::restore_meta_file_max_bytes
+                     << " bytes); restore verification will fall back to full download unless the "
+                        "limit is raised";
+    }
     std::string remote_name = prefix_digest_remote_file_name(tablet_id, *root);
     size_t dot = remote_name.find_last_of('.');
     RETURN_IF_ERROR(upload_with_checksum(*_remote_fs, local_file,

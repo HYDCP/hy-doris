@@ -122,7 +122,8 @@ void RestoreDigestAction::handle_prefix_file(HttpRequest* req, int64_t tablet_id
     }
     std::string real_path;
     int64_t file_bytes = 0;
-    Status st = check_prefix_file(store_paths, path, kMaxPrefixFileBytes, &real_path, &file_bytes);
+    Status st = check_prefix_file(store_paths, path, config::restore_meta_file_max_bytes,
+                                  &real_path, &file_bytes);
     if (!st.ok()) {
         req->add_output_header(HttpHeaders::CONTENT_TYPE, HEADER_JSON.c_str());
         HttpChannel::send_reply(req, HttpStatus::BAD_REQUEST,

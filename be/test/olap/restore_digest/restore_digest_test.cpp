@@ -5545,10 +5545,6 @@ TEST(RestoreDigestCacheTest, CacheManagerReachesTheCacheOfTheProcess) {
     ConfigRestore restore;
     config::restore_digest_cache_decomposed_mb = 64;
     RestoreDigestCache* cache = RestoreDigestCache::instance();
-    // The caches which the other tests make register themselves too, and the unit tests never
-    // unregister (CacheManager::unregister_cache): register the cache of the process again, which
-    // also leaves no dangling cache behind.
-    CacheManager::instance()->register_cache(cache);
     cache->clear();
 
     RestoreDigestCache::DecomposedGuard guard;
@@ -5569,6 +5565,31 @@ TEST(RestoreDigestCacheTest, CacheManagerReachesTheCacheOfTheProcess) {
     EXPECT_EQ(held, CacheManager::instance()->cache_prune_all(type, true));
     EXPECT_EQ(0U, cache->size());
     EXPECT_EQ(0, cache->mem_tracker()->consumption());
+}
+
+// Standalone RestoreDigestCache instances created on the stack by unit tests must not overwrite
+// the process singleton in CacheManager, otherwise destroying them leaves a dangling pointer.
+TEST(RestoreDigestCacheTest, LocalCacheDoesNotReplaceProcessCacheInCacheManager) {
+    ConfigRestore restore;
+    config::restore_digest_cache_decomposed_mb = 64;
+    RestoreDigestCache* process_cache = RestoreDigestCache::instance();
+    process_cache->clear();
+
+    const auto key = cache_key(99, 5, "a");
+    const LogicalDigestResult value = digest_value("process_val");
+    process_cache->insert(key, value);
+    ASSERT_EQ(1U, process_cache->size());
+
+    {
+        RestoreDigestCache local(/*capacity=*/4);
+        local.insert(cache_key(100, 5, "b"), digest_value("local_val"));
+        ASSERT_EQ(1U, local.size());
+    }
+
+    const int64_t expected = RestoreDigestCache::estimate_entry_bytes(key, value);
+    EXPECT_EQ(expected, CacheManager::instance()->cache_prune_all(
+                                CachePolicy::CacheType::RESTORE_DIGEST_CACHE, true));
+    EXPECT_EQ(0U, process_cache->size());
 }
 
 // The memory GC calls adjust_capacity_weighted with a weight (0..1) which it lowers when the
@@ -7985,8 +8006,6 @@ TEST(RestoreDigestActionTest, PrefixFileLimitFitsTheLargestFileOfTheDefaults) {
 
     // the tablet with the most rowsets (max_tablet_version_num) and marks (restore_digest_prefix_max_scans)
     const int64_t largest = (2000 + 4096) * part_size;
-    EXPECT_LT(largest * 2, RestoreDigestAction::kMaxPrefixFileBytes);
-    EXPECT_LE(RestoreDigestAction::kMaxPrefixFileBytes, 64LL << 20);
     EXPECT_LT(largest * 2, config::restore_meta_file_max_bytes);
     EXPECT_LE(config::restore_meta_file_max_bytes, 64LL << 20);
 }

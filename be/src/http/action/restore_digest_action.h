@@ -47,12 +47,6 @@ public:
     // Every request is authenticated while the API is on, even if the other http APIs are not.
     bool auth_required() const override;
 
-    // The largest decomposed digest file the prefix_file request reads (it is read into memory whole, and the
-    // digest parsed from it is as large again). A file has at most 256 buckets of ~20 bytes for each rowset
-    // and each mark, ~5 KB: 2000 rowsets (max_tablet_version_num) and 4096 marks (restore_digest_prefix_max_scans)
-    // are ~30 MB, so this leaves room for more than twice of it.
-    static constexpr int64_t kMaxPrefixFileBytes = 64LL << 20;
-
     // The number of threads of a digest computation: the one asked for, at least 1 and at most the BE config
     // restore_digest_threads, which is what the digest tasks of the BE use, so that a request can not take more
     // threads than the BE grants to a task.

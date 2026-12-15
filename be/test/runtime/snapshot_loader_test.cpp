@@ -1175,14 +1175,18 @@ static void make_remote_prefix_digest(int64_t tablet_id, RemotePrefixDigest* rem
 
 // The error of a manifest or decomposed digest file larger than
 // config::restore_meta_file_max_bytes: told with the file and the config, not with the token of
-// the download, and it is the error which cancels the restore job, as the file is as large the
-// next time.
+// the download, and returned as RESTORE_NOT_RETRYABLE (not RESTORE_MANIFEST_MISMATCH) so that
+// repository downloads do not clear local snapshot files and retry the same oversized file while
+// FE still cancels a DOWNLOAD job at once.
 static void expect_meta_file_too_large(const Status& st) {
-    ASSERT_TRUE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+    ASSERT_FALSE(st.ok());
+    EXPECT_FALSE(st.is<ErrorCode::RESTORE_MANIFEST_MISMATCH>()) << st;
+    EXPECT_NE(st.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos) << st;
     EXPECT_NE(st.to_string().find("is larger than the limit"), std::string::npos) << st;
     EXPECT_NE(st.to_string().find("restore_meta_file_max_bytes"), std::string::npos) << st;
     EXPECT_EQ(st.to_string().find("fake_token"), std::string::npos) << st;
-    EXPECT_NE(st.to_thrift().error_msgs[0].find("[RESTORE_MANIFEST_MISMATCH]"), std::string::npos);
+    EXPECT_NE(st.to_thrift().error_msgs[0].find(SnapshotLoader::kRestoreNotRetryable),
+              std::string::npos);
 }
 
 // The decomposed digest file of a remote BE is read into memory up to
@@ -1200,9 +1204,12 @@ TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRemoteBeRejectsATooLargeFile) {
                 fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
         ASSERT_TRUE(st.ok()) << st;
     }
-    MetaFileLimitGuard guard(remote.rdigest_bytes - 1);
-    auto st = fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
-    expect_meta_file_too_large(st);
+    for (int64_t limit : {remote.rdigest_bytes - 1, int64_t {-1}}) {
+        MetaFileLimitGuard guard(limit);
+        auto st =
+                fetch_prefix_digest_from_remote_be(remote.snapshot, remote.rdigest_root, &fetched);
+        expect_meta_file_too_large(st);
+    }
 }
 
 // The same for the manifest of a remote BE and the decomposed digest file it has: whichever is
@@ -1597,6 +1604,75 @@ TEST_F(SnapshotLoaderTest, HttpDownloadLinksTheFilesOfManyRowsets) {
     auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
     ASSERT_TRUE(status.ok()) << status;
     // every file is linked, none is downloaded
+    const auto& stats = loader.download_stats();
+    EXPECT_EQ(files, stats.linked_files);
+    EXPECT_EQ(bytes, stats.linked_bytes);
+    EXPECT_EQ(0, stats.skipped_files);
+    EXPECT_EQ(0, stats.downloaded_files);
+    EXPECT_EQ(0, loader.get_http_download_files_num());
+    EXPECT_EQ(1, stats.tablets_full_reuse);
+    for (const auto& linked_file : linked_files) {
+        std::string path = remote_snapshot.local_snapshot_path + "/" + linked_file;
+        bool exists = false;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(path, &exists).ok());
+        EXPECT_TRUE(exists) << path;
+    }
+}
+
+// Reverse-only linking (every remote rowset is derived from a local rowset) with enough files to
+// trigger rehash of _local_files while inserting linked entries: must copy LocalFileStat before
+// inserting into _local_files so linked_bytes does not read through an invalidated iterator.
+TEST_F(SnapshotLoaderTest, HttpDownloadReverseLinksTheFilesOfManyRowsets) {
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(7121, 7122, 7123, 7131, 7132, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    int64_t files = 0;
+    int64_t bytes = 0;
+    data_files_of(remote_snapshot.remote_snapshot_path, &files, &bytes);
+    ASSERT_GT(files, 0);
+
+    constexpr int kRowsets = 200;
+    std::vector<RowsetMetaPB> local_metas;
+    std::vector<RowsetMetaPB> remote_metas;
+    std::vector<std::string> linked_files;
+    for (int i = 0; i < kRowsets; ++i) {
+        std::string local_id = fmt::format("rev_local_rowset_{:04}", i);
+        std::string remote_id = fmt::format("rev_remote_rowset_{:04}", i);
+        int64_t version = 2000 + i;
+        local_metas.push_back(make_rowset_meta(local_id, version, version, ""));
+        remote_metas.push_back(make_rowset_meta(remote_id, version, version, local_id));
+        for (int segment = 0; segment < 2; ++segment) {
+            std::string content = fmt::format("reverse segment {} of rowset {}", segment, i);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.local_snapshot_path,
+                                        local_id, segment),
+                            content);
+            write_test_file(fmt::format("{}/{}_{}.dat", remote_snapshot.remote_snapshot_path,
+                                        remote_id, segment),
+                            content);
+            linked_files.push_back(fmt::format("{}_{}.dat", remote_id, segment));
+            ++files;
+            bytes += static_cast<int64_t>(content.size());
+        }
+    }
+    ASSERT_FALSE(HasFatalFailure());
+    edit_tablet_meta(fmt::format("{}/7121.hdr", remote_snapshot.local_snapshot_path),
+                     [&local_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : local_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    edit_tablet_meta(fmt::format("{}/7131.hdr", remote_snapshot.remote_snapshot_path),
+                     [&remote_metas](TabletMetaPB* meta) {
+                         for (const auto& rs_meta : remote_metas) {
+                             *meta->add_rs_metas() = rs_meta;
+                         }
+                     });
+    ASSERT_FALSE(HasFatalFailure());
+
+    std::vector<int64_t> downloaded_tablet_ids;
+    SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 711L, 7121);
+    auto status = loader.remote_http_download({remote_snapshot}, &downloaded_tablet_ids);
+    ASSERT_TRUE(status.ok()) << status;
     const auto& stats = loader.download_stats();
     EXPECT_EQ(files, stats.linked_files);
     EXPECT_EQ(bytes, stats.linked_bytes);
@@ -2766,6 +2842,9 @@ TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementWithoutManifestRootFails) {
         ASSERT_GE(range.base_version, 1);
         remote_snapshot.__set_incremental(range);
         ASSERT_FALSE(remote_snapshot.__isset.manifest_root);
+        // Point to an unreachable port to prove download() fails fast before issuing any HTTP
+        // list or hdr requests to the remote BE.
+        remote_snapshot.remote_be_addr.port = 1;
 
         std::vector<int64_t> downloaded_tablet_ids;
         SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 54L, tablet_id);
@@ -2774,6 +2853,7 @@ TEST_F(SnapshotLoaderTest, HttpDownloadOfAnIncrementWithoutManifestRootFails) {
         EXPECT_NE(status.to_string().find("needs the manifest root"), std::string::npos) << status;
         EXPECT_NE(status.to_string().find(SnapshotLoader::kRestoreNotRetryable), std::string::npos)
                 << status;
+        EXPECT_EQ(0, loader.get_http_download_files_num());
         EXPECT_FALSE(increment_hdr_exists(remote_snapshot));
     }
 }
@@ -3010,10 +3090,10 @@ TEST_F(SnapshotLoaderTest, FetchPrefixDigestFromRepositoryLeavesNothingOfAFailed
     EXPECT_EQ(0, count_files(repo.tmp_dir));
 }
 
-// The manifest which a repository download goes by is read up to the limit too: an error which
-// cancels the restore job, after the second try which any mismatch with the manifest gets (the
-// local files are cleared first). An increment is downloaded, as the other tests of the
-// repository do, and the ordinary restore reads the manifest the same way.
+// The manifest which a repository download goes by is read up to the limit too: an oversized
+// manifest returns RESTORE_NOT_RETRYABLE without clearing local snapshot files or retrying the
+// download, so FE cancels the restore job at once. An increment is downloaded, as the other tests
+// of the repository do, and the ordinary restore reads the manifest the same way.
 TEST_F(SnapshotLoaderTest, RepositoryDownloadRejectsATooLargeManifest) {
     ManifestConfigGuard guard(true, false);
     TRemoteTabletSnapshot remote_snapshot;
@@ -3030,10 +3110,13 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadRejectsATooLargeManifest) {
     int64_t manifest_bytes = 0;
     ASSERT_TRUE(io::global_local_filesystem()->file_size(manifest_path, &manifest_bytes).ok());
 
-    for (bool too_large : {false, true}) {
+    for (bool too_large : {true, false}) {
         MetaFileLimitGuard limit_guard(too_large ? manifest_bytes - 1 : manifest_bytes);
+        auto fs = std::make_shared<CountingDownloadFileSystem>();
+        const size_t local_files_before = count_files(remote_snapshot.local_snapshot_path);
+        ASSERT_GT(local_files_before, 0U);
         RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 75L, 7501);
-        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.use_remote_fs(fs);
         loader.set_manifest_roots({{repo_path, root}});
         loader.set_incremental_ranges({{repo_path, range}});
         std::vector<int64_t> downloaded_tablet_ids;
@@ -3041,6 +3124,8 @@ TEST_F(SnapshotLoaderTest, RepositoryDownloadRejectsATooLargeManifest) {
                                     &downloaded_tablet_ids);
         if (too_large) {
             expect_meta_file_too_large(st);
+            EXPECT_EQ(0, fs->downloads);
+            EXPECT_EQ(local_files_before, count_files(remote_snapshot.local_snapshot_path));
             EXPECT_TRUE(loader.manifest_verified_tablets().empty());
         } else {
             ASSERT_TRUE(st.ok()) << st;

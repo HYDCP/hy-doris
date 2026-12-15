@@ -266,8 +266,9 @@ public:
     };
 
     // capacity <= 0 means "use config::restore_digest_cache_capacity (checked at every insert)".
-    // The cache registers itself with the CacheManager (which exists once per process, and holds one
-    // cache of a type): there is one in the process, see instance().
+    // Standalone instances (used by unit tests) do not register with CacheManager so destroying
+    // them never leaves a dangling pointer in CacheManager; only the process singleton in
+    // instance() registers itself.
     explicit RestoreDigestCache(int64_t capacity = 0);
     ~RestoreDigestCache() override;
 
@@ -341,6 +342,8 @@ public:
     int64_t reset_initial_capacity(double adjust_weighted) override;
 
 private:
+    RestoreDigestCache(int64_t capacity, bool register_to_cache_manager);
+
     struct KeyHash {
         size_t operator()(const Key& k) const;
     };
