@@ -21,7 +21,9 @@ import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.junit.Assert;
 
 import java.util.Collections;
 import java.util.List;
@@ -74,5 +76,68 @@ public class BinlogTestUtils {
         binlog.setTableRef(0);
         binlog.setBelong(-1);
         return binlog;
+    }
+
+    // The UPSERT binlog of a transaction, whose data is the UpsertRecord of the tables written by it.
+    // tableRecords: tableId => the partitions written to the table.
+    public static TBinlog newUpsertBinlog(long dbId, long commitSeq, long timestamp,
+            Map<Long, UpsertRecord.TableRecord> tableRecords) {
+        UpsertRecord upsertRecord = UpsertRecord.fromJson(String.format(
+                "{\"commitSeq\":%d,\"timeStamp\":%d,\"dbId\":%d,\"tableRecords\":{}}", commitSeq, timestamp, dbId));
+        upsertRecord.getTableRecords().putAll(tableRecords);
+
+        TBinlog binlog = newBinlog(dbId, Lists.newArrayList(tableRecords.keySet()), commitSeq, timestamp);
+        binlog.setType(TBinlogType.UPSERT);
+        binlog.setData(upsertRecord.toJson());
+        return binlog;
+    }
+
+    // The UPSERT binlog of a transaction that only writes one table.
+    // partitionVersions: partitionId, version, partitionId, version, ...
+    public static TBinlog newUpsertBinlog(long dbId, long tableId, long commitSeq, long timestamp,
+            long... partitionVersions) {
+        return newUpsertBinlog(dbId, commitSeq, timestamp,
+                Collections.singletonMap(tableId, newTableRecord(partitionVersions)));
+    }
+
+    // The partitions written to a table by a transaction, in the order given.
+    // partitionVersions: partitionId, version, partitionId, version, ...
+    public static UpsertRecord.TableRecord newTableRecord(long... partitionVersions) {
+        Assert.assertEquals(0, partitionVersions.length % 2);
+        UpsertRecord.TableRecord tableRecord = new UpsertRecord.TableRecord(null, null);
+        for (int i = 0; i < partitionVersions.length; i += 2) {
+            UpsertRecord.TableRecord.PartitionRecord partitionRecord = new UpsertRecord.TableRecord.PartitionRecord();
+            partitionRecord.partitionId = partitionVersions[i];
+            partitionRecord.version = partitionVersions[i + 1];
+            partitionRecord.subTxnId = -1;
+            tableRecord.getPartitionRecords().add(partitionRecord);
+        }
+        return tableRecord;
+    }
+
+    // partitionVersions: partitionId, version, partitionId, version, ...
+    public static Map<Long, Long> partitionVersions(long... partitionVersions) {
+        Assert.assertEquals(0, partitionVersions.length % 2);
+        Map<Long, Long> versions = Maps.newHashMap();
+        for (int i = 0; i < partitionVersions.length; i += 2) {
+            versions.put(partitionVersions[i], partitionVersions[i + 1]);
+        }
+        return versions;
+    }
+
+    // The partitions that BinlogGcer tells BEs to recycle: tableId => (partitionId => version).
+    // BE keeps only the first version of a tablet it is told, so a partition must appear once.
+    public static Map<Long, Map<Long, Long>> getGcPartitionVersions(BinlogTombstone tombstone) {
+        Map<Long, Map<Long, Long>> gcVersions = Maps.newHashMap();
+        for (Map.Entry<Long, UpsertRecord.TableRecord> entry : tombstone.getTableVersionMap().entrySet()) {
+            Map<Long, Long> versions = Maps.newHashMap();
+            for (UpsertRecord.TableRecord.PartitionRecord partitionRecord : entry.getValue().getPartitionRecords()) {
+                Long previousVersion = versions.put(partitionRecord.partitionId, partitionRecord.version);
+                Assert.assertNull("partition " + partitionRecord.partitionId + " of table " + entry.getKey()
+                        + " is sent more than once", previousVersion);
+            }
+            gcVersions.put(entry.getKey(), versions);
+        }
+        return gcVersions;
     }
 }

@@ -18,6 +18,7 @@
 package org.apache.doris.binlog;
 
 import org.apache.doris.thrift.TBinlog;
+import org.apache.doris.thrift.TBinlogType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -27,21 +28,35 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 public class TableBinlogTest {
     private long dbId = 10000;
     private long tableId = 20000;
+    private long otherTableId = 20001;
 
     private int totalBinlogNum = 10;
     private int expiredBinlogNum = 3;
     private long baseNum = 30000L;
 
+    private long partitionA = 50001L;
+    private long partitionB = 50002L;
+    private long partitionC = 50003L;
+
     @Before
     public void setUp() {
         // check args valid
         Assert.assertTrue(expiredBinlogNum <= totalBinlogNum);
+
+        // the ttl of a table is used as the expired timestamp directly
+        new MockUp<BinlogUtils>() {
+            @Mock
+            public long getExpiredMs(long direct) {
+                return direct;
+            }
+        };
     }
 
     @Test
@@ -311,6 +326,218 @@ public class TableBinlogTest {
         Assert.assertEquals(0, BinlogUtils.removeExpiredPrefix(list, v -> true));
     }
 
+    // BE only recycles the binlogs of the tablets it is told, so the gc must tell it the partitions of all the
+    // UPSERT binlogs recycled in a round, not only the partitions of the last one.
+    @Test
+    public void testGcAllPartitionsOfRecycledUpserts() {
+        // A -> A -> B, three transactions
+        checkGcAllBinlogs(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newUpsertBinlog(baseNum + 1, partitionA, 3),
+                newUpsertBinlog(baseNum + 2, partitionB, 2)),
+                partitionA, 3, partitionB, 2);
+        // B -> B -> A
+        checkGcAllBinlogs(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionB, 2),
+                newUpsertBinlog(baseNum + 1, partitionB, 3),
+                newUpsertBinlog(baseNum + 2, partitionA, 2)),
+                partitionA, 2, partitionB, 3);
+        // A -> B -> A -> B -> C, the version of a partition is its largest one, wherever it appears
+        checkGcAllBinlogs(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newUpsertBinlog(baseNum + 1, partitionB, 2),
+                newUpsertBinlog(baseNum + 2, partitionA, 3),
+                newUpsertBinlog(baseNum + 3, partitionB, 3),
+                newUpsertBinlog(baseNum + 4, partitionC, 2)),
+                partitionA, 3, partitionB, 3, partitionC, 2);
+    }
+
+    @Test
+    public void testGcPartitionsOfOneTransaction() {
+        // a transaction writes two partitions
+        checkGcAllBinlogs(Lists.newArrayList(newUpsertBinlog(baseNum, partitionA, 2, partitionB, 2)),
+                partitionA, 2, partitionB, 2);
+
+        // the sub transactions of a transaction write the same partition with different versions, the largest
+        // one is told to BE whatever the order is, and the partition is told only once
+        checkGcAllBinlogs(Lists.newArrayList(
+                newSubTxnUpsertBinlog(baseNum, partitionA, 2, partitionB, 2, partitionA, 3)),
+                partitionA, 3, partitionB, 2);
+        checkGcAllBinlogs(Lists.newArrayList(
+                newSubTxnUpsertBinlog(baseNum, partitionA, 3, partitionB, 2, partitionA, 2)),
+                partitionA, 3, partitionB, 2);
+
+        // and it is the same when the transactions are merged with the others
+        checkGcAllBinlogs(Lists.newArrayList(
+                newSubTxnUpsertBinlog(baseNum, partitionA, 2, partitionA, 3),
+                newUpsertBinlog(baseNum + 1, partitionB, 2),
+                newSubTxnUpsertBinlog(baseNum + 2, partitionB, 3, partitionB, 4)),
+                partitionA, 3, partitionB, 4);
+    }
+
+    @Test
+    public void testGcAllPartitionsWhenLastRecycledBinlogIsNotUpsert() {
+        checkGcAllBinlogs(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newUpsertBinlog(baseNum + 1, partitionB, 2),
+                newAddPartitionBinlog(baseNum + 2)),
+                partitionA, 2, partitionB, 2);
+        checkGcAllBinlogs(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newAddPartitionBinlog(baseNum + 1),
+                newUpsertBinlog(baseNum + 2, partitionB, 2),
+                BinlogTestUtils.newBinlog(dbId, tableId, baseNum + 3, baseNum + 3)),
+                partitionA, 2, partitionB, 2);
+    }
+
+    // The position of the gc is advanced as usual if no UPSERT binlog is recycled, and there is nothing for BE.
+    @Test
+    public void testGcWithoutUpsert() {
+        checkGcAllBinlogs(Lists.newArrayList(
+                BinlogTestUtils.newBinlog(dbId, tableId, baseNum, baseNum),
+                newAddPartitionBinlog(baseNum + 1)));
+    }
+
+    // A transaction that writes several tables is an UPSERT binlog of each of the tables, and the partitions written
+    // to the other tables are not told as the partitions of this table.
+    @Test
+    public void testGcOnlyPartitionsOfTheTable() {
+        Map<Long, UpsertRecord.TableRecord> tableRecords = Maps.newHashMap();
+        tableRecords.put(tableId, BinlogTestUtils.newTableRecord(partitionA, 2));
+        tableRecords.put(otherTableId, BinlogTestUtils.newTableRecord(partitionC, 5));
+        checkGcAllBinlogs(Lists.newArrayList(
+                BinlogTestUtils.newUpsertBinlog(dbId, baseNum, baseNum, tableRecords),
+                newUpsertBinlog(baseNum + 1, partitionB, 2)),
+                partitionA, 2, partitionB, 2);
+    }
+
+    // An UPSERT binlog without any partition record tells BE no partition, and the tombstone still has a record
+    // of the table, which has no partition, as before.
+    @Test
+    public void testGcUpsertWithoutPartitionRecords() {
+        MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+        TableBinlog tableBinlog = newTableBinlog(binlogConfigCache, Lists.newArrayList(
+                BinlogTestUtils.newUpsertBinlog(dbId, tableId, baseNum, baseNum),
+                newUpsertBinlog(baseNum + 1, partitionA, 2)));
+
+        BinlogTombstone tombstone = gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum, 1);
+        Assert.assertEquals(baseNum, tombstone.getCommitSeq());
+        Assert.assertEquals(Collections.singletonMap(tableId, Collections.emptyMap()),
+                BinlogTestUtils.getGcPartitionVersions(tombstone));
+
+        tombstone = gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum + 1, 1);
+        Assert.assertEquals(baseNum + 1, tombstone.getCommitSeq());
+        assertGcVersions("round 2", tombstone, partitionA, 2);
+    }
+
+    // An UPSERT binlog of a table always has the table in its data (its table ids are the tables of its data), so
+    // a binlog without it is broken: fail, rather than recycle it silently with no partition of this table.
+    @Test
+    public void testGcUpsertWithoutTheTable() {
+        MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+        TBinlog binlog = BinlogTestUtils.newUpsertBinlog(dbId, otherTableId, baseNum, baseNum, partitionA, 2);
+        binlog.setTableIds(Collections.singletonList(tableId));
+        TableBinlog tableBinlog = newTableBinlog(binlogConfigCache, Lists.newArrayList(binlog));
+
+        IllegalStateException e = Assert.assertThrows(IllegalStateException.class,
+                () -> gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum, BinlogTestUtils.NO_GC_LIMIT));
+        Assert.assertTrue(e.getMessage(), e.getMessage().contains("tableId: " + tableId));
+    }
+
+    // The version told to BE is the version of the recycled UPSERT binlogs, not the current version of
+    // the partition, otherwise the versions still in the retention period are recycled.
+    @Test
+    public void testGcOnlyVersionsOfRecycledUpserts() {
+        for (boolean ttlGc : new boolean[] {true, false}) {
+            String message = "ttlGc: " + ttlGc;
+            MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+            TableBinlog tableBinlog = newTableBinlog(binlogConfigCache, Lists.newArrayList(
+                    newUpsertBinlog(baseNum, partitionA, 2),
+                    newUpsertBinlog(baseNum + 1, partitionA, 3),
+                    newUpsertBinlog(baseNum + 2, partitionB, 2)));
+
+            // version 3 of A is not expired
+            BinlogTombstone tombstone = gcTableBinlog(
+                    tableBinlog, binlogConfigCache, ttlGc, baseNum, BinlogTestUtils.NO_GC_LIMIT);
+            Assert.assertEquals(message, baseNum, tombstone.getCommitSeq());
+            assertGcVersions(message, tombstone, partitionA, 2);
+
+            // it is told in the round it is expired
+            tombstone = gcTableBinlog(
+                    tableBinlog, binlogConfigCache, ttlGc, baseNum + 2, BinlogTestUtils.NO_GC_LIMIT);
+            Assert.assertEquals(message, baseNum + 2, tombstone.getCommitSeq());
+            assertGcVersions(message, tombstone, partitionA, 3, partitionB, 2);
+
+            Assert.assertNull(message, gcTableBinlog(
+                    tableBinlog, binlogConfigCache, ttlGc, baseNum + 2, BinlogTestUtils.NO_GC_LIMIT));
+        }
+    }
+
+    // A round recycles at most maxExpiredNum binlogs, only their partitions are told to BE in the round, and the
+    // partitions of the rest are told in the next rounds.
+    @Test
+    public void testGcPartitionsOfRecycledUpsertsPerRound() {
+        MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+        TableBinlog tableBinlog = newTableBinlog(binlogConfigCache, Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newUpsertBinlog(baseNum + 1, partitionA, 3),
+                newUpsertBinlog(baseNum + 2, partitionB, 2),
+                newUpsertBinlog(baseNum + 3, partitionC, 2),
+                newUpsertBinlog(baseNum + 4, partitionB, 3)));
+
+        // all are expired, recycled in 3 rounds: 3 + 2 + 0
+        BinlogTombstone tombstone = gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum + 4, 3);
+        Assert.assertEquals(baseNum + 2, tombstone.getCommitSeq());
+        assertGcVersions("round 1", tombstone, partitionA, 3, partitionB, 2);
+
+        tombstone = gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum + 4, 3);
+        Assert.assertEquals(baseNum + 4, tombstone.getCommitSeq());
+        assertGcVersions("round 2", tombstone, partitionB, 3, partitionC, 2);
+
+        Assert.assertNull(gcTableBinlog(tableBinlog, binlogConfigCache, true, baseNum + 4, 3));
+    }
+
+    // The replay only advances the gc position as the master did, it does not parse the UPSERT binlogs and tell BE
+    // anything, so the queue of the binlogs is the same as the master's after the gc.
+    @Test
+    public void testReplayGcAfterAllPartitionsRecycled() {
+        List<TBinlog> binlogs = Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 2),
+                newUpsertBinlog(baseNum + 1, partitionA, 3),
+                newAddPartitionBinlog(baseNum + 2),
+                newUpsertBinlog(baseNum + 3, partitionB, 2),
+                newUpsertBinlog(baseNum + 4, partitionB, 3));
+        MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+        List<TBinlog> masterBinlogs = copyBinlogs(binlogs);
+        TableBinlog master = newTableBinlog(binlogConfigCache, masterBinlogs);
+        // the data of a binlog can not be parsed, the replay must not parse it
+        List<TBinlog> followerBinlogs = copyBinlogs(binlogs);
+        for (TBinlog binlog : followerBinlogs) {
+            binlog.setData("not a json");
+        }
+        TableBinlog follower = newTableBinlog(binlogConfigCache, followerBinlogs);
+
+        // the round recycles all the binlogs but the last
+        BinlogTombstone tombstone = gcTableBinlog(
+                master, binlogConfigCache, true, baseNum + 3, BinlogTestUtils.NO_GC_LIMIT);
+        Assert.assertEquals(baseNum + 3, tombstone.getCommitSeq());
+        assertGcVersions("master", tombstone, partitionA, 3, partitionB, 2);
+        follower.replayGc(tombstone.getCommitSeq());
+
+        Assert.assertEquals(baseNum + 3, master.getDummyBinlog().getCommitSeq());
+        Assert.assertEquals(master.getDummyBinlog().getCommitSeq(), follower.getDummyBinlog().getCommitSeq());
+        for (int i = 0; i < binlogs.size(); ++i) {
+            long expectedTableRef = binlogs.get(i).getCommitSeq() <= baseNum + 3 ? 0 : 1;
+            Assert.assertEquals(expectedTableRef, masterBinlogs.get(i).getTableRef());
+            Assert.assertEquals(expectedTableRef, followerBinlogs.get(i).getTableRef());
+        }
+        List<TBinlog> masterRestBinlogs = master.getBinlog(baseNum + 3, 10).second;
+        List<TBinlog> followerRestBinlogs = follower.getBinlog(baseNum + 3, 10).second;
+        Assert.assertEquals(1, masterRestBinlogs.size());
+        Assert.assertEquals(1, followerRestBinlogs.size());
+        Assert.assertEquals(baseNum + 4, followerRestBinlogs.get(0).getCommitSeq());
+    }
+
     private List<TBinlog> newTestBinlogs() {
         List<TBinlog> binlogs = Lists.newArrayList();
         for (int i = 0; i < totalBinlogNum; ++i) {
@@ -325,5 +552,82 @@ public class TableBinlogTest {
             tableBinlog.addBinlog(binlog);
         }
         return tableBinlog;
+    }
+
+    // The UPSERT binlog of a transaction that writes the table, its timestamp is its commit seq.
+    // partitionVersions: partitionId, version, partitionId, version, ...
+    private TBinlog newUpsertBinlog(long commitSeq, long... partitionVersions) {
+        return BinlogTestUtils.newUpsertBinlog(dbId, tableId, commitSeq, commitSeq, partitionVersions);
+    }
+
+    // The UPSERT binlog of a transaction with sub transactions, each partition version is written by a sub
+    // transaction.
+    private TBinlog newSubTxnUpsertBinlog(long commitSeq, long... partitionVersions) {
+        UpsertRecord.TableRecord tableRecord = BinlogTestUtils.newTableRecord(partitionVersions);
+        for (int i = 0; i < tableRecord.getPartitionRecords().size(); ++i) {
+            tableRecord.getPartitionRecords().get(i).subTxnId = 100 + i;
+        }
+        return BinlogTestUtils.newUpsertBinlog(dbId, commitSeq, commitSeq,
+                Collections.singletonMap(tableId, tableRecord));
+    }
+
+    private TBinlog newAddPartitionBinlog(long commitSeq) {
+        TBinlog binlog = BinlogTestUtils.newBinlog(dbId, tableId, commitSeq, commitSeq);
+        binlog.setType(TBinlogType.ADD_PARTITION);
+        return binlog;
+    }
+
+    // Each table binlog has its own table_ref, which is saved in the binlogs.
+    private List<TBinlog> copyBinlogs(List<TBinlog> binlogs) {
+        List<TBinlog> copies = Lists.newArrayList();
+        for (TBinlog binlog : binlogs) {
+            copies.add(new TBinlog(binlog));
+        }
+        return copies;
+    }
+
+    private MockBinlogConfigCache newGcConfigCache() {
+        return BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap());
+    }
+
+    // Recycle the binlogs not after expiredCommitSeq in one of the two ways a table binlog is recycled:
+    // by the ttl if the db binlog is disabled (at most maxExpiredNum binlogs), or by the commit seq decided by
+    // the gc of the db if the db binlog is enabled (the db limits the number).
+    private BinlogTombstone gcTableBinlog(TableBinlog tableBinlog, MockBinlogConfigCache binlogConfigCache,
+            boolean ttlGc, long expiredCommitSeq, long maxExpiredNum) {
+        if (!ttlGc) {
+            return tableBinlog.commitSeqGc(expiredCommitSeq);
+        }
+        // the timestamp of a test binlog is its commit seq, and the ttl is the expired timestamp
+        binlogConfigCache.addTableBinlogConfig(dbId, tableId, true, expiredCommitSeq);
+        return tableBinlog.gc(maxExpiredNum);
+    }
+
+    // Recycle all the binlogs in each way of the table level gc, and check the partitions told to BE.
+    // expectedPartitionVersions: partitionId, version, ..., nothing is told to BE if empty.
+    private void checkGcAllBinlogs(List<TBinlog> binlogs, long... expectedPartitionVersions) {
+        long lastCommitSeq = binlogs.get(binlogs.size() - 1).getCommitSeq();
+        for (boolean ttlGc : new boolean[] {true, false}) {
+            String message = "ttlGc: " + ttlGc;
+            MockBinlogConfigCache binlogConfigCache = newGcConfigCache();
+            TableBinlog tableBinlog = newTableBinlog(binlogConfigCache, copyBinlogs(binlogs));
+
+            BinlogTombstone tombstone = gcTableBinlog(
+                    tableBinlog, binlogConfigCache, ttlGc, lastCommitSeq, BinlogTestUtils.NO_GC_LIMIT);
+
+            Assert.assertEquals(message, lastCommitSeq, tombstone.getCommitSeq());
+            Assert.assertEquals(message, lastCommitSeq, tableBinlog.getDummyBinlog().getCommitSeq());
+            assertGcVersions(message, tombstone, expectedPartitionVersions);
+        }
+    }
+
+    // The partitions told to BE by the tombstone of the table, there is no entry of the table if empty.
+    // partitionVersions: partitionId, version, partitionId, version, ...
+    private void assertGcVersions(String message, BinlogTombstone tombstone, long... partitionVersions) {
+        Map<Long, Map<Long, Long>> expected = Maps.newHashMap();
+        if (partitionVersions.length > 0) {
+            expected.put(tableId, BinlogTestUtils.partitionVersions(partitionVersions));
+        }
+        Assert.assertEquals(message, expected, BinlogTestUtils.getGcPartitionVersions(tombstone));
     }
 }

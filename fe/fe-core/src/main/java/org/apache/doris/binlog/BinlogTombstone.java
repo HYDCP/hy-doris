@@ -39,7 +39,8 @@ public class BinlogTombstone {
     private Map<Long, Long> tableCommitSeqMap;
 
     @SerializedName(value = "tableVersionMap")
-    // this map keep last upsert record <tableId, UpsertRecord>
+    // this map keep the partitions of all the recycled upsert binlogs <tableId, TableRecord>,
+    // each partition once with its largest version
     // only for master fe to send be gc task, not need persist
     private Map<Long, UpsertRecord.TableRecord> tableVersionMap = Maps.newHashMap();
 
@@ -57,9 +58,7 @@ public class BinlogTombstone {
         this.tableCommitSeqMap = Collections.singletonMap(tableId, commitSeq);
     }
 
-    public void addTableRecord(long tableId, UpsertRecord upsertRecord) {
-        Map<Long, UpsertRecord.TableRecord> tableRecords = upsertRecord.getTableRecords();
-        UpsertRecord.TableRecord tableRecord = tableRecords.get(tableId);
+    public void addTableRecord(long tableId, UpsertRecord.TableRecord tableRecord) {
         tableVersionMap.put(tableId, tableRecord);
     }
 

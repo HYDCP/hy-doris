@@ -27,6 +27,7 @@ import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -71,6 +72,14 @@ public class UpsertRecord {
             partitionRecords = Lists.newArrayList();
             this.indexIds = indexIds;
             this.deltaRows = deltaRows;
+        }
+
+        // A record with only the given partition records, used by the binlog gc to tell BEs the partitions
+        // to recycle, which is not persisted.
+        static TableRecord ofPartitionRecords(Collection<PartitionRecord> partitionRecords) {
+            TableRecord tableRecord = new TableRecord(null, null);
+            tableRecord.partitionRecords.addAll(partitionRecords);
+            return tableRecord;
         }
 
         private void addPartitionRecord(PartitionCommitInfo partitionCommitInfo) {
