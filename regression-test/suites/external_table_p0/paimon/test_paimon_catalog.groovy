@@ -193,6 +193,18 @@ suite("test_paimon_catalog", "p0,external,doris,external_docker,external_docker_
             );"""
         sql """use `${catalog_name}`.`db1`"""
 
+        // Compare the first and repeated optimized scans with native planning.
+        def schemaQuery = "select c1, c2, c3 from all_table where c2 > 0 order by c1, c2, c3"
+        try {
+            sql "set enable_paimon_schema_cache_reuse=false"
+            def expected = sql(schemaQuery)
+            sql "set enable_paimon_schema_cache_reuse=true"
+            assertEquals(expected, sql(schemaQuery))
+            assertEquals(expected, sql(schemaQuery))
+        } finally {
+            sql "set enable_paimon_schema_cache_reuse=default"
+        }
+
         def test_cases = { String force, String cache ->
             sql """ set force_jni_scanner=${force} """
             sql """ set enable_file_cache=${cache} """

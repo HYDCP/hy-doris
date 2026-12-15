@@ -674,6 +674,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_PUSHDOWN_MINMAX_ON_UNIQUE = "enable_pushdown_minmax_on_unique";
 
+    public static final String ENABLE_PAIMON_SCHEMA_CACHE_REUSE = "enable_paimon_schema_cache_reuse";
     public static final String HIVE_PARQUET_USE_COLUMN_NAMES = "hive_parquet_use_column_names";
 
     public static final String HIVE_ORC_USE_COLUMN_NAMES = "hive_orc_use_column_names";
@@ -2285,6 +2286,13 @@ public class SessionVariable implements Serializable, Writable {
                     "The maximum number of partitions created during table creation"})
     public int createTablePartitionMaxNum = 10000;
 
+
+    @VariableMgr.VarAttr(name = ENABLE_PAIMON_SCHEMA_CACHE_REUSE,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL, description = {
+                "Paimon 分片规划时复用同一表实例的 Doris 历史 Schema 缓存",
+                "Reuse cached Doris schemas for the same Paimon table instance during split planning"
+            })
+    private boolean enablePaimonSchemaCacheReuse = false;
 
     @VariableMgr.VarAttr(name = HIVE_PARQUET_USE_COLUMN_NAMES,
             description = {"默认情况下按名称访问 Parquet 列。将此属性设置为“false”可按 Hive 表定义中的序号位置访问列。",
@@ -5092,6 +5100,14 @@ public class SessionVariable implements Serializable, Writable {
         disableEmptyPartitionPrune = val;
     }
     // CLOUD_VARIABLES_END
+
+    public boolean isEnablePaimonSchemaCacheReuse() {
+        return enablePaimonSchemaCacheReuse;
+    }
+
+    public void setEnablePaimonSchemaCacheReuse(boolean enablePaimonSchemaCacheReuse) {
+        this.enablePaimonSchemaCacheReuse = enablePaimonSchemaCacheReuse;
+    }
 
     public boolean isForceJniScanner() {
         return forceJniScanner;

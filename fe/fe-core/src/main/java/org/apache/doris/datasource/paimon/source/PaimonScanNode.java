@@ -31,8 +31,12 @@ import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.datasource.FileSplitter;
 import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
+import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
+import org.apache.doris.datasource.paimon.PaimonSchemaScan;
+import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonUtil;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.planner.PlanNodeId;
@@ -129,6 +133,7 @@ public class PaimonScanNode extends FileQueryScanNode {
     }
 
     private PaimonSource source = null;
+    private PaimonSnapshot schemaCacheSnapshot;
     private List<Predicate> predicates;
     private int rawFileSplitNum = 0;
     private int paimonSplitNum = 0;
@@ -153,6 +158,13 @@ public class PaimonScanNode extends FileQueryScanNode {
     protected void doInitialize() throws UserException {
         super.doInitialize();
         source = new PaimonSource(desc);
+        // Split generation may run on a worker without a thread-local ConnectContext.
+        if (sessionVariable.isEnablePaimonSchemaCacheReuse() && source.getCatalog().getUseMetaCache().orElse(false)) {
+            schemaCacheSnapshot = MvccUtil.getSnapshotFromContext(source.getTargetTable())
+                    .filter(PaimonMvccSnapshot.class::isInstance)
+                    .map(PaimonMvccSnapshot.class::cast)
+                    .map(snapshot -> snapshot.getSnapshotCacheValue().getSnapshot()).orElse(null);
+        }
         serializedTable = PaimonUtil.encodeObjectToString(source.getPaimonTable());
         // Todo: Get the current schema id of the table, instead of using -1.
         ExternalUtil.initSchemaInfo(params, -1L, source.getTargetTable().getColumns());
@@ -696,6 +708,12 @@ public class PaimonScanNode extends FileQueryScanNode {
 
         if (theScanParams != null && theScanParams.incrementalRead()) {
             return baseTable.copy(getIncrReadParams());
+        }
+        if (schemaCacheSnapshot != null && theScanParams == null && getQueryTableSnapshot() == null
+                && schemaCacheSnapshot.getTable() == baseTable) {
+            PaimonExternalTable table = (PaimonExternalTable) source.getTargetTable();
+            return PaimonSchemaScan.forPlanning(schemaCacheSnapshot, table.getOrBuildNameMapping(),
+                    Env.getCurrentEnv().getExtMetaCacheMgr().getSchemaCache(table.getCatalog()));
         }
         return baseTable;
     }

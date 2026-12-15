@@ -126,7 +126,7 @@ public class PaimonMetadataCache {
         }
         DataTable dataTable = (DataTable) table;
         long latestSchemaId = dataTable.schemaManager().latest().map(TableSchema::id).orElse(0L);
-        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable);
+        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable, table);
     }
 
     public void invalidateCatalogCache(long catalogId) {
