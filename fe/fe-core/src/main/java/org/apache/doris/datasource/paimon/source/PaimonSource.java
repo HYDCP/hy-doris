@@ -59,7 +59,7 @@ public class PaimonSource {
     }
 
     Snapshot getValidatedSnapshot() {
-        return mvccSnapshot == null ? null : mvccSnapshot.getValidatedSnapshot(paimonExtTable, originTable);
+        return mvccSnapshot == null ? null : mvccSnapshot.getValidatedSnapshot(paimonExtTable);
     }
 
     public TupleDescriptor getDesc() {

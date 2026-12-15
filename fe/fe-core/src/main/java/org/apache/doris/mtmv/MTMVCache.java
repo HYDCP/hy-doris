@@ -99,9 +99,8 @@ public class MTMVCache {
             ConnectContext createCacheContext,
             boolean needCost, boolean needLock,
             ConnectContext currentContext) throws AnalysisException {
-        StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
+        StatementContext mvSqlStatementContext = MTMVPlanUtil.newMvPlanContext(createCacheContext,
                 new OriginStatement(defSql, 0));
-        mvSqlStatementContext.setBuildingMvCache(true);
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
         }

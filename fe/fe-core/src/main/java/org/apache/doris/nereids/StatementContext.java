@@ -243,7 +243,7 @@ public class StatementContext implements Closeable {
     private final Map<BaseTableInfo, Collection<Partition>> mvCanRewritePartitionsMap = new HashMap<>();
 
     private boolean prepareStage = false;
-    private boolean buildingMvCache = false;
+    private boolean skipPaimonSnapshotValidation = false;
 
     public StatementContext() {
         this(ConnectContext.get(), null, 0);
@@ -914,11 +914,11 @@ public class StatementContext implements Closeable {
         return prepareStage;
     }
 
-    public void setBuildingMvCache(boolean buildingMvCache) {
-        this.buildingMvCache = buildingMvCache;
+    public void setSkipPaimonSnapshotValidation(boolean skipPaimonSnapshotValidation) {
+        this.skipPaimonSnapshotValidation = skipPaimonSnapshotValidation;
     }
 
-    public boolean isBuildingMvCache() {
-        return buildingMvCache;
+    public boolean shouldSkipPaimonSnapshotValidation() {
+        return skipPaimonSnapshotValidation;
     }
 }

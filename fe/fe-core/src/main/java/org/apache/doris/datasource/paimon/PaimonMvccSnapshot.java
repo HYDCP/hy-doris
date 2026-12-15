@@ -144,13 +144,13 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
         return snapshot;
     }
 
-    public Snapshot getValidatedSnapshot(PaimonExternalTable table, Table target) {
+    public Snapshot getValidatedSnapshot(PaimonExternalTable table) {
         if (owner == null) {
             return null;
         }
-        if (snapshotCacheValue.getSnapshot().getTable() != target || ownerId != table.getId()
-                || !owner.equals(table.getOrBuildNameMapping())) {
-            throw new AnalysisException("Paimon table changed after snapshot validation: " + target.name());
+        if (ownerId != table.getId() || !owner.equals(table.getOrBuildNameMapping())) {
+            throw new AnalysisException("Paimon table changed after snapshot validation: "
+                    + snapshotCacheValue.getSnapshot().getTable().name());
         }
         if (validationFailure != null) {
             throw new AnalysisException(validationFailure.getMessage(), validationFailure);

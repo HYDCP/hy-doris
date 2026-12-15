@@ -55,6 +55,7 @@ import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
@@ -69,6 +70,14 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 public class MTMVPlanUtil {
+
+    // These plans never generate splits. A query or refresh task may already hold base table
+    // locks outside this context, so pin the MVCC snapshot without validating it for a scan.
+    static StatementContext newMvPlanContext(ConnectContext ctx, @Nullable OriginStatement originStatement) {
+        StatementContext statement = new StatementContext(ctx, originStatement);
+        statement.setSkipPaimonSnapshotValidation(true);
+        return statement;
+    }
 
     public static ConnectContext createMTMVContext(MTMV mtmv) {
         ConnectContext ctx = createBasicMvContext(null);
@@ -163,7 +172,7 @@ public class MTMVPlanUtil {
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         StatementContext original = ctx.getStatementContext();
-        try (StatementContext tempCtx = new StatementContext()) {
+        try (StatementContext tempCtx = newMvPlanContext(ctx, null)) {
             ctx.setStatementContext(tempCtx);
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -199,7 +208,7 @@ public class MTMVPlanUtil {
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         StatementContext original = ctx.getStatementContext();
-        try (StatementContext tempCtx = new StatementContext()) {
+        try (StatementContext tempCtx = newMvPlanContext(ctx, null)) {
             ctx.setStatementContext(tempCtx);
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());

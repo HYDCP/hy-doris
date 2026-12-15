@@ -138,10 +138,8 @@ public class PreloadExternalMetadata {
         if (statementContext.isPrepareStage() || !PaimonMvccSnapshot.supportsPreload(context.getCommand())) {
             return "prepared_statement";
         }
-        // MV cache planning never generates splits. Its caller may already hold the base table locks
-        // in a different StatementContext, which hasAcquiredPlanLocks() cannot see here.
-        if (statementContext.isBuildingMvCache()) {
-            return "mv_cache";
+        if (statementContext.shouldSkipPaimonSnapshotValidation()) {
+            return "no_split_planning";
         }
         if (statementContext.hasAcquiredPlanLocks()) {
             return "already_locked";
