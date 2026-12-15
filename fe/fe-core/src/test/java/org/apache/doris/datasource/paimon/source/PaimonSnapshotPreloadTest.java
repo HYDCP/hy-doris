@@ -18,19 +18,32 @@
 package org.apache.doris.datasource.paimon.source;
 
 import org.apache.doris.analysis.TableRef;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
+import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
+import org.apache.doris.nereids.util.MemoTestUtils;
+import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -50,17 +63,22 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeoutException;
 
 public class PaimonSnapshotPreloadTest {
     @TempDir
@@ -71,10 +89,14 @@ public class PaimonSnapshotPreloadTest {
     private static class CountingFileIO extends LocalFileIO {
         private final List<String> opened = new CopyOnWriteArrayList<>();
         private final List<String> checked = new CopyOnWriteArrayList<>();
+        private RuntimeException snapshotFailure;
 
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
             opened.add(path.getName());
+            if (snapshotFailure != null && path.getName().equals("snapshot-1")) {
+                throw snapshotFailure;
+            }
             return super.newInputStream(path);
         }
 
@@ -98,9 +120,7 @@ public class PaimonSnapshotPreloadTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    public void testRepeatedScansAndConcurrentCommit(boolean primaryKey) throws Exception {
+    private FileStoreTable createTable(boolean primaryKey) throws Exception {
         Path path = new Path(directory.toString());
         Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT()).option("file.format", "avro");
         if (primaryKey) {
@@ -110,12 +130,24 @@ public class PaimonSnapshotPreloadTest {
         FileStoreTable table = FileStoreTableFactory.create(io, path);
         write(table, GenericRow.of(1));
         table.snapshotManager().commitEarliestHint(1L);
+        return table;
+    }
+
+    private PaimonMvccSnapshot pinFirstSnapshot(FileStoreTable table) {
         Table pinned = table.copy(Collections.singletonMap("scan.snapshot-id", "1"));
+        return new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY, new PaimonSnapshot(1, 0, pinned)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testRepeatedScansAndConcurrentCommit(boolean primaryKey) throws Exception {
+        FileStoreTable table = createTable(primaryKey);
+        PaimonMvccSnapshot original = pinFirstSnapshot(table);
+        Table pinned = original.getSnapshotCacheValue().getSnapshot().getTable();
         List<Split> expected = pinned.newReadBuilder().newScan().plan().splits();
         Assertions.assertFalse(expected.isEmpty());
-        PaimonMvccSnapshot original = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
-                PaimonPartitionInfo.EMPTY, new PaimonSnapshot(1, 0, pinned)));
-        PaimonExternalTable external = mockTable(original, pinned);
+        PaimonExternalTable external = mockTable(original);
         SessionVariable variables = new SessionVariable();
         Assertions.assertFalse(variables.isEnablePaimonSnapshotPreload());
         variables.setEnablePreloadExternalMetadata(true);
@@ -145,21 +177,7 @@ public class PaimonSnapshotPreloadTest {
         write(table, GenericRow.of(2));
         io.reset();
         for (int i = 0; i < 2; i++) {
-            TupleDescriptor desc = new TupleDescriptor(new TupleId(i));
-            desc.setTable(external);
-            desc.setRef(Mockito.mock(TableRef.class));
-            PaimonScanNode node = new PaimonScanNode(new PlanNodeId(i), desc, false, variables);
-            ConnectContext previous = ConnectContext.get();
-            try {
-                statement.getConnectContext().setThreadLocalInfo();
-                node.setSource(new PaimonSource(desc));
-                node.convertPredicate();
-            } finally {
-                ConnectContext.remove();
-                if (previous != null) {
-                    previous.setThreadLocalInfo();
-                }
-            }
+            PaimonScanNode node = scanNode(statement, external, i);
             Assertions.assertEquals(expected, node.getPaimonSplitFromAPI());
         }
         Assertions.assertFalse(io.opened.contains("EARLIEST"));
@@ -167,11 +185,118 @@ public class PaimonSnapshotPreloadTest {
         Assertions.assertFalse(io.opened.contains("snapshot-1"));
         Assertions.assertFalse(io.checked.stream().anyMatch(name -> name.startsWith("snapshot-")));
 
-        // A subsequent statement must validate again and reject the expired snapshot.
+        // The next statement may never generate splits (e.g. EXPLAIN or an eliminated scan).
         table.snapshotManager().commitEarliestHint(2L);
-        Assertions.assertThrows(AnalysisException.class, () -> preload(variables, external));
+        StatementContext expired = preload(variables, external);
+        io.reset();
+        for (int i = 0; i < 2; i++) {
+            PaimonScanNode node = scanNode(expired, external, i);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, node::getPaimonSplitFromAPI);
+            Assertions.assertTrue(error.getMessage().contains("outside the available range [2, 2]"));
+        }
+        Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
+        Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
         Mockito.when(external.getCatalog().getUseMetaCache()).thenReturn(Optional.of(false));
         Assertions.assertSame(original, preload(variables, external).getSnapshot(external).get());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ExplainLevel.class, names = {"ANALYZED_PLAN", "NONE"})
+    public void testExpiredSnapshotWithoutSplits(ExplainLevel level) throws Exception {
+        FileStoreTable table = createTable(false);
+        PaimonMvccSnapshot original = pinFirstSnapshot(table);
+        write(table, GenericRow.of(2));
+        table.snapshotManager().commitEarliestHint(2L);
+        PaimonExternalTable external = mockTable(original);
+        Mockito.when(external.getType()).thenReturn(TableIf.TableType.PAIMON_EXTERNAL_TABLE);
+        Mockito.when(external.getBaseSchema()).thenReturn(Collections.singletonList(new Column("id", Type.INT)));
+        Mockito.when(external.initSelectedPartitions(Mockito.any()))
+                .thenReturn(LogicalFileScan.SelectedPartitions.NOT_PRUNED);
+        OlapTable internal = PlanConstructor.newOlapTable(1L, "keys_tbl", 0);
+        internal.setQualifiedDbName("db");
+        String sql = "select k.id from internal.db.keys_tbl k join catalog.db.t p on k.id = p.id"
+                + (level == ExplainLevel.NONE ? " where false" : "");
+        ConnectContext previous = ConnectContext.get();
+        try {
+            StatementContext statement = MemoTestUtils.createStatementContext(sql);
+            SessionVariable variables = statement.getConnectContext().getSessionVariable();
+            variables.setEnablePreloadExternalMetadata(true);
+            variables.setEnablePaimonSnapshotPreload(true);
+            statement.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), internal);
+            statement.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            io.reset();
+            Plan plan = new NereidsPlanner(statement).planWithLock(
+                    MemoTestUtils.parse(sql), PhysicalProperties.ANY, level);
+            Assertions.assertTrue(io.opened.contains("EARLIEST"));
+            if (level == ExplainLevel.ANALYZED_PLAN) {
+                Assertions.assertTrue(plan.anyMatch(LogicalFileScan.class::isInstance));
+            } else {
+                Assertions.assertTrue(plan.anyMatch(PhysicalEmptyRelation.class::isInstance));
+                Assertions.assertFalse(plan.anyMatch(PhysicalFileScan.class::isInstance));
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testSnapshotReadFailureIsStatementLocal() throws Exception {
+        FileStoreTable table = createTable(false);
+        PaimonMvccSnapshot original = pinFirstSnapshot(table);
+        PaimonExternalTable external = mockTable(original);
+        SessionVariable variables = new SessionVariable();
+        variables.setEnablePreloadExternalMetadata(true);
+        variables.setEnablePaimonSnapshotPreload(true);
+
+        io.snapshotFailure = new UncheckedIOException(new IOException("snapshot read failed"));
+        StatementContext failed = preload(variables, external);
+        RuntimeException failure = io.snapshotFailure;
+        io.snapshotFailure = null;
+        io.reset();
+        PaimonScanNode node = scanNode(failed, external, 0);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, node::getPaimonSplitFromAPI);
+        Assertions.assertSame(failure, error.getCause());
+        Assertions.assertTrue(io.opened.isEmpty());
+        // Explicit versions must not consume the ordinary latest-snapshot validation result.
+        node.setQueryTableSnapshot(TableSnapshot.versionOf("1"));
+        Assertions.assertFalse(node.getPaimonSplitFromAPI().isEmpty());
+        StatementContext next = preload(variables, external);
+        Assertions.assertFalse(scanNode(next, external, 1).getPaimonSplitFromAPI().isEmpty());
+    }
+
+    @Test
+    public void testCancellationAndTimeoutAreNotDeferred() throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTable(original);
+        for (RuntimeException failure : Arrays.asList(new CancellationException(),
+                new RuntimeException(new TimeoutException()), new RuntimeException(new InterruptedException()))) {
+            io.snapshotFailure = failure;
+            Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class,
+                    () -> original.validateForScan(external)));
+        }
+    }
+
+    private PaimonScanNode scanNode(StatementContext statement, PaimonExternalTable external, int id) {
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(id));
+        desc.setTable(external);
+        desc.setRef(Mockito.mock(TableRef.class));
+        PaimonScanNode node = new PaimonScanNode(new PlanNodeId(id), desc, false,
+                statement.getConnectContext().getSessionVariable());
+        ConnectContext previous = ConnectContext.get();
+        try {
+            statement.getConnectContext().setThreadLocalInfo();
+            node.setSource(new PaimonSource(desc));
+            node.convertPredicate();
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+        return node;
     }
 
     private StatementContext preload(SessionVariable variables, PaimonExternalTable external) {
@@ -187,7 +312,8 @@ public class PaimonSnapshotPreloadTest {
         return statement;
     }
 
-    private PaimonExternalTable mockTable(PaimonMvccSnapshot original, Table pinned) {
+    private PaimonExternalTable mockTable(PaimonMvccSnapshot original) {
+        Table pinned = original.getSnapshotCacheValue().getSnapshot().getTable();
         PaimonExternalTable external = Mockito.mock(PaimonExternalTable.class);
         PaimonExternalCatalog catalog = Mockito.mock(PaimonExternalCatalog.class);
         DatabaseIf db = Mockito.mock(DatabaseIf.class);

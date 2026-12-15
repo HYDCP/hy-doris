@@ -37,7 +37,7 @@ import java.util.Optional;
 public class PaimonSource {
     private final PaimonExternalTable paimonExtTable;
     private final Table originTable;
-    private final Snapshot validatedSnapshot;
+    private final PaimonMvccSnapshot mvccSnapshot;
     private final TupleDescriptor desc;
 
     @VisibleForTesting
@@ -45,7 +45,7 @@ public class PaimonSource {
         this.desc = null;
         this.paimonExtTable = null;
         this.originTable = null;
-        this.validatedSnapshot = null;
+        this.mvccSnapshot = null;
     }
 
     public PaimonSource(TupleDescriptor desc) {
@@ -53,13 +53,12 @@ public class PaimonSource {
         this.paimonExtTable = (PaimonExternalTable) desc.getTable();
         Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(paimonExtTable);
         this.originTable = paimonExtTable.getPaimonTable(snapshot);
-        this.validatedSnapshot = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
-                .map(PaimonMvccSnapshot.class::cast)
-                .map(value -> value.getValidatedSnapshot(paimonExtTable, originTable)).orElse(null);
+        this.mvccSnapshot = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
+                .map(PaimonMvccSnapshot.class::cast).orElse(null);
     }
 
     Snapshot getValidatedSnapshot() {
-        return validatedSnapshot;
+        return mvccSnapshot == null ? null : mvccSnapshot.getValidatedSnapshot(paimonExtTable, originTable);
     }
 
     public TupleDescriptor getDesc() {
