@@ -1556,8 +1556,9 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE,
             needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL,
             checker = "checkExternalScanSplitOutsideLockMode", options = {"OFF", "PAIMON"},
-            description = {"混合查询的 Paimon 锁外分片模式，需要启用外表元数据预加载",
-                    "Plan Paimon splits outside OLAP read locks (requires external metadata preload)"})
+            description = {"混合查询的 Paimon 锁外分片模式，需要启用外表元数据预加载且所有 Paimon Catalog 开启 use_meta_cache",
+                    "Plan Paimon splits outside OLAP read locks (requires external metadata preload "
+                            + "and use_meta_cache=true on all Paimon catalogs)"})
     private String externalScanSplitOutsideLockMode = "OFF";
 
     @VariableMgr.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)

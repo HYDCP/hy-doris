@@ -53,7 +53,8 @@ import java.util.Map;
 public class FEOpExecutor {
     private static final Logger LOG = LogManager.getLogger(FEOpExecutor.class);
 
-    protected static final float RPC_TIMEOUT_COEFFICIENT = 1.2f;
+    // Allow 20% extra time for forwarding. Multiply in long before capping the millisecond timeout.
+    private static final long RPC_TIMEOUT_MS_PER_SECOND = 1200L;
 
     protected final OriginStatement originStmt;
     protected final ConnectContext ctx;
@@ -70,7 +71,7 @@ public class FEOpExecutor {
         this.feAddr = feAddress;
         this.originStmt = originStmt;
         this.ctx = ctx;
-        this.thriftTimeoutMs = (int) (ctx.getExecTimeout() * 1000 * RPC_TIMEOUT_COEFFICIENT);
+        this.thriftTimeoutMs = (int) Math.min(Integer.MAX_VALUE, ctx.getExecTimeout() * RPC_TIMEOUT_MS_PER_SECOND);
         // if isQuery=false, we shouldn't retry twice when catch exception because of Idempotency
         this.shouldNotRetry = !isQuery;
     }

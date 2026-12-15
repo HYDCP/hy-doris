@@ -27,7 +27,6 @@ import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.hint.LeadingHint;
 import org.apache.doris.nereids.hint.OrderedHint;
 import org.apache.doris.nereids.hint.UseCboRuleHint;
-import org.apache.doris.nereids.processor.pre.PullUpSubqueryAliasToCTE;
 import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintLeading;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
@@ -39,7 +38,6 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
-import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
@@ -50,6 +48,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -104,19 +103,19 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
                 || SessionVariable.INSERT_TIMEOUT.equalsIgnoreCase(name);
     }
 
-    /** Apply only planning controls before acquiring locks, without replaying them on each pass. */
-    public static void applySplitPlanningHints(Plan plan, StatementContext context) {
+    /** Return false if only the regular analyzer can determine which planning hint wins. */
+    public static boolean applySplitPlanningHints(Plan plan, StatementContext context) {
         List<SelectHintSetVar> hints = new ArrayList<>();
-        collectPlanningHints(plan, hints, true);
+        collectPlanningHints(plan, hints);
         if (hints.isEmpty()) {
-            return;
+            return true;
         }
         SessionVariable session = context.getConnectContext().getSessionVariable();
         if (session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.OFF
                 && hints.stream().noneMatch(hint -> hint.getParameters().keySet().stream()
                         .map(EliminateLogicalSelectHint::canonicalVariableName)
                         .anyMatch(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE::equalsIgnoreCase))) {
-            return;
+            return true;
         }
         StmtExecutor executor = context.getConnectContext().getExecutor();
         if (executor != null && hints.stream().anyMatch(hint -> hint.getParameters().keySet().stream()
@@ -125,40 +124,45 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             // Capture before any hint mutates either timeout alias.
             executor.preserveSplitQueryTimeout();
         }
+        // CTE analysis and LEADING alias pull-up can reorder blocks. Decide before applying any hint.
+        if (hints.size() > 1 && hasConflictingPlanningHints(hints)) {
+            return false;
+        }
         for (SelectHintSetVar hint : hints) {
             if (context.markEarlySplitHint(hint)) {
                 setVar(hint, context, true);
             }
         }
+        return true;
     }
 
-    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints, boolean canPullUp) {
-        // Match Analyzer order when different query blocks set the same variable. AnalyzeCTE
-        // runs first, then this block's hints top-down, then BindExpression visits subqueries bottom-up.
-        List<SelectHintSetVar> direct = new ArrayList<>();
-        List<Plan> subqueries = new ArrayList<>();
-        collectPlanningHints(plan, hints, direct, subqueries, canPullUp);
-        hints.addAll(direct);
-        subqueries.forEach(query -> collectPlanningHints(query, hints, false));
-    }
-
-    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints,
-            List<SelectHintSetVar> direct, List<Plan> subqueries, boolean canPullUp) {
-        if (plan instanceof LogicalCTE) {
-            ((LogicalCTE<?>) plan).getAliasQueries()
-                    .forEach(alias -> collectPlanningHints(alias.child(), hints, false));
-            collectPlanningHints(plan.child(0), hints, canPullUp);
-            return;
-        }
-        // INSERT target locking and forwarding see the raw tree. Preprocessing lifts a LEADING
-        // derived table into a CTE, but never descends through an alias or into an expression subquery.
-        if (canPullUp && plan instanceof LogicalSubQueryAlias) {
-            if (PullUpSubqueryAliasToCTE.shouldPullUp((LogicalSubQueryAlias<?>) plan)) {
-                collectPlanningHints(plan.child(0), hints, false);
-            } else {
-                collectPlanningHints(plan.child(0), hints, direct, subqueries, false);
+    private static boolean hasConflictingPlanningHints(List<SelectHintSetVar> hints) {
+        Map<String, String> previous = new HashMap<>();
+        for (SelectHintSetVar hint : hints) {
+            // Within one SET_VAR the last assignment wins, including the two query timeout aliases.
+            Map<String, String> block = new HashMap<>();
+            hint.getParameters().forEach((key, value) -> {
+                String name = canonicalVariableName(key);
+                if (value.isPresent() && isPlanningKey(name)) {
+                    block.put(name, value.get());
+                    if (SessionVariable.MAX_EXECUTION_TIME.equalsIgnoreCase(name)) {
+                        block.put(SessionVariable.QUERY_TIMEOUT, value.get() + "ms");
+                    }
+                }
+            });
+            for (Entry<String, String> entry : block.entrySet()) {
+                String prior = previous.putIfAbsent(entry.getKey(), entry.getValue());
+                if (prior != null && !prior.equalsIgnoreCase(entry.getValue())) {
+                    return true;
+                }
             }
-            return;
+        }
+        return false;
+    }
+
+    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints) {
+        if (plan instanceof LogicalCTE) {
+            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
         }
         if (plan instanceof LogicalSelectHint) {
             ((LogicalSelectHint<?>) plan).getHints().values().stream()
@@ -166,13 +170,13 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
                     .filter(h -> h.getParameters().keySet().stream()
                             .map(EliminateLogicalSelectHint::canonicalVariableName)
                             .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
-                    .forEach(direct::add);
+                    .forEach(hints::add);
         }
-        plan.children().forEach(child -> collectPlanningHints(child, hints, direct, subqueries, canPullUp));
+        plan.children().forEach(child -> collectPlanningHints(child, hints));
         // Filter subqueries are already reached through their expressions.
         plan.getExpressions().forEach(expr -> expr.foreach(node -> {
             if (node instanceof SubqueryExpr) {
-                subqueries.add(((SubqueryExpr) node).getQueryPlan());
+                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), hints);
             }
         }));
     }

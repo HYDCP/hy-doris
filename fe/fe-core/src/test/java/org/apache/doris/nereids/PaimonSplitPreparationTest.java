@@ -34,6 +34,7 @@ import org.mockito.Mockito;
 
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,7 +54,9 @@ class PaimonSplitPreparationTest {
             ConnectContext connection = Mockito.mock(ConnectContext.class);
             Mockito.when(connection.getSessionVariable()).thenReturn(new SessionVariable());
             Mockito.when(connection.getExecutor()).thenReturn(Mockito.mock(StmtExecutor.class));
-            Mockito.when(connection.getCatalog("pa")).thenReturn(Mockito.mock(PaimonExternalCatalog.class));
+            PaimonExternalCatalog catalog = Mockito.mock(PaimonExternalCatalog.class);
+            Mockito.when(catalog.getUseMetaCache()).thenReturn(Optional.of(true));
+            Mockito.when(connection.getCatalog("pa")).thenReturn(catalog);
             StatementContext statement = Mockito.spy(new StatementContext(connection, null));
             String sql = "with s as (" + source + "), s2 as (select * from s) select * from s2";
             Assertions.assertTrue(NereidsPlanner.preparePaimonInsert(statement, new NereidsParser().parseSingle(sql)));
@@ -61,6 +64,28 @@ class PaimonSplitPreparationTest {
             Mockito.verify(connection, Mockito.never()).getCatalog(null);
             // Count discovery attempts, including duplicates that would have been ignored by markEarlySplitHint.
             Mockito.verify(statement).markEarlySplitHint(Mockito.any());
+        }
+    }
+
+    @Test
+    void insertChecksEveryCatalogBeforeApplyingHints() {
+        ConnectContext connection = Mockito.mock(ConnectContext.class);
+        SessionVariable session = new SessionVariable();
+        Mockito.when(connection.getSessionVariable()).thenReturn(session);
+        Mockito.when(connection.getExecutor()).thenReturn(Mockito.mock(StmtExecutor.class));
+        PaimonExternalCatalog cached = Mockito.mock(PaimonExternalCatalog.class);
+        PaimonExternalCatalog legacy = Mockito.mock(PaimonExternalCatalog.class);
+        Mockito.when(connection.getCatalog("pa")).thenReturn(cached);
+        Mockito.when(connection.getCatalog("legacy")).thenReturn(legacy);
+        Mockito.when(cached.getUseMetaCache()).thenReturn(Optional.of(true));
+        String sql = "select /*+ SET_VAR(external_scan_split_outside_lock_mode='PAIMON',"
+                + "enable_preload_external_metadata=true) */ a.id from pa.db.t a join legacy.db.t b on a.id=b.id";
+        for (Optional<Boolean> setting : Arrays.asList(Optional.of(false), Optional.<Boolean>empty())) {
+            Mockito.when(legacy.getUseMetaCache()).thenReturn(setting);
+            StatementContext statement = new StatementContext(connection, null);
+            Assertions.assertFalse(NereidsPlanner.preparePaimonInsert(statement, new NereidsParser().parseSingle(sql)));
+            Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.OFF,
+                    session.getExternalScanSplitOutsideLockMode());
         }
     }
 

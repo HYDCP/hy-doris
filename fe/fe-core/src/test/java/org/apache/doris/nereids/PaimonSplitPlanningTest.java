@@ -32,6 +32,8 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
@@ -62,6 +64,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.nereids.trees.plans.commands.insert.OlapInsertExecutor;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
@@ -1130,7 +1133,7 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     }
 
     @Test
-    void earlyHintsFollowAnalyzerOrderAcrossQueryBlocks() throws Exception {
+    void conflictingHintsDeferToAnalyzerAcrossQueryBlocks() throws Exception {
         String db = "paimon_hint_order";
         createMixedQuery(db);
         OlapTable fact = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable(db).getTableNullable("fact");
@@ -1155,18 +1158,14 @@ class PaimonSplitPlanningTest extends TestWithFeService {
                 IllegalStateException stop = Assertions.assertThrows(IllegalStateException.class,
                         () -> execute(sql, false), mode + " " + sql);
                 Assertions.assertEquals("checked effective timeout", stop.getMessage());
-                PlanningDeadline deadline = connectContext.getExecutor().getPlanningDeadline();
-                Assertions.assertEquals(mode.equals("PAIMON"), deadline.isActive());
-                if (deadline.isActive()) {
-                    Assertions.assertTrue(deadline.remainingNanos() > TimeUnit.SECONDS.toNanos(10));
-                }
+                Assertions.assertFalse(connectContext.getExecutor().getPlanningDeadline().isActive());
                 Assertions.assertEquals(300, connectContext.getSessionVariable().getQueryTimeoutS());
             }
         }
     }
 
     @Test
-    void insertHintsRespectLeadingAliasPullUpBeforeTargetLock() throws Exception {
+    void conflictingInsertHintsDeferToAnalyzerAfterLeadingAliasPullUp() throws Exception {
         String db = "paimon_insert_hint_order";
         createMixedQuery(db);
         createTable("create table " + db + ".dst (id int) duplicate key(id) "
@@ -1194,9 +1193,26 @@ class PaimonSplitPlanningTest extends TestWithFeService {
                 StmtExecutor executor = execute(outer + derived + ") x", true);
                 Assertions.assertEquals(derived.equals(inner) ? 60 : 10, timeout.get(),
                         mode + " " + derived + " " + connectContext.getState().getErrorMessage());
-                Assertions.assertEquals(mode.equals("PAIMON"), executor.getPlanningDeadline().isActive());
+                Assertions.assertFalse(executor.getPlanningDeadline().isActive());
+            }
+            String left = "(with c as (select id from fact) select /*+ SET_VAR(query_timeout=60,insert_timeout=60) */ "
+                    + "id from c) a";
+            String query = "select a.id from " + left + " join (" + inner + ") b on a.id=b.id";
+            for (String sql : Arrays.asList("insert into dst " + query, ctas(db, query))) {
+                timeout.set(0);
+                StmtExecutor executor = execute(sql, true);
+                Assertions.assertEquals(60, timeout.get(), mode + " " + connectContext.getState().getErrorMessage());
+                Assertions.assertFalse(executor.getPlanningDeadline().isActive());
             }
         }
+    }
+
+    @Test
+    void nonConflictingHintsStillAllowSplitPlanning() throws Exception {
+        String query = createMixedQuery("paimon_same_hints") + "42";
+        String inner = query.replace("select ", "select /*+ SET_VAR(query_timeout=60) */ ");
+        String sql = "select /*+ SET_VAR(QUERY_TIMEOUT=60,insert_timeout=10) */ id from (" + inner + ") d";
+        Assertions.assertTrue(planQuery(sql).wasExternalSplitPlanningAdmitted());
     }
 
     @Test
@@ -1380,6 +1396,40 @@ class PaimonSplitPlanningTest extends TestWithFeService {
     private int paimonRanges(NereidsPlanner planner) {
         return planner.getScanNodes().stream().filter(PaimonScanNode.class::isInstance)
                 .map(PaimonScanNode.class::cast).mapToInt(PaimonScanNode::getScanRangeNum).sum();
+    }
+
+    @Test
+    void uncachedCatalogRestoredFromImageSkipsSplitPlanningForAllSources() throws Exception {
+        String db = "paimon_uncached";
+        String cached = createMixedQuery(db) + "42";
+        String name = db + "_legacy";
+        createCatalog("create catalog " + name + " properties ('type' = 'paimon', 'warehouse' = '"
+                + warehouse.toUri() + "', 'fs.local.support' = 'true', 'use_meta_cache' = 'false')");
+        PaimonExternalCatalog catalog = (PaimonExternalCatalog) connectContext.getCatalog(name);
+        Assertions.assertNotNull(catalog.getDbNullable("external_db").getTableNullable("data"));
+        // Persist the loaded table as in a CatalogMgr image. Its connector handle does not survive replay.
+        String image = GsonUtils.GSON.toJson(catalog, CatalogIf.class);
+        CatalogIf<?> restored = GsonUtils.GSON.fromJson(image, CatalogIf.class);
+        new MockUp<CatalogMgr>() {
+            @Mock
+            public CatalogIf<?> getCatalog(Invocation invocation, String catalogName) {
+                return name.equals(catalogName) ? restored : invocation.proceed();
+            }
+        };
+        String uncached = cached.replace(db + "_pa.", name + ".");
+        for (String query : Arrays.asList(uncached, cached + " union all " + uncached)) {
+            setVariable("external_scan_split_outside_lock_mode", "OFF");
+            int expected = paimonRanges(planQuery(query));
+            Assertions.assertTrue(expected > 0);
+            setVariable("external_scan_split_outside_lock_mode", "PAIMON");
+            NereidsPlanner planner = planQuery(query);
+            Assertions.assertFalse(planner.wasExternalSplitPlanningAdmitted());
+            Assertions.assertEquals(expected, paimonRanges(planner));
+            JsonObject details = connectContext.getExecutor().getSummaryProfile().getPlanningDetails();
+            Assertions.assertEquals("META_CACHE_DISABLED",
+                    details.getAsJsonObject("external_scan_split_planning").get("reason").getAsString());
+        }
+        Assertions.assertTrue(planQuery(cached).wasExternalSplitPlanningAdmitted());
     }
 
     @Test

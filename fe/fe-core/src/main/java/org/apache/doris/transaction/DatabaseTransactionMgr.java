@@ -82,7 +82,6 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2426,8 +2425,13 @@ public class DatabaseTransactionMgr {
             return false;
         }
         try {
-            // The read lock is reentrant. Reuse the same check, including transactions with unknown tables.
-            return isPreviousTransactionsFinished(Long.MAX_VALUE, Collections.singletonList(tableId));
+            for (TransactionState state : idToRunningTransactionState.values()) {
+                if (state.getDbId() == dbId && !state.getTransactionStatus().isFinalStatus()
+                        && !state.tryConfirmTableExcluded(tableId)) {
+                    return false;
+                }
+            }
+            return true;
         } finally {
             readUnlock();
         }

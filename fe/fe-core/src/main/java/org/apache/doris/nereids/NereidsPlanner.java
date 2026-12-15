@@ -535,13 +535,17 @@ public class NereidsPlanner extends Planner {
         collectTables(showPlanProcess);
         SessionVariable session = statementContext.getConnectContext().getSessionVariable();
         boolean candidate = isPaimonSplitCandidate();
-        if (candidate && preparedExternalSplits == null) {
+        boolean uncached = candidate && hasUncachedPaimonSource();
+        boolean conflictingHints = false;
+        if (candidate && !uncached && preparedExternalSplits == null) {
             boolean preload = session.isEnablePreloadExternalMetadata();
-            EliminateLogicalSelectHint.applySplitPlanningHints(cascadesContext.getRewritePlan(), statementContext);
+            conflictingHints = !EliminateLogicalSelectHint.applySplitPlanningHints(
+                    cascadesContext.getRewritePlan(), statementContext);
             if (!preload && session.isEnablePreloadExternalMetadata()) {
                 // The first collection did not register scan parameters while preload was disabled.
                 recollectTables(showPlanProcess);
                 candidate = isPaimonSplitCandidate();
+                uncached = candidate && hasUncachedPaimonSource();
             }
         }
         statementContext.verifyCtasSourceBindings();
@@ -550,7 +554,7 @@ public class NereidsPlanner extends Planner {
             statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
         }
         ExternalScanSplitOutsideLockMode mode = session.getExternalScanSplitOutsideLockMode();
-        boolean enabled = candidate && isPaimonPlanningEnabled(session);
+        boolean enabled = candidate && !uncached && !conflictingHints && isPaimonPlanningEnabled(session);
         boolean restCatalog = enabled && statementContext.getExternalTablePreloadInfos().stream()
                 .anyMatch(info -> isPaimonRest(info.getTable().getCatalog()));
         // A cold MV plan uses its own context without the pinned snapshot. A later SET_VAR can
@@ -578,6 +582,10 @@ public class NereidsPlanner extends Planner {
         } else if (prepareExternalSplits && (candidate || mode != ExternalScanSplitOutsideLockMode.OFF)) {
             if (mode == ExternalScanSplitOutsideLockMode.OFF) {
                 recordSplitPlanning("disabled", "");
+            } else if (uncached) {
+                recordSplitPlanning("skipped", "META_CACHE_DISABLED");
+            } else if (conflictingHints) {
+                recordSplitPlanning("skipped", "conflicting planning hints");
             } else if (externalMv) {
                 recordSplitPlanning("skipped", "external materialized view candidate");
             } else {
@@ -676,6 +684,12 @@ public class NereidsPlanner extends Planner {
         return !SysTable.getTableNameWithSysTableName(name.get(name.size() - 1)).second.isEmpty();
     }
 
+    // A table restored from an image without MetaCache has no local Paimon handle for hasFallbackBranch().
+    private boolean hasUncachedPaimonSource() {
+        return statementContext.getTables().values().stream().anyMatch(table -> table instanceof PaimonExternalTable
+                && !((PaimonExternalTable) table).getCatalog().getUseMetaCache().orElse(false));
+    }
+
     private boolean canPrepareExternalSplits() {
         Plan plan = cascadesContext.getRewritePlan();
         boolean insert = plan.anyMatch(UnboundLogicalSink.class::isInstance);
@@ -711,7 +725,8 @@ public class NereidsPlanner extends Planner {
             List<String> name = source.getNameParts();
             CatalogIf<?> catalog = connection.getCatalog(name.size() == 3 ? name.get(0) : null);
             if (catalog instanceof PaimonExternalCatalog) {
-                if (isSystemTable(name) || isPaimonRest(catalog)
+                if (!((PaimonExternalCatalog) catalog).getUseMetaCache().orElse(false)
+                        || isSystemTable(name) || isPaimonRest(catalog)
                         || source.getTableSnapshot().isPresent() || source.getScanParams() != null) {
                     return false;
                 }
@@ -727,10 +742,8 @@ public class NereidsPlanner extends Planner {
                 return false;
             }
         }
-        if (paimon && inputs.hasHints) {
-            EliminateLogicalSelectHint.applySplitPlanningHints(input, context);
-        }
-        return paimon && isPaimonPlanningEnabled(session);
+        return paimon && (!inputs.hasHints || EliminateLogicalSelectHint.applySplitPlanningHints(input, context))
+                && isPaimonPlanningEnabled(session);
     }
 
     private static boolean isPaimonPlanningEnabled(SessionVariable session) {

@@ -61,7 +61,7 @@ public class PullUpSubqueryAliasToCTE extends PlanPreprocessor {
     @Override
     public Plan visitLogicalSubQueryAlias(LogicalSubQueryAlias<? extends Plan> alias,
                                           StatementContext context) {
-        if (shouldPullUp(alias)) {
+        if (findLeadingHintIgnoreSortAndLimit(alias.child())) {
             aliasQueries.add((LogicalSubQueryAlias<Plan>) alias);
             List<String> tableName = new ArrayList<>();
             tableName.add(alias.getAlias());
@@ -105,12 +105,14 @@ public class PullUpSubqueryAliasToCTE extends PlanPreprocessor {
         return topPlan;
     }
 
-    /** Also used to determine the order of SET_VAR hints before preprocessing. */
-    public static boolean shouldPullUp(LogicalSubQueryAlias<?> alias) {
-        Plan plan = alias.child();
-        while (plan instanceof LogicalLimit || plan instanceof LogicalSort) {
-            plan = plan.child(0);
+    private boolean findLeadingHintIgnoreSortAndLimit(Plan plan) {
+        if (plan instanceof LogicalSelectHint
+                && ((LogicalSelectHint) plan).isIncludeLeading()) {
+            return true;
+        } else if (plan instanceof LogicalLimit || plan instanceof LogicalSort) {
+            return findLeadingHintIgnoreSortAndLimit(plan.child(0));
+        } else {
+            return false;
         }
-        return plan instanceof LogicalSelectHint && ((LogicalSelectHint<?>) plan).isIncludeLeading();
     }
 }

@@ -60,6 +60,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class TransactionState implements Writable {
     private static final Logger LOG = LogManager.getLogger(TransactionState.class);
@@ -200,9 +201,9 @@ public class TransactionState implements Writable {
     @SerializedName(value = "dbId")
     private long dbId;
     @SerializedName(value = "tableIdList")
-    @Setter
-    @Getter
     private List<Long> tableIdList;
+    // Subtransactions change table IDs outside the database transaction lock.
+    private final ReentrantLock tableIdLock = new ReentrantLock();
     @SerializedName(value = "txnId")
     private long transactionId;
     @SerializedName(value = "label")
@@ -727,17 +728,48 @@ public class TransactionState implements Writable {
         return dbId;
     }
 
-    // TODO should we add a lock between addTableId, removeTableId and getTableIdList?
     public void addTableId(long tableId) {
-        this.tableIdList.add(tableId);
+        tableIdLock.lock();
+        try {
+            tableIdList.add(tableId);
+        } finally {
+            tableIdLock.unlock();
+        }
     }
 
     public void removeTableId(long tableId) {
-        Preconditions.checkState(this.tableIdList.size() > 0, "table id list is empty");
-        Preconditions.checkState(this.tableIdList.get(this.tableIdList.size() - 1) == tableId,
-                "table id is not match, expect: %s, actual: %s", tableId,
-                this.tableIdList.get(this.tableIdList.size() - 1));
-        this.tableIdList.remove(this.tableIdList.size() - 1);
+        tableIdLock.lock();
+        try {
+            int last = tableIdList.size() - 1;
+            Preconditions.checkState(last >= 0, "table id list is empty");
+            Preconditions.checkState(tableIdList.get(last) == tableId,
+                    "table id is not match, expect: %s, actual: %s", tableId, tableIdList.get(last));
+            tableIdList.remove(last);
+        } finally {
+            tableIdLock.unlock();
+        }
+    }
+
+    public void setTableIdList(List<Long> tableIds) {
+        tableIdLock.lock();
+        try {
+            tableIdList = tableIds;
+        } finally {
+            tableIdLock.unlock();
+        }
+    }
+
+    // CTAS rollback holds the database and table write locks. Never wait for a writer or assume
+    // an unknown table list excludes the target.
+    boolean tryConfirmTableExcluded(long tableId) {
+        if (!tableIdLock.tryLock()) {
+            return false;
+        }
+        try {
+            return tableIdList != null && !tableIdList.isEmpty() && !tableIdList.contains(tableId);
+        } finally {
+            tableIdLock.unlock();
+        }
     }
 
     public List<Long> getTableIdList() {

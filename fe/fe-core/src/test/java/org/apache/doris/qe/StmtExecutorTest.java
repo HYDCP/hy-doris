@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.PrimitiveType;
@@ -33,6 +34,7 @@ import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -168,6 +170,42 @@ public class StmtExecutorTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testForwardedInsertCapsRpcAndJournalTimeouts() throws Exception {
+        AtomicInteger rpcTimeout = new AtomicInteger();
+        AtomicInteger journalTimeout = new AtomicInteger();
+        new MockUp<FEOpExecutor>() {
+            @Mock
+            protected TMasterOpResult forward(Invocation invocation, TMasterOpRequest params) {
+                FEOpExecutor executor = invocation.getInvokedInstance();
+                rpcTimeout.set(executor.thriftTimeoutMs);
+                return new TMasterOpResult();
+            }
+        };
+        new MockUp<JournalObservable>() {
+            @Mock
+            public void waitOn(Long version, int timeoutMs) {
+                journalTimeout.set(timeoutMs);
+            }
+        };
+        ConnectContext sender = connectContext.cloneContext();
+        sender.setThreadLocalInfo();
+        try {
+            String controls = "external_scan_split_outside_lock_mode='PAIMON',"
+                    + "enable_preload_external_metadata=true,insert_timeout=2,query_timeout=";
+            forwardCteInsert(sender, controls + "60");
+            Assertions.assertEquals(72000, rpcTimeout.get());
+            Assertions.assertEquals(72000, journalTimeout.get());
+            forwardCteInsert(sender, controls + Integer.MAX_VALUE);
+            Assertions.assertEquals(Integer.MAX_VALUE, rpcTimeout.get());
+            Assertions.assertEquals(Integer.MAX_VALUE, journalTimeout.get());
+            new MasterOpExecutor(null, sender, RedirectStatus.FORWARD_NO_SYNC, true).syncJournal();
+            Assertions.assertEquals(0, journalTimeout.get());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
     private static AtomicReference<TMasterOpRequest> captureForwardRequest() {
         AtomicReference<TMasterOpRequest> sent = new AtomicReference<>();
         new MockUp<MasterOpExecutor>() {
@@ -243,6 +281,28 @@ public class StmtExecutorTest extends TestWithFeService {
                     disabled.getSessionVariables().get(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE));
             Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.PAIMON,
                     session.getExternalScanSplitOutsideLockMode());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testForwardedInsertDoesNotApplyConflictingTimeoutAliases() throws Exception {
+        AtomicReference<TMasterOpRequest> sent = captureForwardRequest();
+        ConnectContext sender = connectContext.cloneContext();
+        sender.setThreadLocalInfo();
+        try {
+            SessionVariable session = sender.getSessionVariable();
+            session.setQueryTimeoutS(5);
+            String sql = "with s as (select /*+ SET_VAR(external_scan_split_outside_lock_mode='PAIMON',"
+                    + "max_execution_time=60000) */ id from pa.db.src) insert into internal.testDb.dst "
+                    + "select /*+ SET_VAR(QUERY_TIMEOUT=10) */ id from s";
+            forwardSql(sender, sql);
+            TMasterOpRequest request = sent.get();
+            Assertions.assertNotNull(request, sender.getState().getErrorMessage());
+            Assertions.assertEquals(5, request.getQueryOptions().getQueryTimeout());
+            Assertions.assertFalse(request.isSetPlanningRemainingMs());
+            Assertions.assertEquals(5, session.getQueryTimeoutS());
         } finally {
             connectContext.setThreadLocalInfo();
         }

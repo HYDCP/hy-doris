@@ -41,11 +41,7 @@ public class MasterOpExecutor extends FEOpExecutor {
     public MasterOpExecutor(OriginStatement originStmt, ConnectContext ctx, RedirectStatus status, boolean isQuery) {
         super(new TNetworkAddress(ctx.getEnv().getMasterHost(), ctx.getEnv().getMasterRpcPort()),
                 originStmt, ctx, isQuery);
-        if (status.isNeedToWaitJournalSync()) {
-            this.journalWaitTimeoutMs = (int) (ctx.getExecTimeout() * 1000 * RPC_TIMEOUT_COEFFICIENT);
-        } else {
-            this.journalWaitTimeoutMs = 0;
-        }
+        this.journalWaitTimeoutMs = status.isNeedToWaitJournalSync() ? thriftTimeoutMs : 0;
     }
 
     /**
