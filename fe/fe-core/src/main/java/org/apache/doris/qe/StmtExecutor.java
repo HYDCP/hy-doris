@@ -295,6 +295,7 @@ public class StmtExecutor {
     private RedirectStatus redirectStatus = null;
     private Planner planner;
     private boolean isProxy;
+    private boolean parsedByExecutor;
     private ShowResultSet proxyShowResultSet = null;
     private Data.PQueryStatistics.Builder statisticsForAuditLog;
     private boolean isCached;
@@ -376,6 +377,10 @@ public class StmtExecutor {
 
     public boolean isProxy() {
         return isProxy;
+    }
+
+    boolean isParsedByExecutor() {
+        return parsedByExecutor;
     }
 
     public static InternalService.PDataRow getRowStringValue(List<Expr> cols,
@@ -1015,6 +1020,7 @@ public class StmtExecutor {
             parsedStmt = statements.get(originStmt.idx);
         }
         // Parsing can leave the last statement bound to the connection instead of the selected one.
+        parsedByExecutor = true;
         bindStatementContext();
     }
 

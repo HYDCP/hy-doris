@@ -184,6 +184,13 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         return initialized;
     }
 
+    /** A database recreated by MetaCache starts without a table cache. Reset replaces an existing cache. */
+    public boolean isTableCacheReset() {
+        // Initial setup publishes the cache before initialized. Read the volatile initialization flag
+        // after the cache so a concurrent first lookup is allowed to finish on the bounded loader.
+        return tableCacheState != null && !isInitializing && !initialized;
+    }
+
     public final void makeSureInitialized() {
         // Must call this method before any operation on the database to avoid deadlock of synchronized block
         extCatalog.makeSureInitialized();

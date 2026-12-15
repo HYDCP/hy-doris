@@ -536,10 +536,10 @@ public class NereidsPlanner extends Planner {
         SessionVariable session = statementContext.getConnectContext().getSessionVariable();
         boolean candidate = isPaimonSplitCandidate();
         boolean uncached = candidate && hasUncachedPaimonSource();
-        boolean conflictingHints = false;
+        boolean deferHints = false;
         if (candidate && !uncached && preparedExternalSplits == null) {
             boolean preload = session.isEnablePreloadExternalMetadata();
-            conflictingHints = !EliminateLogicalSelectHint.applySplitPlanningHints(
+            deferHints = !EliminateLogicalSelectHint.applySplitPlanningHints(
                     cascadesContext.getRewritePlan(), statementContext);
             if (!preload && session.isEnablePreloadExternalMetadata()) {
                 // The first collection did not register scan parameters while preload was disabled.
@@ -554,7 +554,7 @@ public class NereidsPlanner extends Planner {
             statementContext.discardSnapshotsForReplacedTables(splitSourceBindings);
         }
         ExternalScanSplitOutsideLockMode mode = session.getExternalScanSplitOutsideLockMode();
-        boolean enabled = candidate && !uncached && !conflictingHints && isPaimonPlanningEnabled(session);
+        boolean enabled = candidate && !uncached && !deferHints && isPaimonPlanningEnabled(session);
         boolean restCatalog = enabled && statementContext.getExternalTablePreloadInfos().stream()
                 .anyMatch(info -> isPaimonRest(info.getTable().getCatalog()));
         // A cold MV plan uses its own context without the pinned snapshot. A later SET_VAR can
@@ -584,8 +584,8 @@ public class NereidsPlanner extends Planner {
                 recordSplitPlanning("disabled", "");
             } else if (uncached) {
                 recordSplitPlanning("skipped", "META_CACHE_DISABLED");
-            } else if (conflictingHints) {
-                recordSplitPlanning("skipped", "conflicting planning hints");
+            } else if (deferHints) {
+                recordSplitPlanning("skipped", "conflicting planning hints or GROUP BY subquery");
             } else if (externalMv) {
                 recordSplitPlanning("skipped", "external materialized view candidate");
             } else {
@@ -783,7 +783,7 @@ public class NereidsPlanner extends Planner {
             inputs.hasHints |= plan instanceof LogicalSelectHint;
         }
         // TVFs have no catalog binding. Volatile functions may change the request on every pass.
-        return plan instanceof UnboundTVFRelation
+        return plan instanceof UnboundTVFRelation || EliminateLogicalSelectHint.hasGroupingSubquery(plan)
                 || plan.children().stream().anyMatch(child -> hasUnsupportedSplitInput(child, inputs, scope))
                 || plan.getExpressions().stream().anyMatch(expr -> expr.anyMatch(node -> {
                     if (node instanceof SubqueryExpr) {

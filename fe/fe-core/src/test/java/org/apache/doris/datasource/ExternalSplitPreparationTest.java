@@ -25,7 +25,10 @@ import org.apache.doris.thrift.TStatusCode;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,22 +39,31 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 class ExternalSplitPreparationTest {
-    @Test
-    void cancelReleasesPlannerEvenWhenConnectorIgnoresInterruption() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelReleasesPlannerButInterruptsOnlyPrivateWork(boolean shared) throws Exception {
         PlanningDeadline deadline = PlanningDeadline.withTimeout(30, TimeUnit.SECONDS);
         CountDownLatch running = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean interrupted = new AtomicBoolean();
         ExecutorService planner = Executors.newSingleThreadExecutor();
         try {
+            Callable<String> connector = () -> {
+                running.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+                interrupted.set(Thread.currentThread().isInterrupted());
+                finished.countDown();
+                return "late connector result";
+            };
             Future<PlanningDeadline.TerminalException> result = planner.submit(() ->
-                    Assertions.assertThrows(PlanningDeadline.TerminalException.class,
-                            () -> ExternalSplitPreparation.run(deadline, () -> {
-                                running.countDown();
-                                Uninterruptibles.awaitUninterruptibly(release);
-                                finished.countDown();
-                                return "late connector result";
-                            })));
+                    Assertions.assertThrows(PlanningDeadline.TerminalException.class, () -> {
+                        if (shared) {
+                            ExternalSplitPreparation.loadSharedMetadata(deadline, connector);
+                        } else {
+                            ExternalSplitPreparation.run(deadline, connector);
+                        }
+                    }));
             Assertions.assertTrue(running.await(5, TimeUnit.SECONDS));
             deadline.cancel(Status.CANCELLED);
             Assertions.assertEquals(TStatusCode.CANCELLED,
@@ -59,6 +71,7 @@ class ExternalSplitPreparationTest {
             Assertions.assertEquals(1, finished.getCount());
             release.countDown();
             Assertions.assertTrue(finished.await(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(!shared, interrupted.get());
         } finally {
             release.countDown();
             planner.shutdownNow();
@@ -79,7 +92,7 @@ class ExternalSplitPreparationTest {
             Assertions.assertTrue(running.await(5, TimeUnit.SECONDS));
             PlanningDeadline deadline = PlanningDeadline.withTimeout(5, TimeUnit.SECONDS);
             UserException failure = Assertions.assertThrows(UserException.class,
-                    () -> ExternalSplitPreparation.run(deadline, () -> called.getAndSet(true), pool));
+                    () -> ExternalSplitPreparation.run(deadline, () -> called.getAndSet(true), pool, true));
             Assertions.assertTrue(failure.getMessage().contains("busy"));
             Assertions.assertFalse(called.get());
         } finally {

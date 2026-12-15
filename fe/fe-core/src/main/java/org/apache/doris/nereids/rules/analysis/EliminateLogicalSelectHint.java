@@ -36,6 +36,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.rewrite.OneRewriteRuleFactory;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
@@ -103,19 +104,25 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
                 || SessionVariable.INSERT_TIMEOUT.equalsIgnoreCase(name);
     }
 
-    /** Return false if only the regular analyzer can determine which planning hint wins. */
+    private static final class PlanningHints {
+        private final List<SelectHintSetVar> hints = new ArrayList<>();
+        private boolean hasGroupingSubquery;
+    }
+
+    /** Defer to the regular analyzer if the early pass cannot see every input or resolve competing hints. */
     public static boolean applySplitPlanningHints(Plan plan, StatementContext context) {
-        List<SelectHintSetVar> hints = new ArrayList<>();
-        collectPlanningHints(plan, hints);
+        PlanningHints collected = new PlanningHints();
+        collectPlanningHints(plan, collected);
+        List<SelectHintSetVar> hints = collected.hints;
         if (hints.isEmpty()) {
-            return true;
+            return !collected.hasGroupingSubquery;
         }
         SessionVariable session = context.getConnectContext().getSessionVariable();
         if (session.getExternalScanSplitOutsideLockMode() == ExternalScanSplitOutsideLockMode.OFF
                 && hints.stream().noneMatch(hint -> hint.getParameters().keySet().stream()
                         .map(EliminateLogicalSelectHint::canonicalVariableName)
                         .anyMatch(SessionVariable.EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE::equalsIgnoreCase))) {
-            return true;
+            return !collected.hasGroupingSubquery;
         }
         StmtExecutor executor = context.getConnectContext().getExecutor();
         if (executor != null && hints.stream().anyMatch(hint -> hint.getParameters().keySet().stream()
@@ -125,7 +132,7 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
             executor.preserveSplitQueryTimeout();
         }
         // CTE analysis and LEADING alias pull-up can reorder blocks. Decide before applying any hint.
-        if (hints.size() > 1 && hasConflictingPlanningHints(hints)) {
+        if (collected.hasGroupingSubquery || (hints.size() > 1 && hasConflictingPlanningHints(hints))) {
             return false;
         }
         for (SelectHintSetVar hint : hints) {
@@ -160,9 +167,18 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
         return false;
     }
 
-    private static void collectPlanningHints(Plan plan, List<SelectHintSetVar> hints) {
+    // LogicalAggregate.getExpressions() omits grouping keys. CollectRelation therefore cannot
+    // guarantee that the sources and hints of a grouping subquery are known before binding.
+    public static boolean hasGroupingSubquery(Plan plan) {
+        return plan instanceof LogicalAggregate && ((LogicalAggregate<?>) plan).getGroupByExpressions().stream()
+                .anyMatch(expr -> expr.anyMatch(SubqueryExpr.class::isInstance));
+    }
+
+    private static void collectPlanningHints(Plan plan, PlanningHints collected) {
+        // Still collect visible timeout aliases for restoration when early application is skipped.
+        collected.hasGroupingSubquery |= hasGroupingSubquery(plan);
         if (plan instanceof LogicalCTE) {
-            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), hints));
+            ((LogicalCTE<?>) plan).getAliasQueries().forEach(alias -> collectPlanningHints(alias.child(), collected));
         }
         if (plan instanceof LogicalSelectHint) {
             ((LogicalSelectHint<?>) plan).getHints().values().stream()
@@ -170,13 +186,13 @@ public class EliminateLogicalSelectHint extends OneRewriteRuleFactory {
                     .filter(h -> h.getParameters().keySet().stream()
                             .map(EliminateLogicalSelectHint::canonicalVariableName)
                             .anyMatch(EliminateLogicalSelectHint::isPlanningKey))
-                    .forEach(hints::add);
+                    .forEach(collected.hints::add);
         }
-        plan.children().forEach(child -> collectPlanningHints(child, hints));
+        plan.children().forEach(child -> collectPlanningHints(child, collected));
         // Filter subqueries are already reached through their expressions.
         plan.getExpressions().forEach(expr -> expr.foreach(node -> {
             if (node instanceof SubqueryExpr) {
-                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), hints);
+                collectPlanningHints(((SubqueryExpr) node).getQueryPlan(), collected);
             }
         }));
     }

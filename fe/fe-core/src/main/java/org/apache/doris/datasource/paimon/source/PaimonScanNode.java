@@ -517,20 +517,20 @@ public class PaimonScanNode extends FileQueryScanNode {
         ScanWorkerProfile profile = PlanningDiagnostics.captureScanWorkerProfile(context, splitTarget());
         String fallbackFileFormat = source.getFileFormatFromTableProperties();
         PlanningDeadline deadline = PlanningDeadline.forContext(context);
-        return ExternalSplitPreparation.run(deadline,
-                () -> prepareSplits(request, fallbackFileFormat, profile, deadline));
+        return prepareSplits(request, fallbackFileFormat, profile, deadline);
     }
 
     @VisibleForTesting
     static PreparedSplits prepareSplits(SplitRequest request, String fallbackFileFormat,
             ScanWorkerProfile profile, PlanningDeadline deadline) throws UserException {
         Table table = request.snapshot.getSnapshotCacheValue().getSnapshot().getTable();
-        List<org.apache.paimon.table.source.Split> splits = profile.measure("paimon_plan_splits", "outside_lock",
-                () -> planSplits(table, request.predicates, request.projection));
-        deadline.check();
+        List<org.apache.paimon.table.source.Split> splits = ExternalSplitPreparation.run(deadline,
+                () -> profile.measure("paimon_plan_splits", "outside_lock",
+                        () -> planSplits(table, request.predicates, request.projection)));
         Map<Long, TableSchema> schemas = request.useNativeReader
-                ? profile.measure("paimon_load_history_schema", "outside_lock",
-                        () -> loadHistorySchemas(request, splits, fallbackFileFormat, deadline))
+                ? ExternalSplitPreparation.loadSharedMetadata(deadline,
+                        () -> profile.measure("paimon_load_history_schema", "outside_lock",
+                                () -> loadHistorySchemas(request, splits, fallbackFileFormat, deadline)))
                 : ImmutableMap.of();
         deadline.check();
         return new PreparedSplits(splits, schemas);

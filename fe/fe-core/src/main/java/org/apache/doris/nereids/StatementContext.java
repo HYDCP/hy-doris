@@ -21,6 +21,7 @@ import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -589,8 +590,7 @@ public class StatementContext implements Closeable {
         if (!deadline.isActive() || InternalCatalog.INTERNAL_CATALOG_NAME.equals(name.get(0))) {
             return RelationUtil.getTable(name, connectContext.getEnv());
         }
-        // Only ordinary Paimon tables are admitted. Recollecting after REFRESH must not initialize
-        // a new catalog/database or list tables synchronously on the planning thread.
+        // Never initialize a catalog/database or list tables synchronously on the planning thread.
         deadline.check();
         CatalogIf<?> catalog = connectContext.getCatalog(name.get(0));
         if (!(catalog instanceof PaimonExternalCatalog) || !((PaimonExternalCatalog) catalog).isInitialized()) {
@@ -600,7 +600,9 @@ public class StatementContext implements Closeable {
         String tableName = name.get(2);
         ExternalDatabase<?> db = ((PaimonExternalCatalog) catalog).getDbForReplay(dbName).orElse(null);
         if (db != null) {
-            if (!db.isInitialized()) {
+            // A name-only lookup can recreate an evicted database without initializing its tables.
+            // Only a reset of an existing table cache requires an immediate retry.
+            if (db.isTableCacheReset()) {
                 throw NereidsPlanner.paimonBindingChanged(name);
             }
             TableIf cached = db.getTableForReplay(tableName).orElse(null);
@@ -611,9 +613,12 @@ public class StatementContext implements Closeable {
         // A small MetaCache may evict a database or table within one SQL. Bound the reload and let
         // verifySplitBindings check the reloaded identity before reusing the original snapshot.
         try {
-            return ExternalSplitPreparation.run(deadline, () -> catalog
-                    .getDbOrException(dbName, missing -> NereidsPlanner.paimonBindingChanged(name))
-                    .getTableOrException(tableName, missing -> NereidsPlanner.paimonBindingChanged(name)));
+            return ExternalSplitPreparation.loadSharedMetadata(deadline, () -> {
+                DatabaseIf<?> reloaded = catalog.getDbOrException(dbName,
+                        missing -> NereidsPlanner.paimonBindingChanged(name));
+                deadline.check();
+                return reloaded.getTableOrException(tableName, missing -> NereidsPlanner.paimonBindingChanged(name));
+            });
         } catch (UserException e) {
             throw new AnalysisException(e.getMessage(), e);
         }

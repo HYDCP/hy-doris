@@ -52,6 +52,7 @@ import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
@@ -78,6 +79,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -312,8 +314,15 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
             verifyCtasTarget(targetTableIf);
             if (candidate) {
                 // Normalization can turn a partial update into an upsert based on the current visible columns.
+                List<String> partitions = Collections.emptyList();
+                if (ctasTargetTableId == 0 && originLogicalQuery instanceof UnboundTableSink) {
+                    UnboundTableSink<?> sink = (UnboundTableSink<?>) originLogicalQuery;
+                    if (sink.getDMLCommandType() == DMLCommandType.INSERT && !sink.isTemporaryPartition()) {
+                        partitions = sink.getPartitions();
+                    }
+                }
                 targetSnapshot = new InsertTargetSnapshot(
-                        targetTableIf.getDatabase().getId(), (OlapTable) targetTableIf);
+                        targetTableIf.getDatabase().getId(), (OlapTable) targetTableIf, partitions);
             }
             Optional<CascadesContext> analyzeContext = Optional.of(
                     CascadesContext.initContext(ctx.getStatementContext(), originLogicalQuery, PhysicalProperties.ANY)

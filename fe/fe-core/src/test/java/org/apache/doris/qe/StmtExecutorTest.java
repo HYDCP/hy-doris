@@ -297,12 +297,18 @@ public class StmtExecutorTest extends TestWithFeService {
             String sql = "with s as (select /*+ SET_VAR(external_scan_split_outside_lock_mode='PAIMON',"
                     + "max_execution_time=60000) */ id from pa.db.src) insert into internal.testDb.dst "
                     + "select /*+ SET_VAR(QUERY_TIMEOUT=10) */ id from s";
-            forwardSql(sender, sql);
-            TMasterOpRequest request = sent.get();
-            Assertions.assertNotNull(request, sender.getState().getErrorMessage());
-            Assertions.assertEquals(5, request.getQueryOptions().getQueryTimeout());
-            Assertions.assertFalse(request.isSetPlanningRemainingMs());
-            Assertions.assertEquals(5, session.getQueryTimeoutS());
+            String grouped = "insert into internal.testDb.dst select /*+ SET_VAR("
+                    + "external_scan_split_outside_lock_mode='PAIMON',query_timeout=10) */ count(*) from pa.db.src "
+                    + "group by id in (select /*+ SET_VAR(query_timeout=60) */ id from internal.testDb.dst)";
+            for (String query : Lists.newArrayList(sql, grouped)) {
+                sent.set(null);
+                forwardSql(sender, query);
+                TMasterOpRequest request = sent.get();
+                Assertions.assertNotNull(request, sender.getState().getErrorMessage());
+                Assertions.assertEquals(5, request.getQueryOptions().getQueryTimeout());
+                Assertions.assertFalse(request.isSetPlanningRemainingMs());
+                Assertions.assertEquals(5, session.getQueryTimeoutS());
+            }
         } finally {
             connectContext.setThreadLocalInfo();
         }

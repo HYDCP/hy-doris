@@ -148,7 +148,7 @@ public class PreloadExternalMetadata {
         }
         PlanningDeadline deadline = PlanningDeadline.forContext(statementContext.getConnectContext());
         try {
-            MvccSnapshot snapshot = ExternalSplitPreparation.run(deadline, () -> {
+            MvccSnapshot snapshot = ExternalSplitPreparation.loadSharedMetadata(deadline, () -> {
                 MvccSnapshot loaded = existing.orElseGet(() -> table.loadSnapshot(Optional.empty(), Optional.empty()));
                 deadline.check();
                 return table.preloadSnapshotMetadata(loaded, deadline);

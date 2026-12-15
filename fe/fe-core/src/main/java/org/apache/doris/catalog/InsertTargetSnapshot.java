@@ -19,8 +19,11 @@ package org.apache.doris.catalog;
 
 import com.google.common.collect.ImmutableMap;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Identity and structure used to normalize an OLAP insert. Capture and compare under the table lock
@@ -32,16 +35,25 @@ public final class InsertTargetSnapshot {
     private final long tableId;
     private final String name;
     private final Map<Long, Integer> schemaVersions;
+    private final boolean allPartitions;
     private final Map<Long, String> partitions;
 
     public InsertTargetSnapshot(long dbId, OlapTable table) {
+        this(dbId, table, Collections.emptyList());
+    }
+
+    public InsertTargetSnapshot(long dbId, OlapTable table, List<String> targetPartitions) {
         this.dbId = dbId;
         this.table = table;
         tableId = table.getId();
         name = table.getName();
         schemaVersions = table.getIndexIdToMeta().entrySet().stream().collect(ImmutableMap.toImmutableMap(
                 Map.Entry::getKey, entry -> entry.getValue().getSchemaVersion()));
-        partitions = table.getAllPartitions().stream().collect(ImmutableMap.toImmutableMap(
+        // Resolve the same permanent partitions as BindSink. Leave missing names to its normal error path.
+        List<Partition> selected = targetPartitions.stream().distinct().map(part -> table.getPartition(part, false))
+                .collect(Collectors.toList());
+        allPartitions = selected.isEmpty() || selected.contains(null);
+        partitions = (allPartitions ? table.getAllPartitions() : selected).stream().collect(ImmutableMap.toImmutableMap(
                 Partition::getId, Partition::getName));
     }
 
@@ -63,8 +75,16 @@ public final class InsertTargetSnapshot {
     }
 
     public boolean matches(long currentDbId, TableIf current) {
-        return matchesIdentityAndSchema(currentDbId, current)
-                && partitions.size() == table.getPartitionNum() + table.getAllTempPartitions().size()
+        if (!matchesIdentityAndSchema(currentDbId, current)) {
+            return false;
+        }
+        if (!allPartitions) {
+            return partitions.entrySet().stream().allMatch(entry -> {
+                Partition partition = table.getPartition(entry.getValue(), false);
+                return partition != null && partition.getId() == entry.getKey();
+            });
+        }
+        return partitions.size() == table.getPartitionNum() + table.getAllTempPartitions().size()
                 && table.getPartitions().stream().allMatch(this::matchesPartition)
                 && table.getAllTempPartitions().stream().allMatch(this::matchesPartition);
     }

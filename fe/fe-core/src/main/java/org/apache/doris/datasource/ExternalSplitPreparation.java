@@ -61,10 +61,17 @@ public final class ExternalSplitPreparation {
     }
 
     public static <T> T run(PlanningDeadline deadline, Callable<T> action) throws UserException {
-        return run(deadline, action, WORKERS);
+        return run(deadline, action, WORKERS, true);
     }
 
-    static <T> T run(PlanningDeadline deadline, Callable<T> action, ThreadPoolExecutor workers) throws UserException {
+    // A connector interrupted during an existence check can report a missing table. The shared schema
+    // cache would then retain that negative result for unrelated queries. Cancel the wait only.
+    public static <T> T loadSharedMetadata(PlanningDeadline deadline, Callable<T> action) throws UserException {
+        return run(deadline, action, WORKERS, false);
+    }
+
+    static <T> T run(PlanningDeadline deadline, Callable<T> action, ThreadPoolExecutor workers,
+            boolean interruptOnCancel) throws UserException {
         deadline.check();
         FutureTask<T> task = new FutureTask<>(() -> {
             // The budget may have expired while this task waited for a worker.
@@ -72,10 +79,11 @@ public final class ExternalSplitPreparation {
             return action.call();
         });
         // A cancellation while the task is queued should also free the queue slot.
-        try (PlanningDeadline.Registration ignored = deadline.onCancel(() -> {
-            task.cancel(true);
+        Runnable cancel = () -> {
+            task.cancel(interruptOnCancel);
             workers.remove(task);
-        })) {
+        };
+        try (PlanningDeadline.Registration ignored = deadline.onCancel(cancel)) {
             deadline.check();
             workers.execute(task);
             T result = task.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
@@ -107,8 +115,7 @@ public final class ExternalSplitPreparation {
             }
             throw new UserException("Failed to prepare external splits", cause);
         } finally {
-            task.cancel(true);
-            workers.remove(task);
+            cancel.run();
         }
     }
 }
