@@ -353,6 +353,65 @@ public class RestoreLineageTest {
     }
 
     @Test
+    public void testClearVersionResetCommitSeqInBackupMeta() {
+        // The backup meta is a deep copy of the source table, which carries the boundary of its own version
+        // resets: the journal ids of the source cluster mean nothing to the restored partitions.
+        for (Partition part : tbl2.getPartitions()) {
+            part.setVersionResetCommitSeq(123456L);
+        }
+        BackupMeta backupMeta = backupMetaWithStaleLineage();
+        OlapTable remoteTbl = (OlapTable) backupMeta.getTable(CatalogMocker.TEST_TBL2_NAME);
+        for (Partition part : remoteTbl.getPartitions()) {
+            Assertions.assertEquals(Long.valueOf(123456L), part.getVersionResetCommitSeq());
+        }
+        RestoreJob restoreJob = newJob(jobInfo, backupMeta, false);
+
+        restoreJob.clearRestoreLineageInBackupMeta();
+
+        for (Partition part : remoteTbl.getPartitions()) {
+            Assertions.assertNull(part.getVersionResetCommitSeq());
+        }
+    }
+
+    @Test
+    public void testVersionResetCommitSeqOnCommitAndReplay() throws Exception {
+        // p1 and p2 exist locally and are overwritten (non-atomic restore): the restore job writes back their
+        // versions. The binlogs written before carry the versions of the sequence before it, see
+        // Partition#getVersionResetCommitSeq, the boundary is set for them.
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+        restoredVersionInfo.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+        // test_tbl is not restored by this job
+        Partition untouched = ((OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID))
+                .getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        Assertions.assertNull(p1().getVersionResetCommitSeq());
+        Mockito.when(editLog.getMaxJournalId()).thenReturn(777L);
+
+        Status st = job.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertEquals(SRC_P1_VERSION, p1().getVisibleVersion());
+        Assertions.assertEquals(Long.valueOf(777L), p1().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(777L), p2().getVersionResetCommitSeq());
+        Assertions.assertNull(untouched.getVersionResetCommitSeq());
+        Mockito.verify(env, Mockito.never()).getReplayedJournalId();
+
+        // The follower replays the FINISHED job written above, with the journal it replayed last. The edit log
+        // is not read.
+        RestoreJob replayed = writeAndRead(job);
+        replayed.setEnv(env);
+        p1().setVersionResetCommitSeq(null);
+        p2().setVersionResetCommitSeq(5L);
+        Mockito.clearInvocations(editLog);
+        Mockito.when(env.getReplayedJournalId()).thenReturn(800L);
+        replayed.replayRun();
+        Assertions.assertEquals(Long.valueOf(800L), p1().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(800L), p2().getVersionResetCommitSeq());
+        Assertions.assertNull(untouched.getVersionResetCommitSeq());
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
+    }
+
+    @Test
     public void testStampExistingPartitionOnCommitAndReplay() throws Exception {
         // Path 1: p1 exists locally and is overwritten (non-atomic restore), the restore job writes back its
         // version. It carries the lineage of an earlier restore.

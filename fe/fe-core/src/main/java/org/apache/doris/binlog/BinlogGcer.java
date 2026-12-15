@@ -32,6 +32,8 @@ import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.BinlogGcTask;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -133,12 +135,15 @@ public class BinlogGcer extends MasterDaemon {
             }
 
             UpsertRecord.TableRecord record = entry.getValue();
-            sendTableGcInfoToBe(beBinlogGcTaskMap, table, record);
+            sendTableGcInfoToBe(beBinlogGcTaskMap, table, record, tombstone.getPartitionCommitSeqMap());
         }
     }
 
-    private void sendTableGcInfoToBe(Map<Long, BinlogGcTask> beBinlogGcTaskMap, OlapTable olapTable,
-            UpsertRecord.TableRecord tableRecord) {
+    // partitionCommitSeqs: the commit seq of the upsert binlog each version of the table record comes from, see
+    // BinlogTombstone#getPartitionCommitSeqMap
+    @VisibleForTesting
+    void sendTableGcInfoToBe(Map<Long, BinlogGcTask> beBinlogGcTaskMap, OlapTable olapTable,
+            UpsertRecord.TableRecord tableRecord, Map<Long, Long> partitionCommitSeqs) {
 
         olapTable.readLock();
         try {
@@ -150,7 +155,24 @@ public class BinlogGcer extends MasterDaemon {
                     continue;
                 }
 
-                long version = partitionRecord.version;
+                // The version goes back when the partition is reset (by a restore or ADMIN SET PARTITION VERSION), a
+                // version written before the reset is not a version of the partition now: telling BE to recycle up
+                // to it deletes the binlogs of the versions after the reset, which FE still retains.
+                Long commitSeq = partitionCommitSeqs.get(partitionId);
+                Preconditions.checkState(commitSeq != null,
+                        "no commit seq of the version of the partition. table: %s, partitionId: %s",
+                        olapTable.getName(), partitionId);
+                Long versionResetCommitSeq = partition.getVersionResetCommitSeq();
+                if (versionResetCommitSeq != null && commitSeq <= versionResetCommitSeq) {
+                    LOG.info("skip the version of the partition written before it was reset. table: {}, "
+                            + "partition id: {}, version: {}, commit seq: {}, version reset commit seq: {}",
+                            olapTable.getName(), partitionId, partitionRecord.version, commitSeq,
+                            versionResetCommitSeq);
+                    continue;
+                }
+
+                // BE never recycles the versions the partition does not have
+                long version = Math.min(partitionRecord.version, partition.getCachedVisibleVersion());
 
                 List<MaterializedIndex> indexes = partition.getMaterializedIndices(IndexExtState.VISIBLE);
                 for (MaterializedIndex index : indexes) {

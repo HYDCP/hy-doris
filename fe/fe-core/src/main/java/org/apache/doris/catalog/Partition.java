@@ -112,6 +112,16 @@ public class Partition extends MetaObject {
     // The state token of the partition, null if it never got one. See PartitionStateToken.
     @SerializedName(value = "stk")
     private PartitionStateToken stateToken;
+    // The commit seq that separates the binlogs written before the version of the partition was last reset to
+    // another version (by a restore, see updateVersionForRestore, or ADMIN SET PARTITION VERSION) from the ones
+    // written after it: the UPSERT binlogs of the partition with a commit seq not larger than it carry the versions
+    // of the sequence before the reset, which are not the versions of the partition now, see BinlogGcer.
+    // The master sets it to the largest journal id when it resets the version, the replay to the last journal
+    // replayed, which is not smaller than the master's, so a binlog written just after the reset may be taken as
+    // written before it, which only delays recycling it. Only the last reset is kept, as it is after all the
+    // earlier ones. Null if the version of the partition was never reset, which is not written to the image.
+    @SerializedName(value = "vrcs")
+    private Long versionResetCommitSeq;
 
     protected Partition() {
     }
@@ -508,5 +518,13 @@ public class Partition extends MetaObject {
 
     public void setStateToken(PartitionStateToken stateToken) {
         this.stateToken = stateToken;
+    }
+
+    public Long getVersionResetCommitSeq() {
+        return versionResetCommitSeq;
+    }
+
+    public void setVersionResetCommitSeq(Long versionResetCommitSeq) {
+        this.versionResetCommitSeq = versionResetCommitSeq;
     }
 }

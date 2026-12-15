@@ -1092,6 +1092,38 @@ public class DbBinlogTest {
         }
     }
 
+    // The version of a partition is the one of its last UPSERT binlog, whatever the largest one is, as the version of
+    // a partition goes back when it is reset (by a restore or ADMIN SET PARTITION VERSION), and the tombstone of the
+    // db has the commit seqs of these binlogs of the partitions of all the tables, for BinlogGcer to skip the
+    // versions before the reset.
+    @Test
+    public void testGcVersionAndCommitSeqOfLastUpsertOfPartitions() {
+        long tableA = baseTableId;
+        long tableB = baseTableId + 1;
+        for (boolean dbBinlogEnable : new boolean[] {false, true}) {
+            String message = "dbBinlogEnable: " + dbBinlogEnable;
+            // A1 is reset after 101 and B1 is reset after 102
+            DBBinlog dbBinlog = newDbBinlog(newGcConfigCache(dbBinlogEnable, tableA, tableB), Lists.newArrayList(
+                    newUpsertBinlog(tableA, 101, partitionA1, 100),
+                    newUpsertBinlog(tableB, 102, partitionB1, 50),
+                    newUpsertBinlog(tableA, 103, partitionA1, 6),
+                    newUpsertBinlog(tableB, 104, partitionB2, 2),
+                    newUpsertBinlog(tableA, 105, partitionA2, 2),
+                    newUpsertBinlog(tableB, 106, partitionB1, 3)));
+
+            BinlogTombstone tombstone = dbBinlog.gc(BinlogTestUtils.NO_GC_LIMIT);
+
+            Assert.assertEquals(message, 106, tombstone.getCommitSeq());
+            Assert.assertEquals(message, ImmutableMap.of(
+                    tableA, BinlogTestUtils.partitionVersions(partitionA1, 6, partitionA2, 2),
+                    tableB, BinlogTestUtils.partitionVersions(partitionB1, 3, partitionB2, 2)),
+                    BinlogTestUtils.getGcPartitionVersions(tombstone));
+            Assert.assertEquals(message, BinlogTestUtils.partitionCommitSeqs(
+                    partitionA1, 103, partitionA2, 105, partitionB1, 106, partitionB2, 104),
+                    tombstone.getPartitionCommitSeqMap());
+        }
+    }
+
     // The binlog of a table is disabled, then the whole binlog of the table is recycled, and the partitions of all
     // its UPSERT binlogs are told to BE.
     @Test

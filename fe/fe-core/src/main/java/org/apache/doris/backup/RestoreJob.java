@@ -3024,6 +3024,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
             try {
                 Map<Long, Long> map = restoredVersionInfo.rowMap().get(tblId);
+                // The binlogs written before the versions are reset carry the versions of the sequence before it,
+                // see Partition#getVersionResetCommitSeq. The master takes the largest journal id under the table
+                // lock: it is not smaller than the journal id of any earlier binlog of the table, and the binlogs
+                // written after the reset get a larger one. The replay takes the last journal replayed, which is not
+                // smaller than the master's: the binlogs written after the reset and before the journal of this job
+                // are taken as written before it, which only delays recycling them.
+                long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getEditLog().getMaxJournalId();
                 for (Map.Entry<Long, Long> entry : map.entrySet()) {
                     long partId = entry.getKey();
                     Partition part = olapTbl.getPartition(partId);
@@ -3033,6 +3040,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
                     // update partition visible version
                     part.updateVersionForRestore(entry.getValue());
+                    part.setVersionResetCommitSeq(versionResetCommitSeq);
                     long visibleVersion = part.getVisibleVersion();
 
                     // we also need to update the replica version of these overwritten restored partitions
@@ -4553,6 +4561,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             for (Partition remotePart : ((OlapTable) remoteTbl).getAllPartitions()) {
                 remotePart.setRestoreLineage(null);
                 remotePart.setStateToken(null);
+                // the backup is a copy of the source table, whose partitions may have been reset
+                remotePart.setVersionResetCommitSeq(null);
             }
         }
     }

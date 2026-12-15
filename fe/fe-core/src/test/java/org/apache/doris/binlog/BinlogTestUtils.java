@@ -23,11 +23,13 @@ import org.apache.doris.thrift.TBinlogType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.junit.Assert;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class BinlogTestUtils {
 
@@ -115,29 +117,45 @@ public class BinlogTestUtils {
         return tableRecord;
     }
 
+    // keyValues: key, value, key, value, ...
+    public static Map<Long, Long> longMap(long... keyValues) {
+        Assert.assertEquals(0, keyValues.length % 2);
+        Map<Long, Long> map = Maps.newHashMap();
+        for (int i = 0; i < keyValues.length; i += 2) {
+            map.put(keyValues[i], keyValues[i + 1]);
+        }
+        return map;
+    }
+
     // partitionVersions: partitionId, version, partitionId, version, ...
     public static Map<Long, Long> partitionVersions(long... partitionVersions) {
-        Assert.assertEquals(0, partitionVersions.length % 2);
-        Map<Long, Long> versions = Maps.newHashMap();
-        for (int i = 0; i < partitionVersions.length; i += 2) {
-            versions.put(partitionVersions[i], partitionVersions[i + 1]);
-        }
-        return versions;
+        return longMap(partitionVersions);
+    }
+
+    // The commit seqs of the UPSERT binlogs the versions of the partitions told to BE come from, see
+    // BinlogTombstone#getPartitionCommitSeqMap.
+    // partitionCommitSeqs: partitionId, commitSeq, partitionId, commitSeq, ...
+    public static Map<Long, Long> partitionCommitSeqs(long... partitionCommitSeqs) {
+        return longMap(partitionCommitSeqs);
     }
 
     // The partitions that BinlogGcer tells BEs to recycle: tableId => (partitionId => version).
-    // BE keeps only the first version of a tablet it is told, so a partition must appear once.
+    // BE keeps only the first version of a tablet it is told, so a partition must appear once. Each of them has the
+    // commit seq of the UPSERT binlog its version comes from, and only them have.
     public static Map<Long, Map<Long, Long>> getGcPartitionVersions(BinlogTombstone tombstone) {
         Map<Long, Map<Long, Long>> gcVersions = Maps.newHashMap();
+        Set<Long> partitionIds = Sets.newHashSet();
         for (Map.Entry<Long, UpsertRecord.TableRecord> entry : tombstone.getTableVersionMap().entrySet()) {
             Map<Long, Long> versions = Maps.newHashMap();
             for (UpsertRecord.TableRecord.PartitionRecord partitionRecord : entry.getValue().getPartitionRecords()) {
                 Long previousVersion = versions.put(partitionRecord.partitionId, partitionRecord.version);
                 Assert.assertNull("partition " + partitionRecord.partitionId + " of table " + entry.getKey()
                         + " is sent more than once", previousVersion);
+                partitionIds.add(partitionRecord.partitionId);
             }
             gcVersions.put(entry.getKey(), versions);
         }
+        Assert.assertEquals(partitionIds, tombstone.getPartitionCommitSeqMap().keySet());
         return gcVersions;
     }
 }

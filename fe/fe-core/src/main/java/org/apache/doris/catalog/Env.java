@@ -6872,6 +6872,14 @@ public class Env {
                 partition.setNextVersion(visibleVersion + 1);
                 // the version no longer names the data of the partition: no state token until the next write
                 PartitionStateToken.invalidate(partition);
+                // The binlogs written before the reset carry the versions of the sequence before it, see
+                // Partition#getVersionResetCommitSeq. The master takes the largest journal id under the table lock:
+                // it is not smaller than the journal id of any earlier binlog of the table, and the binlogs written
+                // after the reset get a larger one, as the master holds the table lock until it has logged the
+                // reset. The replay takes the last journal replayed, the one before the journal of this reset, which
+                // is not smaller than the master's and still smaller than the journal ids of the later binlogs.
+                partition.setVersionResetCommitSeq(
+                        isReplay ? getReplayedJournalId() : getEditLog().getMaxJournalId());
                 result = 0;
                 if (!isReplay) {
                     SetPartitionVersionOperationLog log = new SetPartitionVersionOperationLog(

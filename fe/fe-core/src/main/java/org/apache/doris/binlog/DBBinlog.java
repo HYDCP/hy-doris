@@ -392,7 +392,7 @@ public class DBBinlog {
             if (tableVersionMap.size() > 1) {
                 LOG.warn("tableVersionMap size is greater than 1. tableVersionMap: {}", tableVersionMap);
             }
-            dbTombstone.addTableRecord(tableVersionMap);
+            dbTombstone.addTableRecord(tableVersionMap, tableTombstone.getPartitionCommitSeqMap());
         }
 
         LOG.info("After GC, dbId: {}, dbExpiredBinlog: {}, tableExpiredBinlogs: {}",
