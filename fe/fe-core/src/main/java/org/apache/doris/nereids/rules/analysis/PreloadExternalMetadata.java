@@ -104,19 +104,7 @@ public class PreloadExternalMetadata {
         // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
-        if (preloadLatestSnapshot) {
-            // Leave pre-existing snapshots (e.g. MTMV refresh) and nested planning under locks alone.
-            boolean validate = table instanceof PaimonExternalTable
-                    && statementContext.getConnectContext().getSessionVariable().isEnablePaimonSnapshotPreload()
-                    && !statementContext.hasAcquiredPlanLocks() && !statementContext.getSnapshot(table).isPresent();
-            statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
-            if (validate) {
-                statementContext.getSnapshot(table).filter(PaimonMvccSnapshot.class::isInstance)
-                        .map(PaimonMvccSnapshot.class::cast)
-                        .map(snapshot -> snapshot.validateForScan((PaimonExternalTable) table))
-                        .ifPresent(snapshot -> statementContext.setSnapshot(new MvccTableInfo(table), snapshot));
-            }
-        }
+        String validation = preloadLatestSnapshot ? preloadSnapshot(statementContext, table) : "not_latest";
         if (preloadSchema) {
             table.getBaseSchema();
         }
@@ -125,13 +113,44 @@ public class PreloadExternalMetadata {
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
-                            + "[supportsLatestSnapshot={}, preloadLatestSnapshot={}, preloadSchema={}, "
-                            + "preloadPartition={}, hasLatestRelation={}, hasNonLatestRelation={}, elapsedMs={}]",
+                            + "[supportsLatestSnapshot={}, preloadLatestSnapshot={}, paimonValidation={}, "
+                            + "preloadSchema={}, preloadPartition={}, hasLatestRelation={}, "
+                            + "hasNonLatestRelation={}, elapsedMs={}]",
                     getPreloadQueryIdentifier(statementContext), getExternalTableLogName(table), supportsLatestSnapshot,
-                    preloadLatestSnapshot, preloadSchema, preloadPartition, preloadInfo.hasLatestOnlyRelation(),
-                    preloadInfo.hasNonLatestRelation(), TimeUtils.getElapsedTimeMs(preloadStartTime));
+                    preloadLatestSnapshot, validation, preloadSchema, preloadPartition,
+                    preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
+                    TimeUtils.getElapsedTimeMs(preloadStartTime));
         }
         return preloadLatestSnapshot || preloadSchema || preloadPartition;
+    }
+
+    private String preloadSnapshot(StatementContext statementContext, ExternalTable table) {
+        // Keep pre-existing snapshots (including MTMV and multi-stage CTAS) unchanged.
+        boolean preset = table instanceof PaimonExternalTable && statementContext.getSnapshot(table).isPresent();
+        statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
+        if (!(table instanceof PaimonExternalTable)) {
+            return "not_paimon";
+        }
+        ConnectContext context = statementContext.getConnectContext();
+        if (!context.getSessionVariable().isEnablePaimonSnapshotPreload()) {
+            return "disabled";
+        }
+        if (statementContext.isPrepareStage() || !PaimonMvccSnapshot.supportsPreload(context.getCommand())) {
+            return "prepared_statement";
+        }
+        if (statementContext.hasAcquiredPlanLocks()) {
+            return "already_locked";
+        }
+        if (preset) {
+            return "preset";
+        }
+        PaimonMvccSnapshot pinned = (PaimonMvccSnapshot) statementContext.getSnapshot(table).get();
+        PaimonMvccSnapshot validated = pinned.validateForScan((PaimonExternalTable) table, context);
+        if (validated == pinned) {
+            return "unsupported_scan";
+        }
+        statementContext.setSnapshot(new MvccTableInfo(table), validated);
+        return validated.hasValidationFailure() ? "deferred_failure" : "validated";
     }
 
     private String getPreloadQueryIdentifier(StatementContext statementContext) {

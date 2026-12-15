@@ -26,12 +26,16 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
+import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -48,6 +52,7 @@ import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
+import org.apache.logging.log4j.Level;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -205,8 +210,103 @@ public class PaimonSnapshotPreloadTest {
         }
         Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
         Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
-        Mockito.when(external.getCatalog().getUseMetaCache()).thenReturn(Optional.of(false));
-        Assertions.assertSame(original, preload(variables, external).getSnapshot(external).get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testRebuiltTableWithSameMapping(boolean useMetaCache) throws Exception {
+        PaimonMvccSnapshot pinned = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable first = mockTable(pinned);
+        PaimonExternalTable rebuilt = mockTable(pinned);
+        Mockito.when(first.getCatalog().getUseMetaCache()).thenReturn(Optional.of(useMetaCache));
+        Mockito.when(rebuilt.getCatalog().getUseMetaCache()).thenReturn(Optional.of(useMetaCache));
+        io.reset();
+        StatementContext statement = preload(enabledVariables(), first);
+        Assertions.assertEquals(1, Collections.frequency(io.opened, "snapshot-1"));
+        io.reset();
+        Assertions.assertFalse(scanNode(statement, rebuilt, 0).getPaimonSplitFromAPI().isEmpty());
+        Assertions.assertFalse(io.opened.contains("EARLIEST"));
+        Assertions.assertFalse(io.opened.contains("LATEST"));
+        Assertions.assertFalse(io.opened.contains("snapshot-1"));
+
+        // The MVCC key still matches, but the remote mapping or the table incarnation has changed.
+        Mockito.when(rebuilt.getOrBuildNameMapping()).thenReturn(new NameMapping(0, "db", "t", "db", "other"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> scanNode(statement, rebuilt, 1).getPaimonSplitFromAPI());
+        Mockito.when(rebuilt.getOrBuildNameMapping()).thenReturn(NameMapping.createForTest("db", "t"));
+        Mockito.when(rebuilt.getId()).thenReturn(2L);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> scanNode(statement, rebuilt, 2).getPaimonSplitFromAPI());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MysqlCommand.class, names = {"COM_STMT_PREPARE", "COM_STMT_EXECUTE"})
+    public void testPreparedStatementAlwaysUsesNativeValidation(MysqlCommand firstCommand) throws Exception {
+        FileStoreTable table = createTable(false);
+        PaimonMvccSnapshot pinned = pinFirstSnapshot(table);
+        PaimonExternalTable external = mockTable(pinned);
+        StatementContext statement = newStatement(enabledVariables(), external);
+        ConnectContext context = statement.getConnectContext();
+        context.setCommand(firstCommand);
+        io.reset();
+        io.snapshotFailure = new UncheckedIOException(new IOException("transient read failure"));
+        new PreloadExternalMetadata().executePreload(statement);
+        Assertions.assertSame(pinned, statement.getSnapshot(external).get());
+        Assertions.assertTrue(io.opened.isEmpty());
+        statement.close();
+
+        // Each execution must read the pinned snapshot again, even after a transient failure.
+        context.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        new PreloadExternalMetadata().executePreload(statement);
+        Assertions.assertThrows(UncheckedIOException.class,
+                () -> scanNode(statement, external, 0).getPaimonSplitFromAPI());
+        Assertions.assertTrue(io.opened.contains("snapshot-1"));
+        statement.close();
+
+        io.reset();
+        io.snapshotFailure = null;
+        new PreloadExternalMetadata().executePreload(statement);
+        Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
+        Assertions.assertTrue(io.opened.contains("snapshot-1"));
+        statement.close();
+
+        write(table, GenericRow.of(2));
+        table.snapshotManager().commitEarliestHint(2L);
+        io.reset();
+        new PreloadExternalMetadata().executePreload(statement);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> scanNode(statement, external, 1).getPaimonSplitFromAPI());
+        Assertions.assertTrue(io.opened.contains("EARLIEST"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testDisabledPreloadIgnoresSavedValidation(boolean disableGeneralPreload) throws Exception {
+        PaimonMvccSnapshot pinned = pinFirstSnapshot(createTable(true));
+        PaimonExternalTable external = mockTable(pinned);
+        SessionVariable variables = enabledVariables();
+        io.snapshotFailure = new UncheckedIOException(new IOException("transient read failure"));
+        StatementContext statement = preload(variables, external);
+        io.snapshotFailure = null;
+        io.reset();
+        variables.setEnablePreloadExternalMetadata(!disableGeneralPreload);
+        variables.setEnablePaimonSnapshotPreload(disableGeneralPreload);
+        Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
+        Assertions.assertTrue(io.opened.contains("snapshot-1"));
+    }
+
+    @Test
+    public void testExecuteDoesNotConsumeSavedValidation() throws Exception {
+        FileStoreTable table = createTable(false);
+        PaimonExternalTable external = mockTable(pinFirstSnapshot(table));
+        StatementContext statement = preload(enabledVariables(), external);
+        write(table, GenericRow.of(2));
+        table.snapshotManager().commitEarliestHint(2L);
+        statement.getConnectContext().setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        io.reset();
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> scanNode(statement, external, 0).getPaimonSplitFromAPI());
+        Assertions.assertTrue(io.opened.contains("EARLIEST"));
     }
 
     @ParameterizedTest
@@ -256,12 +356,17 @@ public class PaimonSnapshotPreloadTest {
         FileStoreTable table = createTable(false);
         PaimonMvccSnapshot original = pinFirstSnapshot(table);
         PaimonExternalTable external = mockTable(original);
-        SessionVariable variables = new SessionVariable();
-        variables.setEnablePreloadExternalMetadata(true);
-        variables.setEnablePaimonSnapshotPreload(true);
+        SessionVariable variables = enabledVariables();
 
         io.snapshotFailure = new UncheckedIOException(new IOException("snapshot read failed"));
-        StatementContext failed = preload(variables, external);
+        StatementContext failed = newStatement(variables, external);
+        try (TestLogAppender appender = TestLogAppender.attach(PlanningDiagnostics.class, Level.WARN)) {
+            PlanningDiagnostics.plan(failed.getConnectContext(),
+                    () -> new PreloadExternalMetadata().executePreload(failed));
+            Assertions.assertTrue(appender.contains(Level.WARN, "validate_paimon_snapshot"));
+            Assertions.assertTrue(appender.contains(Level.WARN, "catalog.db.t"));
+            Assertions.assertTrue(appender.contains(Level.WARN, "\"status\":\"failed\""));
+        }
         RuntimeException failure = io.snapshotFailure;
         io.snapshotFailure = null;
         io.reset();
@@ -299,9 +404,7 @@ public class PaimonSnapshotPreloadTest {
     public void testPreloadPropagatesImmediateFailures(RuntimeException failure) throws Exception {
         PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
         PaimonExternalTable external = mockTable(original);
-        SessionVariable variables = new SessionVariable();
-        variables.setEnablePreloadExternalMetadata(true);
-        variables.setEnablePaimonSnapshotPreload(true);
+        SessionVariable variables = enabledVariables();
         io.snapshotFailure = failure;
         Assertions.assertSame(failure, Assertions.assertThrows(RuntimeException.class,
                 () -> preload(variables, external)));
@@ -315,7 +418,7 @@ public class PaimonSnapshotPreloadTest {
         io.interruptOnFailure = true;
         try {
             Assertions.assertSame(io.snapshotFailure, Assertions.assertThrows(UncheckedIOException.class,
-                    () -> original.validateForScan(external)));
+                    () -> original.validateForScan(external, null)));
             Assertions.assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
@@ -342,7 +445,20 @@ public class PaimonSnapshotPreloadTest {
         return node;
     }
 
+    private SessionVariable enabledVariables() {
+        SessionVariable variables = new SessionVariable();
+        variables.setEnablePreloadExternalMetadata(true);
+        variables.setEnablePaimonSnapshotPreload(true);
+        return variables;
+    }
+
     private StatementContext preload(SessionVariable variables, PaimonExternalTable external) {
+        StatementContext statement = newStatement(variables, external);
+        new PreloadExternalMetadata().executePreload(statement);
+        return statement;
+    }
+
+    private StatementContext newStatement(SessionVariable variables, PaimonExternalTable external) {
         ConnectContext context = new ConnectContext();
         context.setSessionVariable(variables);
         StatementContext statement = new StatementContext(context, null);
@@ -351,7 +467,6 @@ public class PaimonSnapshotPreloadTest {
         Mockito.when(internal.needReadLockWhenPlan()).thenReturn(true);
         statement.getTables().put(Arrays.asList("internal", "db", "t"), internal);
         statement.registerExternalTableForPreload(external, Optional.empty(), Optional.empty());
-        new PreloadExternalMetadata().executePreload(statement);
         return statement;
     }
 
@@ -367,6 +482,8 @@ public class PaimonSnapshotPreloadTest {
         Mockito.doReturn(db).when(external).getDatabase();
         Mockito.when(external.getCatalog()).thenReturn(catalog);
         Mockito.when(external.getName()).thenReturn("t");
+        Mockito.when(external.getNameWithFullQualifiers()).thenReturn("catalog.db.t");
+        Mockito.when(external.getOrBuildNameMapping()).thenReturn(NameMapping.createForTest("db", "t"));
         Mockito.when(external.supportsExternalMetadataPreload()).thenReturn(true);
         Mockito.when(external.supportsLatestSnapshotPreload()).thenReturn(true);
         Mockito.when(external.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(original);

@@ -17,8 +17,12 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.common.profile.PlanningDiagnostics;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.qe.ConnectContext;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.paimon.CoreOptions;
@@ -35,24 +39,32 @@ import java.nio.channels.ClosedByInterruptException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Supplier;
 
 public class PaimonMvccSnapshot implements MvccSnapshot {
     private final PaimonSnapshotCacheValue snapshotCacheValue;
-    // The validation is statement-local. Never put it in the shared snapshot cache.
-    private final PaimonExternalTable owner;
-    // Validation runs eagerly before locking. The supplier only returns the result or reports its failure.
-    private final Supplier<Snapshot> validationResult;
+    // A catalog refresh can rebuild the external wrapper without changing the table pinned by MVCC.
+    private final NameMapping owner;
+    private final long ownerId;
+    private final Snapshot validatedSnapshot;
+    private final RuntimeException validationFailure;
 
     public PaimonMvccSnapshot(PaimonSnapshotCacheValue snapshotCacheValue) {
-        this(snapshotCacheValue, null, null);
+        this(snapshotCacheValue, null, null, null);
     }
 
-    private PaimonMvccSnapshot(PaimonSnapshotCacheValue value, PaimonExternalTable owner,
-            Supplier<Snapshot> validationResult) {
+    private PaimonMvccSnapshot(PaimonSnapshotCacheValue value, PaimonExternalTable table,
+            Snapshot validatedSnapshot, RuntimeException validationFailure) {
         this.snapshotCacheValue = value;
-        this.owner = owner;
-        this.validationResult = validationResult;
+        this.owner = table == null ? null : table.getOrBuildNameMapping();
+        this.ownerId = table == null ? 0 : table.getId();
+        this.validatedSnapshot = validatedSnapshot;
+        this.validationFailure = validationFailure;
+    }
+
+    // Server-side prepared statements retain the StatementContext across executions. Neither a
+    // previously validated snapshot nor a deferred read failure is valid for a later execution.
+    public static boolean supportsPreload(MysqlCommand command) {
+        return command != MysqlCommand.COM_STMT_PREPARE && command != MysqlCommand.COM_STMT_EXECUTE;
     }
 
     public PaimonSnapshotCacheValue getSnapshotCacheValue() {
@@ -60,12 +72,11 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
     }
 
     /** Validate only the ordinary batch snapshot pinned by PaimonMetadataCache.loadLatestSnapshot. */
-    public PaimonMvccSnapshot validateForScan(PaimonExternalTable table) {
+    public PaimonMvccSnapshot validateForScan(PaimonExternalTable table, ConnectContext context) {
         PaimonSnapshot pinned = snapshotCacheValue.getSnapshot();
         long id = pinned.getSnapshotId();
         Table target = pinned.getTable();
-        if (validationResult != null || id == PaimonSnapshot.INVALID_SNAPSHOT_ID
-                || !table.getCatalog().getUseMetaCache().orElse(false)
+        if (owner != null || id == PaimonSnapshot.INVALID_SNAPSHOT_ID
                 || (target.getClass() != PrimaryKeyFileStoreTable.class
                         && target.getClass() != AppendOnlyFileStoreTable.class)) {
             return this;
@@ -80,18 +91,22 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
                 || target.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
             return this;
         }
+        Snapshot snapshot;
         try {
-            Snapshot snapshot = validateSnapshot(fileStore, id);
-            return new PaimonMvccSnapshot(snapshotCacheValue, table, () -> snapshot);
+            // Measure the actual read, including failures deferred for scans that may be eliminated.
+            snapshot = PlanningDiagnostics.operation(context, "validate_paimon_snapshot",
+                    table::getNameWithFullQualifiers, -1, () -> validateSnapshot(fileStore, id));
         } catch (RuntimeException e) {
             if (!canDeferValidationFailure(e)) {
                 throw e;
             }
-            // An eliminated scan never requests splits. A real scan must not retry under table locks.
-            return new PaimonMvccSnapshot(snapshotCacheValue, table, () -> {
-                throw new AnalysisException(e.getMessage(), e);
-            });
+            return new PaimonMvccSnapshot(snapshotCacheValue, table, null, e);
         }
+        return new PaimonMvccSnapshot(snapshotCacheValue, table, snapshot, null);
+    }
+
+    public boolean hasValidationFailure() {
+        return validationFailure != null;
     }
 
     private static boolean canDeferValidationFailure(RuntimeException failure) {
@@ -130,12 +145,16 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
     }
 
     public Snapshot getValidatedSnapshot(PaimonExternalTable table, Table target) {
-        if (validationResult == null) {
+        if (owner == null) {
             return null;
         }
-        if (owner != table || snapshotCacheValue.getSnapshot().getTable() != target) {
+        if (snapshotCacheValue.getSnapshot().getTable() != target || ownerId != table.getId()
+                || !owner.equals(table.getOrBuildNameMapping())) {
             throw new AnalysisException("Paimon table changed after snapshot validation: " + target.name());
         }
-        return validationResult.get();
+        if (validationFailure != null) {
+            throw new AnalysisException(validationFailure.getMessage(), validationFailure);
+        }
+        return validatedSnapshot;
     }
 }

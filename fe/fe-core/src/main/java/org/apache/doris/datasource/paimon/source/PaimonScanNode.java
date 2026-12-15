@@ -415,7 +415,11 @@ public class PaimonScanNode extends FileQueryScanNode {
                 .filter(i -> i >= 0)
                 .toArray();
         Snapshot snapshot = getScanParams() == null && getQueryTableSnapshot() == null
+                && sessionVariable.isEnablePreloadExternalMetadata() && sessionVariable.isEnablePaimonSnapshotPreload()
                 ? source.getValidatedSnapshot() : null;
+        if (snapshot != null && LOG.isDebugEnabled()) {
+            LOG.debug("Reuse validated Paimon snapshot {} for table {}", snapshot.id(), paimonTable.name());
+        }
         ReadBuilder readBuilder = snapshot == null ? paimonTable.newReadBuilder()
                 : new PaimonSnapshotScanTable(paimonTable, snapshot).newReadBuilder();
         return readBuilder.withFilter(predicates)

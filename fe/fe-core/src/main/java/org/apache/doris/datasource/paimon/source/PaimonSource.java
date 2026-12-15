@@ -25,6 +25,7 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileAttributes;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -32,7 +33,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.Table;
 
 import java.util.Optional;
-
 
 public class PaimonSource {
     private final PaimonExternalTable paimonExtTable;
@@ -54,6 +54,7 @@ public class PaimonSource {
         Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(paimonExtTable);
         this.originTable = paimonExtTable.getPaimonTable(snapshot);
         this.mvccSnapshot = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
+                .filter(ignored -> PaimonMvccSnapshot.supportsPreload(ConnectContext.get().getCommand()))
                 .map(PaimonMvccSnapshot.class::cast).orElse(null);
     }
 
