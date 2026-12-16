@@ -1731,15 +1731,21 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         // add restored partitions.
         // table should be in State RESTORE, so no other partitions can be
         // added to or removed from this table during the restore process.
+        Map<Long, String> backupTableNameById = restoredPartitions.isEmpty()
+                ? null : buildBackupTableNameByRestoredTableId();
         for (Pair<String, Partition> entry : restoredPartitions) {
             OlapTable localTbl = (OlapTable) db.getTableNullable(entry.first);
-            if (restoredOlapTables != null
-                    && (localTbl == null || findBackupTableNameOfRestoredTable(localTbl) == null)) {
-                // the partition is made for a table that was fixed when the job was prepared, which a DDL has
-                // dropped and replaced by another table under the name (DROP TABLE FORCE, then a RENAME)
-                status = new Status(ErrCode.NOT_FOUND, "table " + entry.first
-                        + " was dropped or replaced by another table while the restore job was running");
-                return;
+            if (backupTableNameById != null) {
+                String backupTableName = localTbl == null ? null : backupTableNameById.get(localTbl.getId());
+                RestoredOlapTable restored = backupTableName == null ? null : restoredOlapTables.get(backupTableName);
+                Long fixedPartId = restored == null ? null : restored.getPartitionIds().get(entry.second.getName());
+                if (fixedPartId == null || fixedPartId != entry.second.getId()) {
+                    // the partition is made for a table that was fixed when the job was prepared, which a DDL has
+                    // dropped and replaced by another table under the name (DROP TABLE FORCE, then a RENAME)
+                    status = new Status(ErrCode.NOT_FOUND, "table " + entry.first
+                            + " was dropped or replaced by another table while the restore job was running");
+                    return;
+                }
             }
             localTbl.writeLock();
             try {
@@ -3346,8 +3352,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         // by the name that the views have once restored, which is the alias if there is one
         Set<String> restoredViews = jobInfo.newBackupObjects.views.stream()
                 .map(view -> restoredTableName(view.name)).collect(Collectors.toSet());
-        Set<String> restoredOlapTableNames = jobInfo.backupOlapTableObjects.keySet().stream()
-                .map(this::restoredTableName).collect(Collectors.toSet());
+        Map<String, String> backupTableNameByRestoredName = Maps.newHashMapWithExpectedSize(
+                jobInfo.backupOlapTableObjects.size());
+        for (String backupTableName : jobInfo.backupOlapTableObjects.keySet()) {
+            backupTableNameByRestoredName.put(restoredTableName(backupTableName), backupTableName);
+        }
+        Map<Long, String> backupTableNameByRestoredId = buildBackupTableNameByRestoredTableId();
 
         try {
             for (Table table : db.getTables()) {
@@ -3356,9 +3366,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 TableType tableType = table.getType();
                 if (tableType == TableType.OLAP) {
                     // The table that this job restored is found by its id, not by its name: it is not under the name
-                    // of the table in the backup if the table is restored as an alias.
-                    String backupTableName = findBackupTableNameOfRestoredTable(table);
-                    if (backupTableName == null && restoredOlapTableNames.contains(tableName)) {
+                    // of the table in the backup if the table is restored as an alias. A job prepared by a frontend
+                    // without restoredOlapTables falls back to the restored name.
+                    String backupTableName = backupTableNameByRestoredId != null
+                            ? backupTableNameByRestoredId.get(tableId)
+                            : backupTableNameByRestoredName.get(tableName);
+                    if (backupTableName == null && backupTableNameByRestoredName.containsKey(tableName)) {
                         // The tables are released before this step, and a DDL has put another table under the name of
                         // a table that this job restored since the job fixed the tables (a follower replays the
                         // journal of that DDL before the job). That table is neither one that this job restored nor
@@ -3367,8 +3380,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 + "{}", tableName, tableId, this);
                     } else if (backupTableName != null) {
                         // drop the non restored partitions.
+                        RestoredOlapTable restored = restoredOlapTables == null
+                                ? null : restoredOlapTables.get(backupTableName);
                         dropNonRestoredPartitions(db, (OlapTable) table,
-                                jobInfo.backupOlapTableObjects.get(backupTableName));
+                                jobInfo.backupOlapTableObjects.get(backupTableName), restored);
                     } else if (isCleanTables) {
                         // otherwise drop the entire table.
                         LOG.info("drop non restored table {}, table id: {}. {}", tableName, tableId, this);
@@ -3391,17 +3406,25 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     private void dropNonRestoredPartitions(
-            Database db, OlapTable table, BackupOlapTableInfo backupTableInfo) throws DdlException {
-        if (!isCleanPartitions || !table.writeLockIfExist()) {
+            Database db, OlapTable table, BackupOlapTableInfo backupTableInfo,
+            RestoredOlapTable restored) throws DdlException {
+        // An unpartitioned table has only its single partition, which is renamed together with the table when
+        // restored as an alias (or lower-cased): it never has excess partitions to clean.
+        if (!isCleanPartitions || table.getPartitionInfo().getType() == PartitionType.UNPARTITIONED
+                || !table.writeLockIfExist()) {
             return;
         }
 
         try {
             long tableId = table.getId();
             String tableName = table.getQualifiedName();
+            Set<Long> restoredPartitionIds = restored == null
+                    ? Collections.emptySet() : Sets.newHashSet(restored.getPartitionIds().values());
             InternalCatalog catalog = env.getInternalCatalog();
-            for (String partitionName : table.getPartitionNames()) {
-                if (backupTableInfo.containsPart(partitionName)) {
+            for (Partition partition : Lists.newArrayList(table.getPartitions())) {
+                String partitionName = partition.getName();
+                if (backupTableInfo.containsPart(partitionName)
+                        || restoredPartitionIds.contains(partition.getId())) {
                     continue;
                 }
 
@@ -4991,24 +5014,19 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return tbl == null || tbl.getType() != TableType.OLAP ? null : (OlapTable) tbl;
     }
 
-    // Whether the table is the one that this job restored for the table of the backup: the one of the id that was
-    // fixed when the job was prepared, or the one of the name in a job that has no record.
-    private boolean isRestoredOlapTable(String backupTableName, Table table) {
+    // Reverse index from the fixed table id to its name in the backup, null if this job has no record.
+    private Map<Long, String> buildBackupTableNameByRestoredTableId() {
         if (restoredOlapTables == null) {
-            return table.getName().equals(restoredTableName(backupTableName));
+            return null;
         }
-        RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
-        return restored != null && restored.getTableId() == table.getId();
-    }
-
-    // The name in the backup of the table that this job restored as the table, null if it did not restore the table.
-    private String findBackupTableNameOfRestoredTable(Table table) {
+        Map<Long, String> byId = Maps.newHashMapWithExpectedSize(restoredOlapTables.size());
         for (String backupTableName : jobInfo.backupOlapTableObjects.keySet()) {
-            if (isRestoredOlapTable(backupTableName, table)) {
-                return backupTableName;
+            RestoredOlapTable restored = restoredOlapTables.get(backupTableName);
+            if (restored != null) {
+                byId.put(restored.getTableId(), backupTableName);
             }
         }
-        return null;
+        return byId;
     }
 
     // The partition that this job restored for the partition of the backup, in the table that

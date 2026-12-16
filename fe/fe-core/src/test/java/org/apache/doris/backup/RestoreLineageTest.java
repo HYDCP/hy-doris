@@ -972,8 +972,11 @@ public class RestoreLineageTest {
     // name that they have in the backup. For the tests that start where the job commits, with the table as it is.
     private static void fixRestoredOlapTable(RestoreJob restoreJob, String backupTableName, OlapTable table) {
         RestoreJob.RestoredOlapTable restored = new RestoreJob.RestoredOlapTable(table.getId());
+        BackupOlapTableInfo backupTblInfo = restoreJob.jobInfo.getOlapTableInfo(backupTableName);
         for (Partition part : table.getPartitions()) {
-            restored.getPartitionIds().put(part.getName(), part.getId());
+            if (backupTblInfo == null || backupTblInfo.containsPart(part.getName())) {
+                restored.getPartitionIds().put(part.getName(), part.getId());
+            }
         }
         Map<String, RestoreJob.RestoredOlapTable> fixed = Maps.newHashMap();
         fixed.put(backupTableName, restored);
@@ -1446,6 +1449,112 @@ public class RestoreLineageTest {
         verifyTableDropped(unrelated, 1);
         verifyTableDropped(foreign, 0);
         verifyTableDropped(tbl2, 0);
+    }
+
+    @Test
+    public void testCleanPartitionsKeepsTheSolePartitionOfAnUnpartitionedTableRestoredAsAnAlias() throws Exception {
+        // RESTORE ... ON (test_tbl AS orders_new) with clean_partitions=true, clean_tables=false:
+        // test_tbl is UNPARTITIONED; setName("orders_new") renames its sole partition to "orders_new" while
+        // backupTableInfo and rot still key the partition under the backup partition name "test_tbl".
+        OlapTable unpartTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+        Assertions.assertNotNull(unpartTbl);
+        long solePartId = CatalogMocker.TEST_SINGLE_PARTITION_ID;
+        Assertions.assertNotNull(unpartTbl.getPartition(solePartId));
+
+        BackupJobInfo unpartJobInfo = new BackupJobInfo();
+        unpartJobInfo.name = "snapshot_unpart";
+        unpartJobInfo.backupTime = BACKUP_TIME;
+        unpartJobInfo.dbId = SRC_DB_ID;
+        unpartJobInfo.dbName = "src_db";
+        unpartJobInfo.success = true;
+        BackupOlapTableInfo unpartTblInfo = new BackupOlapTableInfo();
+        unpartTblInfo.id = SRC_TBL_ID + 1;
+        unpartTblInfo.partitions.put(CatalogMocker.TEST_SINGLE_PARTITION_NAME, partInfo(SRC_P1_ID, SRC_P1_VERSION));
+        unpartJobInfo.backupOlapTableObjects.put(CatalogMocker.TEST_TBL_NAME, unpartTblInfo);
+        unpartJobInfo.setAlias(CatalogMocker.TEST_TBL_NAME, "orders_new");
+
+        RestoreJob unpartJob = newJob(unpartJobInfo, null, false);
+        Deencapsulation.setField(unpartJob, "isCleanPartitions", true);
+        Deencapsulation.setField(unpartJob, "isCleanTables", false);
+        // Record rot before setName(), matching checkAndPrepareMeta(): partition key is "test_tbl", id is solePartId.
+        fixRestoredOlapTable(unpartJob, CatalogMocker.TEST_TBL_NAME, unpartTbl);
+        db.unregisterTable(CatalogMocker.TEST_TBL_NAME);
+        unpartTbl.setName("orders_new");
+        Assertions.assertTrue(db.registerTable(unpartTbl));
+        Assertions.assertEquals("orders_new", unpartTbl.getPartition(solePartId).getName());
+
+        // Master commit must keep the sole partition and never call dropPartitionWithoutCheck on it.
+        Status st = unpartJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(unpartTbl),
+                Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertEquals(1, unpartTbl.getPartitions().size());
+        Assertions.assertNotNull(unpartTbl.getPartition(solePartId));
+        Assertions.assertEquals("orders_new", unpartTbl.getPartition(solePartId).getName());
+
+        // FINISHED replay with rot must also keep the sole partition.
+        Mockito.clearInvocations(catalog);
+        RestoreJob replayedWithRecord = persistedFinishedJobOf(unpartJob, true);
+        Deencapsulation.setField(replayedWithRecord, "isCleanPartitions", true);
+        replayedWithRecord.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(unpartTbl),
+                Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertEquals(1, unpartTbl.getPartitions().size());
+        Assertions.assertNotNull(unpartTbl.getPartition(solePartId));
+
+        // FINISHED replay of an older job without rot must also keep the sole partition.
+        Mockito.clearInvocations(catalog);
+        RestoreJob replayedWithoutRecord = persistedFinishedJobOf(unpartJob, false);
+        Deencapsulation.setField(replayedWithoutRecord, "isCleanPartitions", true);
+        replayedWithoutRecord.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(unpartTbl),
+                Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertEquals(1, unpartTbl.getPartitions().size());
+        Assertions.assertNotNull(unpartTbl.getPartition(solePartId));
+    }
+
+    @Test
+    public void testCleanPartitionsOfAliasedPartitionedTableDropsExtraAndKeepsReplacedAndRenamed() throws Exception {
+        // Backup has p1 only; tbl2 is restored as alias orders_new with clean_partitions=true.
+        // p2 is extra and must be dropped; a partition replaced under the backup name p1 (new id) must be kept.
+        backupHasP1Only();
+        restoredAsAliasWithAnUnrelatedTable();
+        RestoreJob replacingJob = newJobWithDdlAfterNormal(false, null, () -> {
+            Partition old = p1();
+            Partition fresh = new Partition(old.getId() + 1000, old.getName(), old.getBaseIndex(),
+                    old.getDistributionInfo());
+            Map<Long, Partition> idToPartition = Deencapsulation.getField(tbl2, "idToPartition");
+            Map<String, Partition> nameToPartition = Deencapsulation.getField(tbl2, "nameToPartition");
+            idToPartition.remove(old.getId());
+            nameToPartition.remove(old.getName());
+            tbl2.addPartition(fresh);
+        });
+        fixRestoredOlapTable(replacingJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(replacingJob, "isCleanPartitions", true);
+
+        Status st = replacingJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        verifyCleanedP2Of(tbl2, 1);
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(tbl2),
+                Mockito.eq(CatalogMocker.TEST_PARTITION1_NAME), Mockito.anyBoolean(), Mockito.anyBoolean());
+
+        // If the restored partition p1 was renamed after NORMAL (same id, new name), it is kept by its id in rot.
+        Mockito.clearInvocations(catalog);
+        Partition currentP1 = p1();
+        RestoreJob renamingJob = newJobWithDdlAfterNormal(false, null, () -> {
+            Map<String, Partition> nameToPartition = Deencapsulation.getField(tbl2, "nameToPartition");
+            nameToPartition.remove(currentP1.getName());
+            currentP1.setName("p1_renamed");
+            nameToPartition.put("p1_renamed", currentP1);
+        });
+        fixRestoredOlapTable(renamingJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(renamingJob, "isCleanPartitions", true);
+
+        Status st2 = renamingJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st2.ok(), st2.toString());
+        verifyCleanedP2Of(tbl2, 1);
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(tbl2),
+                Mockito.eq("p1_renamed"), Mockito.anyBoolean(), Mockito.anyBoolean());
     }
 
     @Test
