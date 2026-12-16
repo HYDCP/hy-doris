@@ -148,6 +148,11 @@ public class PreloadExternalMetadata {
         if (preset) {
             return "preset";
         }
+        // Proxy parsing can replace the connection's statement context. PaimonSource reads from
+        // that context, so it cannot reuse a validation result or deferred error stored here.
+        if (context.getStatementContext() != statementContext) {
+            return "context_mismatch";
+        }
         PaimonMvccSnapshot pinned = (PaimonMvccSnapshot) statementContext.getSnapshot(table).get();
         PaimonMvccSnapshot validated = pinned.validateForScan((PaimonExternalTable) table, context);
         if (validated == pinned) {

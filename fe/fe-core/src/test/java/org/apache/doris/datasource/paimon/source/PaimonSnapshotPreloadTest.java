@@ -64,7 +64,9 @@ import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 
 import org.apache.logging.log4j.Level;
 import org.apache.paimon.data.GenericRow;
@@ -298,6 +300,42 @@ public class PaimonSnapshotPreloadTest {
         Mockito.when(rebuilt.getId()).thenReturn(2L);
         Assertions.assertThrows(AnalysisException.class,
                 () -> scanNode(statement, rebuilt, 2).getPaimonSplitFromAPI());
+    }
+
+    @Test
+    public void testProxyScanSkipsValidationInOtherStatementContext() throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        String sql = "select p.id from catalog.db.t p left join internal.db.keys_tbl k on k.id = p.id";
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
+            ConnectContext ctx = MemoTestUtils.createConnectContext();
+            mockMixedTables(relations, ctx, external);
+            ctx.getState().setPlanWithUnKnownColumnStats(true);
+            StmtExecutor proxy = new StmtExecutor(ctx, new OriginStatement(sql, 0), true);
+            try (StatementContext plannerContext = ctx.getStatementContext()) {
+                Deencapsulation.invoke(proxy, "parseByNereids");
+                LogicalPlanAdapter query = (LogicalPlanAdapter) proxy.getParsedStmt();
+                Assertions.assertNotSame(plannerContext, ctx.getStatementContext());
+                // A candidate MV contributes its base table to the proxy planner's lock set.
+                plannerContext.getAndCacheTable(Arrays.asList("internal", "db", "keys_tbl"),
+                        StatementContext.TableFrom.MTMV);
+                io.reset();
+                io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+                Plan plan = new NereidsPlanner(plannerContext).planWithLock(
+                        query.getLogicalPlan(), PhysicalProperties.ANY, ExplainLevel.NONE);
+                Assertions.assertTrue(plan.anyMatch(PhysicalFileScan.class::isInstance));
+                assertPinnedWithoutValidation(plannerContext, external, original);
+                Assertions.assertSame(query.getStatementContext(), ctx.getStatementContext());
+                io.snapshotFailure = null;
+                assertSingleNativeScan(plannerContext, external);
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @ParameterizedTest
@@ -534,6 +572,13 @@ public class PaimonSnapshotPreloadTest {
         Mockito.verify(external, Mockito.atLeastOnce()).initSelectedPartitions(Optional.of(original));
     }
 
+    private void assertSingleNativeScan(StatementContext statement, PaimonExternalTable external) throws Exception {
+        Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
+        for (String file : Arrays.asList("EARLIEST", "LATEST", "snapshot-1")) {
+            Assertions.assertEquals(1, Collections.frequency(io.opened, file), file);
+        }
+    }
+
     private boolean canWriteFromAnotherThread(OlapTable table) throws Exception {
         return CompletableFuture.supplyAsync(() -> {
             if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
@@ -701,10 +746,7 @@ public class PaimonSnapshotPreloadTest {
                     && variables.isEnablePaimonSnapshotPreload());
             if (!eliminateScan) {
                 io.snapshotFailure = null;
-                Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
-                for (String file : Arrays.asList("EARLIEST", "LATEST", "snapshot-1")) {
-                    Assertions.assertEquals(1, Collections.frequency(io.opened, file), file);
-                }
+                assertSingleNativeScan(statement, external);
             }
         } finally {
             ConnectContext.remove();
