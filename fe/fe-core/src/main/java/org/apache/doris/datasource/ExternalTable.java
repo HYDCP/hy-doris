@@ -34,6 +34,7 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
@@ -62,6 +63,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -222,8 +224,26 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         return getType().toMysqlType();
     }
 
+    protected ExternalRowCountCache getRowCountCache() {
+        return Env.getCurrentEnv().getExtMetaCacheMgr().getRowCountCache();
+    }
+
+    /**
+     * Preload row count before internal table locks are acquired and pin it in statementContext.
+     */
+    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation) {
+        // Default no-op; subclasses can opt in to pre-lock row count loading.
+    }
+
     @Override
     public long getRowCount() {
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.getStatementContext() != null) {
+            OptionalLong preloaded = context.getStatementContext().getPreloadedRowCount(this);
+            if (preloaded.isPresent()) {
+                return preloaded.getAsLong();
+            }
+        }
         // Return -1 if makeSureInitialized throw exception.
         // For example, init hive table may throw NotSupportedException.
         try {
@@ -233,7 +253,7 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
             return TableIf.UNKNOWN_ROW_COUNT;
         }
         // All external table should get external row count from cache.
-        return Env.getCurrentEnv().getExtMetaCacheMgr().getRowCountCache().getCachedRowCount(catalog.getId(), dbId, id);
+        return getRowCountCache().getCachedRowCount(catalog.getId(), dbId, id);
     }
 
     @Override
@@ -247,7 +267,7 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         }
         // getExtMetaCacheMgr().getRowCountCache().getCachedRowCount() is an asynchronous non-blocking operation.
         // For tables that are not in the cache, it will load asynchronously and return -1.
-        return Env.getCurrentEnv().getExtMetaCacheMgr().getRowCountCache().getCachedRowCount(catalog.getId(), dbId, id);
+        return getRowCountCache().getCachedRowCount(catalog.getId(), dbId, id);
     }
 
     @Override

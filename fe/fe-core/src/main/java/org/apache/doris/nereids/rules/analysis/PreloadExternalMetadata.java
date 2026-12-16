@@ -111,17 +111,27 @@ public class PreloadExternalMetadata {
         if (preloadPartition) {
             table.initSelectedPartitions(statementContext.getSnapshot(table));
         }
+        boolean preloadRowCount = !statementContext.hasAcquiredPlanLocks()
+                && !statementContext.shouldSkipRowCountPreload()
+                && !statementContext.isPrepareStage()
+                && !statementContext.isExternalMetadataPreloadDisabledByHint()
+                && table instanceof PaimonExternalTable;
+        if (preloadRowCount) {
+            boolean sync = statementContext.isFetchHiveRowCountSync(
+                    statementContext.getConnectContext().getSessionVariable());
+            table.preloadRowCount(statementContext, sync, latestOnlyRelation);
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
                             + "[supportsLatestSnapshot={}, preloadLatestSnapshot={}, paimonValidation={}, "
-                            + "preloadSchema={}, preloadPartition={}, hasLatestRelation={}, "
-                            + "hasNonLatestRelation={}, elapsedMs={}]",
+                            + "preloadSchema={}, preloadPartition={}, preloadRowCount={}, "
+                            + "hasLatestRelation={}, hasNonLatestRelation={}, elapsedMs={}]",
                     getPreloadQueryIdentifier(statementContext), getExternalTableLogName(table), supportsLatestSnapshot,
-                    preloadLatestSnapshot, validation, preloadSchema, preloadPartition,
+                    preloadLatestSnapshot, validation, preloadSchema, preloadPartition, preloadRowCount,
                     preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
                     TimeUtils.getElapsedTimeMs(preloadStartTime));
         }
-        return preloadLatestSnapshot || preloadSchema || preloadPartition;
+        return preloadLatestSnapshot || preloadSchema || preloadPartition || preloadRowCount;
     }
 
     private String preloadSnapshot(StatementContext statementContext, ExternalTable table) {
