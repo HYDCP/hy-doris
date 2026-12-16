@@ -3029,7 +3029,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 // lock: it is not smaller than the journal id of any earlier binlog of the table, and the binlogs
                 // written after the reset get a larger one. The replay takes the last journal replayed, which is not
                 // smaller than the master's: the binlogs written after the reset and before the journal of this job
-                // are taken as written before it, which only delays recycling them.
+                // are taken as written before it: they are never deleted by mistake, their BE files are recycled
+                // with a later UPSERT binlog of the partition.
                 long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getEditLog().getMaxJournalId();
                 for (Map.Entry<Long, Long> entry : map.entrySet()) {
                     long partId = entry.getKey();

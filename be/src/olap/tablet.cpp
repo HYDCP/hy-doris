@@ -2621,6 +2621,21 @@ void Tablet::gc_binlogs(int64_t version) {
 
     const auto& tablet_uid = this->tablet_uid();
     const auto tablet_id = this->tablet_id();
+
+    // FE tells a version not larger than the visible version of the partition, so a version larger
+    // than the max version of the tablet comes either from a task FE made before a restore reset
+    // the partition to a lower version and replaced the tablet (the task only names the tablet id,
+    // so recycling up to it deletes the binlogs written after the restore, which FE still retains),
+    // or from a replica that misses the latest versions. Skip it in both cases: the binlogs are
+    // recycled when a later UPSERT binlog of the partition is recycled.
+    const int64_t max_version = this->max_version().second;
+    if (version > max_version) {
+        LOG(INFO) << fmt::format(
+                "skip gc binlog, version {} is larger than the max version {} of tablet {}",
+                version, max_version, tablet_id);
+        return;
+    }
+
     std::string begin_key = make_binlog_meta_key_prefix(tablet_uid);
     std::string end_key = make_binlog_meta_key_prefix(tablet_uid, version + 1);
     LOG(INFO) << fmt::format("gc binlog meta, tablet_id:{}, begin_key:{}, end_key:{}", tablet_id,

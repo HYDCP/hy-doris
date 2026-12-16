@@ -118,8 +118,10 @@ public class Partition extends MetaObject {
     // of the sequence before the reset, which are not the versions of the partition now, see BinlogGcer.
     // The master sets it to the largest journal id when it resets the version, the replay to the last journal
     // replayed, which is not smaller than the master's, so a binlog written just after the reset may be taken as
-    // written before it, which only delays recycling it. Only the last reset is kept, as it is after all the
-    // earlier ones. Null if the version of the partition was never reset, which is not written to the image.
+    // written before it. A skipped binlog is never deleted by mistake, but its BE files are only recycled when a
+    // later UPSERT binlog of the partition is recycled, so they stay if the partition is not written again.
+    // Only the last reset is kept, as it is after all the earlier ones. Null if the version of the partition was
+    // never reset, which is not written to the image.
     @SerializedName(value = "vrcs")
     private Long versionResetCommitSeq;
 

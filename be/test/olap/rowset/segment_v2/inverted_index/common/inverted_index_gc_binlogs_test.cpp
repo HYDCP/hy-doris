@@ -171,4 +171,57 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_test) {
     test(InvertedIndexStorageFormatPB::V2);
 }
 
+// A gc task FE made before a restore reset the partition to a lower version names a version larger
+// than any version of the tablet that replaced it. It must not recycle the binlogs of the tablet.
+TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_version_larger_than_max_version) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(30, 30));
+    tablet_meta.get()->_tablet_id = 300;
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    RowsetSharedPtr rowset;
+    const auto& res =
+            RowsetFactory::create_rowset_writer(*_engine_ref, rowset_writer_context(), false);
+    EXPECT_TRUE(res.has_value()) << res.error();
+    const auto& rowset_writer = res.value();
+    Block block = _tablet_schema->create_block();
+    auto columns = block.mutate_columns();
+    vectorized::Field key = 10;
+    vectorized::Field v1 = "v1";
+    columns[0]->insert(key);
+    columns[1]->insert(v1);
+    EXPECT_TRUE(rowset_writer->add_block(&block).ok());
+    EXPECT_TRUE(rowset_writer->flush().ok());
+    EXPECT_TRUE(rowset_writer->build(rowset).ok());
+    EXPECT_TRUE(rowset->add_to_binlog().ok());
+    EXPECT_TRUE(_tablet->add_rowset(rowset).ok());
+    EXPECT_TRUE(RowsetMetaManager::save(_data_dir->get_meta(), _tablet->tablet_uid(),
+                                        rowset->rowset_id(), rowset->rowset_meta()->get_rowset_pb(),
+                                        true)
+                        .ok());
+    _tablet->save_meta();
+
+    const int64_t version = rowset->end_version();
+    ASSERT_EQ(version, _tablet->max_version().second);
+    auto binlog_num = [&]() {
+        RowsetBinlogMetasPB metas_pb;
+        EXPECT_TRUE(_tablet->get_rowset_binlog_metas(Version(0, version), &metas_pb).ok());
+        return metas_pb.rowset_binlog_metas_size();
+    };
+    ASSERT_EQ(1, binlog_num());
+
+    // a version larger than the max version of the tablet is skipped
+    _tablet->gc_binlogs(version + 100);
+    EXPECT_EQ(1, binlog_num());
+
+    // the max version of the tablet is recycled
+    _tablet->gc_binlogs(version);
+    EXPECT_EQ(0, binlog_num());
+}
+
 } // namespace doris

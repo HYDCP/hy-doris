@@ -104,8 +104,8 @@ public class BinlogGcerTest {
         }
     }
 
-    // Case 3 of the review: the old version of A (v100) is recycled while all the versions after the reset (v6 ...
-    // v150) are retained, BE is told nothing.
+    // The writes after the reset go past the old version: the old version of A (v100) is recycled while all the
+    // versions after the reset (v6 ... v150) are retained, BE is told nothing.
     @Test
     public void testOnlyOldVersionOfPartitionRecycledWithNewVersionsRetained() {
         a.updateVisibleVersion(150);
@@ -145,7 +145,7 @@ public class BinlogGcerTest {
 
     // The boundary is the largest journal id when the partition is reset, so it is not before the commit seq of any
     // binlog written before the reset, but the first binlogs after the reset may be not after it either. They are
-    // skipped as the ones before the reset, which only delays recycling them.
+    // skipped as the ones before the reset: nothing is deleted by mistake.
     @Test
     public void testBinlogsNotAfterVersionResetCommitSeqAreSkipped() {
         a.updateVisibleVersion(7);
