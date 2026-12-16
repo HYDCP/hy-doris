@@ -921,4 +921,15 @@ public class StatementContext implements Closeable {
     public boolean shouldSkipPaimonSnapshotValidation() {
         return skipPaimonSnapshotValidation;
     }
+
+    /** Keep metadata warmup, but skip scan validation for a planning step that cannot scan Paimon. */
+    public <T> T withoutPaimonSnapshotValidation(Supplier<T> action) {
+        boolean previous = skipPaimonSnapshotValidation;
+        skipPaimonSnapshotValidation = true;
+        try {
+            return action.get();
+        } finally {
+            skipPaimonSnapshotValidation = previous;
+        }
+    }
 }

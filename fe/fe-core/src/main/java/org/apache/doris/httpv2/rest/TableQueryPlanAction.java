@@ -39,6 +39,7 @@ import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
@@ -198,12 +199,13 @@ public class TableQueryPlanAction extends RestBaseController {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST, e.getMessage());
             }
             // the parsed logical statement
-            StatementBase query = stmts.get(0);
-            if (!(query instanceof LogicalPlanAdapter)) {
+            StatementBase stmt = stmts.get(0);
+            if (!(stmt instanceof LogicalPlanAdapter)) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
                         "Select statement needed, but found [" + sql + " ]");
             }
-            LogicalPlan parsedPlan = ((LogicalPlanAdapter) query).getLogicalPlan();
+            LogicalPlanAdapter query = (LogicalPlanAdapter) stmt;
+            LogicalPlan parsedPlan = query.getLogicalPlan();
             // only process select semantic
             if (parsedPlan instanceof Command) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
@@ -254,22 +256,10 @@ public class TableQueryPlanAction extends RestBaseController {
             context.setStartTime();
             context.setSqlHash(DigestUtils.md5Hex(sql));
 
-            NereidsPlanner nereidsPlanner = new NereidsPlanner(context.getStatementContext());
-            LogicalPlan rewrittenPlan = (LogicalPlan) nereidsPlanner.planWithLock(parsedPlan,
-                    PhysicalProperties.GATHER, ExplainCommand.ExplainLevel.REWRITTEN_PLAN);
-            if (!rewrittenPlan.allMatch(planTreeNode -> planTreeNode instanceof LogicalOlapScan
-                    || planTreeNode instanceof LogicalFilter || planTreeNode instanceof LogicalProject
-                    || planTreeNode instanceof LogicalResultSink || planTreeNode instanceof LogicalEmptyRelation)) {
-                throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "only support single table filter-prune-scan, but found [ " + sql + "]");
-            }
-            NereidsPlanner planner = new NereidsPlanner(context.getStatementContext());
-            try {
-                planner.plan(query, context.getSessionVariable().toThrift());
-            } catch (Exception ex) {
-                throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "only support single table filter-prune-scan, but found [ " + sql + "]");
-            }
+            // The caller already holds the OLAP read lock. Expression subqueries can reference Paimon
+            // before the rewritten plan is checked, but this endpoint only returns an OLAP scan.
+            NereidsPlanner planner = context.getStatementContext().withoutPaimonSnapshotValidation(
+                    () -> planSingleTableQuery(context, query, sql));
 
             // acquire ScanNode to obtain pruned tablet
             // in this way, just retrieve only one scannode
@@ -333,6 +323,26 @@ public class TableQueryPlanAction extends RestBaseController {
             }
         }
 
+    }
+
+    private static NereidsPlanner planSingleTableQuery(ConnectContext context, LogicalPlanAdapter query, String sql) {
+        NereidsPlanner rewritePlanner = new NereidsPlanner(context.getStatementContext());
+        Plan rewrittenPlan = rewritePlanner.planWithLock(query.getLogicalPlan(),
+                PhysicalProperties.GATHER, ExplainCommand.ExplainLevel.REWRITTEN_PLAN);
+        if (!rewrittenPlan.allMatch(node -> node instanceof LogicalOlapScan
+                || node instanceof LogicalFilter || node instanceof LogicalProject
+                || node instanceof LogicalResultSink || node instanceof LogicalEmptyRelation)) {
+            throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
+                    "only support single table filter-prune-scan, but found [ " + sql + "]");
+        }
+        NereidsPlanner planner = new NereidsPlanner(context.getStatementContext());
+        try {
+            planner.plan(query, context.getSessionVariable().toThrift());
+        } catch (Exception ex) {
+            throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
+                    "only support single table filter-prune-scan, but found [ " + sql + "]");
+        }
+        return planner;
     }
 
     private static void addToAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt) {

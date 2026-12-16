@@ -22,10 +22,16 @@ import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.DorisHttpException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.profile.PlanningDiagnostics;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
@@ -34,6 +40,7 @@ import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
+import org.apache.doris.httpv2.rest.TableQueryPlanAction;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mysql.MysqlCommand;
@@ -45,6 +52,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
@@ -87,6 +95,7 @@ import java.net.SocketTimeoutException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -324,17 +333,12 @@ public class PaimonSnapshotPreloadTest {
         ConnectContext previous = ConnectContext.get();
         try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
             ConnectContext child = MTMVPlanUtil.createBasicMvContext(null);
-            mockMvTables(relations, child, external);
+            mockMixedTables(relations, child, external);
             io.reset();
             // A query holds the outer locks on a cache miss. After refresh, the cache planner locks tables itself.
             Assertions.assertNotNull(MTMVCache.from(MIXED_QUERY, child, true, needLock, previous));
             StatementContext statement = child.getStatementContext();
-            Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
-            Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
-            Assertions.assertEquals(1, statement.getExternalMetadataPreloadResult().get().getPreloadedTableCount());
-            Assertions.assertSame(original, statement.getSnapshot(external).get());
-            Mockito.verify(external, Mockito.atLeastOnce()).getBaseSchema();
-            Mockito.verify(external, Mockito.atLeastOnce()).initSelectedPartitions(Optional.of(original));
+            assertPinnedWithoutValidation(statement, external, original);
         } finally {
             ConnectContext.remove();
             if (previous != null) {
@@ -351,7 +355,7 @@ public class PaimonSnapshotPreloadTest {
         ConnectContext previous = ConnectContext.get();
         try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
             ConnectContext ctx = MTMVPlanUtil.createBasicMvContext(null);
-            OlapTable internal = mockMvTables(relations, ctx, external);
+            OlapTable internal = mockMixedTables(relations, ctx, external);
             io.reset();
             io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
             if (checkColumnTypes) {
@@ -389,6 +393,95 @@ public class PaimonSnapshotPreloadTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testHttpQueryPlanRejectsSubqueryWithoutSnapshotValidation(boolean enabled) throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
+            ConnectContext ctx = MemoTestUtils.createConnectContext();
+            OlapTable internal = mockMixedTables(relations, ctx, external);
+            ctx.getSessionVariable().setEnablePaimonSnapshotPreload(enabled);
+            // Keep the OLAP scan in the rewritten plan so the endpoint rejects the subquery.
+            Deencapsulation.setField(internal, "partitionInfo", new SinglePartitionInfo());
+            MaterializedIndex index = new MaterializedIndex(internal.getBaseIndexId(),
+                    MaterializedIndex.IndexState.NORMAL);
+            Partition partition = new Partition(7L, internal.getName(), index, internal.getDefaultDistributionInfo());
+            partition.updateVisibleVersion(2);
+            internal.addPartition(partition);
+            String sql = "select id from internal.db.keys_tbl where id > 0 and id in (select id from catalog.db.t)";
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+            // query_plan holds this lock independently of the StatementContext created by parseSQL.
+            internal.readLock();
+            try {
+                DorisHttpException error = Assertions.assertThrows(DorisHttpException.class,
+                        () -> Deencapsulation.invoke(new TableQueryPlanAction(), "handleQuery",
+                                ctx, "db", "keys_tbl", sql, new HashMap<>()));
+                Assertions.assertEquals(400, error.getCode().code());
+                Assertions.assertTrue(error.getMessage().contains("only support single table filter-prune-scan"));
+                Assertions.assertFalse(canWriteFromAnotherThread(internal));
+            } finally {
+                internal.readUnlock();
+            }
+            Assertions.assertTrue(canWriteFromAnotherThread(internal));
+            Assertions.assertFalse(ctx.getStatementContext().shouldSkipPaimonSnapshotValidation());
+            assertPinnedWithoutValidation(ctx.getStatementContext(), external, original);
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDeferredMvCreationSkipsScanValidation(boolean alreadySkipping) throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        ConnectContext previous = ConnectContext.get();
+        String ddl = "create materialized view internal.db.mv_test build deferred refresh complete on manual "
+                + "distributed by random buckets 1 properties ('replication_num' = '1') as " + MIXED_QUERY;
+        try (StatementContext statement = MemoTestUtils.createStatementContext(ddl)) {
+            ConnectContext ctx = statement.getConnectContext();
+            ctx.getSessionVariable().setEnablePreloadExternalMetadata(true);
+            ctx.getSessionVariable().setEnablePaimonSnapshotPreload(true);
+            statement.setSkipPaimonSnapshotValidation(alreadySkipping);
+            OlapTable internal = Mockito.spy(PlanConstructor.newOlapTable(1L, "keys_tbl", 0));
+            internal.setQualifiedDbName("db");
+            Mockito.doReturn(new Database(21L, "db")).when(internal).getDatabase();
+            Mockito.when(external.supportInternalPartitionPruned()).thenReturn(true);
+            statement.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), internal);
+            statement.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            CreateMTMVInfo info = Deencapsulation.getField(MemoTestUtils.parse(ddl), "createMTMVInfo");
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+            info.analyze(ctx);
+            Assertions.assertEquals(2, info.translateToLegacyStmt().getRelation().getBaseTables().size());
+            Assertions.assertEquals(alreadySkipping, statement.shouldSkipPaimonSnapshotValidation());
+            assertPinnedWithoutValidation(statement, external, original);
+            Assertions.assertSame(io.snapshotFailure, Assertions.assertThrows(UncheckedIOException.class,
+                    () -> preload(ctx.getSessionVariable(), external)));
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    private void assertPinnedWithoutValidation(StatementContext statement, PaimonExternalTable external,
+            PaimonMvccSnapshot original) {
+        Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
+        Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
+        Assertions.assertEquals(1, statement.getExternalMetadataPreloadResult().get().getPreloadedTableCount());
+        Assertions.assertSame(original, statement.getSnapshot(external).get());
+        Mockito.verify(external, Mockito.atLeastOnce()).getBaseSchema();
+        Mockito.verify(external, Mockito.atLeastOnce()).initSelectedPartitions(Optional.of(original));
+    }
+
     private boolean canWriteFromAnotherThread(OlapTable table) throws Exception {
         return CompletableFuture.supplyAsync(() -> {
             if (!table.tryWriteLock(0, TimeUnit.MILLISECONDS)) {
@@ -399,7 +492,7 @@ public class PaimonSnapshotPreloadTest {
         }).get(10, TimeUnit.SECONDS);
     }
 
-    private OlapTable mockMvTables(MockedStatic<RelationUtil> relations, ConnectContext ctx,
+    private OlapTable mockMixedTables(MockedStatic<RelationUtil> relations, ConnectContext ctx,
             PaimonExternalTable external) {
         Mockito.when(external.supportInternalPartitionPruned()).thenReturn(true);
         OlapTable internal = PlanConstructor.newOlapTable(1L, "keys_tbl", 0);
