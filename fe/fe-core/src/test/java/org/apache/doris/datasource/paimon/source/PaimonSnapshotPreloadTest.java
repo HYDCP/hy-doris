@@ -85,6 +85,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -105,6 +106,10 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
@@ -123,10 +128,23 @@ public class PaimonSnapshotPreloadTest {
         private final List<String> checked = new CopyOnWriteArrayList<>();
         private RuntimeException snapshotFailure;
         private boolean interruptOnFailure;
+        private transient CountDownLatch readersReady;
+        private transient CountDownLatch commitFinished;
 
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
             opened.add(path.getName());
+            if (readersReady != null && path.getName().startsWith("manifest-")) {
+                readersReady.countDown();
+                try {
+                    if (!commitFinished.await(30, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting for the concurrent Paimon commit");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
             if (snapshotFailure != null && path.getName().equals("snapshot-1")) {
                 if (interruptOnFailure) {
                     Thread.currentThread().interrupt();
@@ -208,12 +226,10 @@ public class PaimonSnapshotPreloadTest {
         Assertions.assertEquals(1L, validated.getValidatedSnapshot(external).id());
         Assertions.assertNull(original.getValidatedSnapshot(external));
 
-        write(table, GenericRow.of(2));
         io.reset();
-        for (int i = 0; i < 2; i++) {
-            PaimonScanNode node = scanNode(statement, external, i);
-            Assertions.assertEquals(expected, node.getPaimonSplitFromAPI());
-        }
+        assertScansOverlapCommit(statement, external, expected);
+        // A new scan started after the commit must still use the same pinned snapshot.
+        Assertions.assertEquals(expected, scanNode(statement, external, 2).getPaimonSplitFromAPI());
         Assertions.assertFalse(io.opened.contains("EARLIEST"));
         Assertions.assertFalse(io.opened.contains("LATEST"));
         Assertions.assertFalse(io.opened.contains("snapshot-1"));
@@ -230,6 +246,31 @@ public class PaimonSnapshotPreloadTest {
         }
         Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
         Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
+    }
+
+    private void assertScansOverlapCommit(StatementContext statement, PaimonExternalTable external,
+            List<Split> expected) throws Exception {
+        // The writer must not use the readers' barrier or contribute to their file counters.
+        FileStoreTable writer = FileStoreTableFactory.create(new LocalFileIO(), new Path(directory.toString()));
+        PaimonScanNode first = scanNode(statement, external, 0);
+        PaimonScanNode second = scanNode(statement, external, 1);
+        io.readersReady = new CountDownLatch(2);
+        io.commitFinished = new CountDownLatch(1);
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<Split>> firstSplits = readers.submit(first::getPaimonSplitFromAPI);
+            Future<List<Split>> secondSplits = readers.submit(second::getPaimonSplitFromAPI);
+            Assertions.assertTrue(io.readersReady.await(15, TimeUnit.SECONDS), "Both scans must reach the manifest");
+            write(writer, GenericRow.of(2));
+            Assertions.assertEquals(2L, writer.snapshotManager().latestSnapshotId());
+            io.commitFinished.countDown();
+            Assertions.assertEquals(expected, firstSplits.get(15, TimeUnit.SECONDS));
+            Assertions.assertEquals(expected, secondSplits.get(15, TimeUnit.SECONDS));
+        } finally {
+            io.commitFinished.countDown();
+            readers.shutdownNow();
+            Assertions.assertTrue(readers.awaitTermination(15, TimeUnit.SECONDS));
+        }
     }
 
     @ParameterizedTest
@@ -575,19 +616,30 @@ public class PaimonSnapshotPreloadTest {
         }
     }
 
-    private static Stream<String> queriesDisablingDistribution() {
-        String hint = "/*+ SET_VAR(enable_nereids_distribute_planner=false) */ ";
+    private static String mixedQuery(String setting) {
+        return setting.isEmpty() ? MIXED_QUERY
+                : MIXED_QUERY.replace("select ", "select /*+ SET_VAR(" + setting + ") */ ");
+    }
+
+    private static Stream<String> mixedQueriesWithHint(String setting) {
+        String hint = "/*+ SET_VAR(" + setting + ") */ ";
         return Stream.of(
-                MIXED_QUERY.replace("select ", "select " + hint),
+                mixedQuery(setting),
                 "select id from internal.db.keys_tbl where id in (select " + hint + "id from catalog.db.t)",
                 "select id from internal.db.keys_tbl where id > (select " + hint + "max(id) from catalog.db.t)",
                 "with tmp as (select " + hint + "id from catalog.db.t) "
                         + "select k.id from internal.db.keys_tbl k join tmp p on k.id = p.id");
     }
 
+    private static Stream<Arguments> queriesDisablingDistribution() {
+        return Stream.of("enable_nereids_distribute_planner=false", "experimental_enable_nereids_distribute_planner=0")
+                .flatMap(setting -> mixedQueriesWithHint(setting).flatMap(sql -> Stream.of(
+                        Arguments.of(sql, ExplainLevel.ALL_PLAN), Arguments.of(sql, ExplainLevel.DISTRIBUTED_PLAN))));
+    }
+
     @ParameterizedTest
     @MethodSource("queriesDisablingDistribution")
-    public void testExplainDisablesDistributionDuringAnalysis(String sql) throws Exception {
+    public void testExplainDisablesDistributionDuringAnalysis(String sql, ExplainLevel level) throws Exception {
         PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
         PaimonExternalTable external = mockTableForPlanner(original);
         ConnectContext previous = ConnectContext.get();
@@ -597,7 +649,7 @@ public class PaimonSnapshotPreloadTest {
             mockMixedTables(relations, ctx, external);
             ctx.getSessionVariable().setEnableNereidsDistributePlanner(true);
             LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(sql), statement);
-            query.setIsExplain(new ExplainOptions(ExplainLevel.ALL_PLAN, false));
+            query.setIsExplain(new ExplainOptions(level, false));
             statement.setParsedStatement(query);
             Assertions.assertTrue(SessionVariable.canUseNereidsDistributePlanner());
             io.reset();
@@ -613,18 +665,69 @@ public class PaimonSnapshotPreloadTest {
         }
     }
 
+    private static Stream<Arguments> queriesDisablingPreload() {
+        return Stream.of("enable_paimon_snapshot_preload=false", "experimental_enable_paimon_snapshot_preload=0",
+                        "ENABLE_PRELOAD_EXTERNAL_METADATA='OFF'", "experimental_enable_preload_external_metadata=false")
+                .flatMap(setting -> Stream.concat(
+                        mixedQueriesWithHint(setting).map(sql -> Arguments.of(sql, false)),
+                        Stream.of(Arguments.of(mixedQuery(setting) + " where false", true))));
+    }
+
     @ParameterizedTest
-    @EnumSource(value = ExplainLevel.class, names = {"ALL_PLAN", "NONE"})
-    public void testPlanWithoutFragmentCallback(ExplainLevel level) throws Exception {
+    @MethodSource("queriesDisablingPreload")
+    public void testPreloadOptOutBeforeAnalysis(String sql, boolean eliminateScan) throws Exception {
         PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
         PaimonExternalTable external = mockTableForPlanner(original);
         ConnectContext previous = ConnectContext.get();
         try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
-                StatementContext statement = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+                StatementContext statement = MemoTestUtils.createStatementContext(sql)) {
+            ConnectContext ctx = statement.getConnectContext();
+            mockMixedTables(relations, ctx, external);
+            SessionVariable variables = ctx.getSessionVariable();
+            variables.setEnableNereidsDistributePlanner(false);
+            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(sql), statement);
+            statement.setParsedStatement(query);
+            NereidsPlanner planner = new NereidsPlanner(statement);
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+            if (eliminateScan) {
+                planner.plan(query, variables.toThrift());
+                Assertions.assertTrue(planner.getScanNodes().isEmpty());
+            } else {
+                planner.planWithLock(query.getLogicalPlan(), PhysicalProperties.ANY, ExplainLevel.NONE);
+            }
+            assertPinnedWithoutValidation(statement, external, original);
+            Assertions.assertFalse(variables.isEnablePreloadExternalMetadata()
+                    && variables.isEnablePaimonSnapshotPreload());
+            if (!eliminateScan) {
+                io.snapshotFailure = null;
+                Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
+                for (String file : Arrays.asList("EARLIEST", "LATEST", "snapshot-1")) {
+                    Assertions.assertEquals(1, Collections.frequency(io.opened, file), file);
+                }
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ALL_PLAN, ''", "NONE, ''", "NONE, experimental_enable_paimon_snapshot_preload=true",
+            "NONE, enable_preload_external_metadata=1", "NONE, query_timeout=80"})
+    public void testPlanWithoutFragmentCallback(ExplainLevel level, String setting) throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        String sql = mixedQuery(setting);
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext statement = MemoTestUtils.createStatementContext(sql)) {
             ConnectContext ctx = statement.getConnectContext();
             mockMixedTables(relations, ctx, external);
             ctx.getSessionVariable().setEnableNereidsDistributePlanner(true);
-            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(MIXED_QUERY), statement);
+            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(sql), statement);
             statement.setParsedStatement(query);
             Assertions.assertTrue(SessionVariable.canUseNereidsDistributePlanner());
             io.reset();

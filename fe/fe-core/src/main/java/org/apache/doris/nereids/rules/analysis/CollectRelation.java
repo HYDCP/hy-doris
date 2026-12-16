@@ -48,7 +48,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.RelationUtil;
-import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -120,9 +119,8 @@ public class CollectRelation implements AnalysisRuleFactory {
         // The collector also visits CTEs and expression subqueries that are not ordinary plan children.
         if (ctx.root instanceof LogicalSelectHint) {
             for (SelectHint hint : ((LogicalSelectHint<?>) ctx.root).getHints().values()) {
-                if (hint instanceof SelectHintSetVar && ((SelectHintSetVar) hint).getParameters().keySet().stream()
-                        .anyMatch(SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER::equalsIgnoreCase)) {
-                    ctx.statementContext.markDistributePlannerHint();
+                if (hint instanceof SelectHintSetVar) {
+                    ((SelectHintSetVar) hint).getParameters().forEach(ctx.statementContext::collectPreloadHint);
                 }
             }
         }

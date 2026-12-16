@@ -132,7 +132,8 @@ public class PreloadExternalMetadata {
             return "not_paimon";
         }
         ConnectContext context = statementContext.getConnectContext();
-        if (!context.getSessionVariable().isEnablePaimonSnapshotPreload()) {
+        if (!context.getSessionVariable().isEnablePaimonSnapshotPreload()
+                || statementContext.isPaimonSnapshotPreloadDisabledByHint()) {
             return "disabled";
         }
         if (statementContext.isPrepareStage() || !PaimonMvccSnapshot.supportsPreload(context.getCommand())) {
