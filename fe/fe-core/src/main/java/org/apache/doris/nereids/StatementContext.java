@@ -57,6 +57,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.Statistics;
 
@@ -166,6 +167,8 @@ public class StatementContext implements Closeable {
 
     private final List<Hint> hints = new ArrayList<>();
     private boolean hintForcePreAggOn = false;
+    private boolean hasDistributePlannerHint;
+    private boolean paimonSnapshotPreloadDisabledByHint;
 
     // the columns in Plan.getExpressions(), such as columns in join condition or filter condition, group by expression
     private final Set<SlotReference> keySlots = Sets.newHashSet();
@@ -242,6 +245,7 @@ public class StatementContext implements Closeable {
     private final Map<BaseTableInfo, Collection<Partition>> mvCanRewritePartitionsMap = new HashMap<>();
 
     private boolean prepareStage = false;
+    private boolean skipPaimonSnapshotValidation = false;
 
     public StatementContext() {
         this(ConnectContext.get(), null, 0);
@@ -277,6 +281,30 @@ public class StatementContext implements Closeable {
 
     public void setNeedLockTables(boolean needLockTables) {
         this.needLockTables = needLockTables;
+    }
+
+    /** Observe SET_VAR before preload. Analysis still applies the hints and reports invalid values. */
+    public void collectPreloadHint(String key, Optional<String> value) {
+        VariableMgr.VarContext variable = VariableMgr.getVarContext(key);
+        if (variable == null || !value.isPresent()) {
+            return;
+        }
+        String name = variable.getName();
+        if (SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER.equals(name)) {
+            hasDistributePlannerHint = true;
+        } else if (SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equals(name)
+                || SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD.equals(name)) {
+            // A disabling hint in any query block is enough to leave validation to the native scan.
+            paimonSnapshotPreloadDisabledByHint |= VariableMgr.isFalseValue(value.get());
+        }
+    }
+
+    public boolean isPaimonSnapshotPreloadDisabledByHint() {
+        return paimonSnapshotPreloadDisabledByHint;
+    }
+
+    public boolean hasDistributePlannerHint() {
+        return hasDistributePlannerHint;
     }
 
     public void setHintForcePreAggOn(boolean preAggOn) {
@@ -775,6 +803,10 @@ public class StatementContext implements Closeable {
         return externalTablePreloadInfos.size();
     }
 
+    public boolean hasAcquiredPlanLocks() {
+        return !plannerResources.isEmpty();
+    }
+
     public boolean hasAnyPlanReadLockTable() {
         return containsPlanReadLockTable(tables.values())
                 || containsPlanReadLockTable(mtmvRelatedTables.values())
@@ -884,5 +916,20 @@ public class StatementContext implements Closeable {
 
     public boolean isPrepareStage() {
         return prepareStage;
+    }
+
+    public boolean shouldSkipPaimonSnapshotValidation() {
+        return skipPaimonSnapshotValidation;
+    }
+
+    /** Keep metadata warmup, but skip scan validation for a planning step that cannot scan Paimon. */
+    public <T> T withoutPaimonSnapshotValidation(Supplier<T> action) {
+        boolean previous = skipPaimonSnapshotValidation;
+        skipPaimonSnapshotValidation = true;
+        try {
+            return action.get();
+        } finally {
+            skipPaimonSnapshotValidation = previous;
+        }
     }
 }

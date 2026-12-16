@@ -50,6 +50,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
@@ -411,7 +412,14 @@ public class PaimonScanNode extends FileQueryScanNode {
                         .indexOf(slot.getColumn().getName()))
                 .filter(i -> i >= 0)
                 .toArray();
-        ReadBuilder readBuilder = paimonTable.newReadBuilder();
+        Snapshot snapshot = getScanParams() == null && getQueryTableSnapshot() == null
+                && sessionVariable.isEnablePreloadExternalMetadata() && sessionVariable.isEnablePaimonSnapshotPreload()
+                ? source.getValidatedSnapshot() : null;
+        if (snapshot != null && LOG.isDebugEnabled()) {
+            LOG.debug("Reuse validated Paimon snapshot {} for table {}", snapshot.id(), paimonTable.name());
+        }
+        ReadBuilder readBuilder = snapshot == null ? paimonTable.newReadBuilder()
+                : new PaimonSnapshotScanTable(paimonTable, snapshot).newReadBuilder();
         return readBuilder.withFilter(predicates)
                 .withProjection(projected)
                 .newScan().plan().splits();
