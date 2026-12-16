@@ -252,9 +252,7 @@ public class CreateMTMVInfo {
             try {
                 // must disable constant folding by be, because be constant folding may return wrong type
                 ctx.getSessionVariable().setVarOnce(SessionVariable.ENABLE_FOLD_CONSTANT_BY_BE, "false");
-                // Only derive the MV definition here. The refresh task plans its own scan.
-                plan = statementContext.withoutPaimonSnapshotValidation(
-                        () -> planner.planWithLock(logicalSink, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN));
+                plan = planner.planWithLock(logicalSink, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
             } finally {
                 // after operate, roll back the disable rules
                 ctx.getSessionVariable().setDisableNereidsRules(String.join(",", tempDisableRules));

@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.paimon.source;
 
+import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.analysis.TableRef;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
@@ -40,6 +41,7 @@ import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
+import org.apache.doris.httpv2.rest.StmtExecutionAction;
 import org.apache.doris.httpv2.rest.TableQueryPlanAction;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVPlanUtil;
@@ -48,6 +50,7 @@ import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -82,6 +85,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -448,7 +452,6 @@ public class PaimonSnapshotPreloadTest {
             ConnectContext ctx = statement.getConnectContext();
             ctx.getSessionVariable().setEnablePreloadExternalMetadata(true);
             ctx.getSessionVariable().setEnablePaimonSnapshotPreload(true);
-            statement.setSkipPaimonSnapshotValidation(alreadySkipping);
             OlapTable internal = Mockito.spy(PlanConstructor.newOlapTable(1L, "keys_tbl", 0));
             internal.setQualifiedDbName("db");
             Mockito.doReturn(new Database(21L, "db")).when(internal).getDatabase();
@@ -458,9 +461,17 @@ public class PaimonSnapshotPreloadTest {
             CreateMTMVInfo info = Deencapsulation.getField(MemoTestUtils.parse(ddl), "createMTMVInfo");
             io.reset();
             io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
-            info.analyze(ctx);
+            if (alreadySkipping) {
+                statement.withoutPaimonSnapshotValidation(() -> {
+                    Assertions.assertDoesNotThrow(() -> info.analyze(ctx));
+                    Assertions.assertTrue(statement.shouldSkipPaimonSnapshotValidation());
+                    return null;
+                });
+            } else {
+                info.analyze(ctx);
+            }
             Assertions.assertEquals(2, info.translateToLegacyStmt().getRelation().getBaseTables().size());
-            Assertions.assertEquals(alreadySkipping, statement.shouldSkipPaimonSnapshotValidation());
+            Assertions.assertFalse(statement.shouldSkipPaimonSnapshotValidation());
             assertPinnedWithoutValidation(statement, external, original);
             Assertions.assertSame(io.snapshotFailure, Assertions.assertThrows(UncheckedIOException.class,
                     () -> preload(ctx.getSessionVariable(), external)));
@@ -509,6 +520,161 @@ public class PaimonSnapshotPreloadTest {
     }
 
     @ParameterizedTest
+    @CsvSource({
+            "PARSED_PLAN, true, false",
+            "ANALYZED_PLAN, true, false",
+            "REWRITTEN_PLAN, true, false",
+            "OPTIMIZED_PLAN, true, false",
+            "SHAPE_PLAN, true, false",
+            "MEMO_PLAN, true, false",
+            "ALL_PLAN, false, false",
+            "DISTRIBUTED_PLAN, false, false",
+            "ALL_PLAN, true, true",
+            "DISTRIBUTED_PLAN, true, true",
+            "NORMAL, false, true",
+            "VERBOSE, false, true",
+            "TREE, false, true",
+            "GRAPH, false, true"
+    })
+    public void testExplainSnapshotValidation(ExplainLevel level, boolean distribute, boolean expectValidation)
+            throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext statement = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+            ConnectContext ctx = statement.getConnectContext();
+            mockMixedTables(relations, ctx, external);
+            SessionVariable variables = ctx.getSessionVariable();
+            variables.setEnableNereidsDistributePlanner(distribute);
+            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(MIXED_QUERY), statement);
+            query.setIsExplain(new ExplainOptions(level, false));
+            statement.setParsedStatement(query);
+            NereidsPlanner planner = new NereidsPlanner(statement);
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("snapshot read timeout"));
+            if (expectValidation) {
+                Assertions.assertSame(io.snapshotFailure, Assertions.assertThrows(UncheckedIOException.class,
+                        () -> planner.plan(query, variables.toThrift())));
+            } else {
+                planner.plan(query, variables.toThrift());
+                if (level == ExplainLevel.PARSED_PLAN) {
+                    Assertions.assertFalse(statement.getExternalMetadataPreloadResult().isPresent());
+                    Assertions.assertTrue(io.opened.isEmpty());
+                } else {
+                    assertPinnedWithoutValidation(statement, external, original);
+                }
+                Assertions.assertTrue(planner.getScanNodes().isEmpty());
+            }
+            Assertions.assertFalse(statement.shouldSkipPaimonSnapshotValidation());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    private static Stream<String> queriesDisablingDistribution() {
+        String hint = "/*+ SET_VAR(enable_nereids_distribute_planner=false) */ ";
+        return Stream.of(
+                MIXED_QUERY.replace("select ", "select " + hint),
+                "select id from internal.db.keys_tbl where id in (select " + hint + "id from catalog.db.t)",
+                "select id from internal.db.keys_tbl where id > (select " + hint + "max(id) from catalog.db.t)",
+                "with tmp as (select " + hint + "id from catalog.db.t) "
+                        + "select k.id from internal.db.keys_tbl k join tmp p on k.id = p.id");
+    }
+
+    @ParameterizedTest
+    @MethodSource("queriesDisablingDistribution")
+    public void testExplainDisablesDistributionDuringAnalysis(String sql) throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext statement = MemoTestUtils.createStatementContext(sql)) {
+            ConnectContext ctx = statement.getConnectContext();
+            mockMixedTables(relations, ctx, external);
+            ctx.getSessionVariable().setEnableNereidsDistributePlanner(true);
+            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(sql), statement);
+            query.setIsExplain(new ExplainOptions(ExplainLevel.ALL_PLAN, false));
+            statement.setParsedStatement(query);
+            Assertions.assertTrue(SessionVariable.canUseNereidsDistributePlanner());
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+            new NereidsPlanner(statement).plan(query, ctx.getSessionVariable().toThrift());
+            Assertions.assertFalse(SessionVariable.canUseNereidsDistributePlanner());
+            assertPinnedWithoutValidation(statement, external, original);
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ExplainLevel.class, names = {"ALL_PLAN", "NONE"})
+    public void testPlanWithoutFragmentCallback(ExplainLevel level) throws Exception {
+        PaimonMvccSnapshot original = pinFirstSnapshot(createTable(false));
+        PaimonExternalTable external = mockTableForPlanner(original);
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext statement = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+            ConnectContext ctx = statement.getConnectContext();
+            mockMixedTables(relations, ctx, external);
+            ctx.getSessionVariable().setEnableNereidsDistributePlanner(true);
+            LogicalPlanAdapter query = new LogicalPlanAdapter(MemoTestUtils.parse(MIXED_QUERY), statement);
+            statement.setParsedStatement(query);
+            Assertions.assertTrue(SessionVariable.canUseNereidsDistributePlanner());
+            io.reset();
+            new NereidsPlanner(statement).planWithLock(query.getLogicalPlan(), PhysicalProperties.ANY, level);
+            if (level == ExplainLevel.ALL_PLAN) {
+                assertPinnedWithoutValidation(statement, external, original);
+            } else {
+                // A mixed CTAS plans the SELECT first and reuses the result for its INSERT scan.
+                Assertions.assertEquals(1, Collections.frequency(io.opened, "snapshot-1"));
+                io.reset();
+                Assertions.assertFalse(scanNode(statement, external, 0).getPaimonSplitFromAPI().isEmpty());
+                Assertions.assertFalse(io.opened.contains("EARLIEST"));
+                Assertions.assertFalse(io.opened.contains("LATEST"));
+                Assertions.assertFalse(io.opened.contains("snapshot-1"));
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testHttpQuerySchemaSkipsScanValidation(boolean enabled) throws Exception {
+        PaimonExternalTable external = mockTableForPlanner(pinFirstSnapshot(createTable(false)));
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext statement = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+            ConnectContext ctx = statement.getConnectContext();
+            mockMixedTables(relations, ctx, external);
+            ctx.getSessionVariable().setEnablePaimonSnapshotPreload(enabled);
+            io.reset();
+            io.snapshotFailure = new UncheckedIOException(new SocketTimeoutException("unexpected snapshot read"));
+            String ddl = Deencapsulation.invoke(new StmtExecutionAction(), "getSchema", MIXED_QUERY);
+            Assertions.assertTrue(ddl.contains("CREATE TABLE `keys_tbl`"));
+            Assertions.assertTrue(ddl.contains("CREATE TABLE `t`"));
+            Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
+            Assertions.assertTrue(io.checked.isEmpty(), io.checked.toString());
+            Assertions.assertSame(statement, ctx.getStatementContext());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
     @EnumSource(value = ExplainLevel.class, names = {"ANALYZED_PLAN", "NONE"})
     public void testExpiredSnapshotWithoutSplits(ExplainLevel level) throws Exception {
         FileStoreTable table = createTable(false);
@@ -530,10 +696,12 @@ public class PaimonSnapshotPreloadTest {
             io.reset();
             Plan plan = new NereidsPlanner(statement).planWithLock(
                     MemoTestUtils.parse(sql), PhysicalProperties.ANY, level);
-            Assertions.assertTrue(io.opened.contains("EARLIEST"));
             if (level == ExplainLevel.ANALYZED_PLAN) {
+                Assertions.assertTrue(io.opened.isEmpty(), io.opened.toString());
                 Assertions.assertTrue(plan.anyMatch(LogicalFileScan.class::isInstance));
             } else {
+                // An ordinary query can eliminate the scan only after preloading.
+                Assertions.assertTrue(io.opened.contains("EARLIEST"));
                 Assertions.assertTrue(plan.anyMatch(PhysicalEmptyRelation.class::isInstance));
                 Assertions.assertFalse(plan.anyMatch(PhysicalFileScan.class::isInstance));
             }

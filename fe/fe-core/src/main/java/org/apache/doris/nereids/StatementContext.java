@@ -167,6 +167,7 @@ public class StatementContext implements Closeable {
 
     private final List<Hint> hints = new ArrayList<>();
     private boolean hintForcePreAggOn = false;
+    private boolean hasDistributePlannerHint;
 
     // the columns in Plan.getExpressions(), such as columns in join condition or filter condition, group by expression
     private final Set<SlotReference> keySlots = Sets.newHashSet();
@@ -279,6 +280,14 @@ public class StatementContext implements Closeable {
 
     public void setNeedLockTables(boolean needLockTables) {
         this.needLockTables = needLockTables;
+    }
+
+    public void markDistributePlannerHint() {
+        hasDistributePlannerHint = true;
+    }
+
+    public boolean hasDistributePlannerHint() {
+        return hasDistributePlannerHint;
     }
 
     public void setHintForcePreAggOn(boolean preAggOn) {
@@ -912,10 +921,6 @@ public class StatementContext implements Closeable {
 
     public boolean isPrepareStage() {
         return prepareStage;
-    }
-
-    public void setSkipPaimonSnapshotValidation(boolean skipPaimonSnapshotValidation) {
-        this.skipPaimonSnapshotValidation = skipPaimonSnapshotValidation;
     }
 
     public boolean shouldSkipPaimonSnapshotValidation() {

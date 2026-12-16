@@ -34,6 +34,8 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.SelectHint;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
@@ -42,9 +44,11 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.RelationUtil;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -113,6 +117,15 @@ public class CollectRelation implements AnalysisRuleFactory {
     }
 
     private Plan collectFromAny(MatchingContext<Plan> ctx) {
+        // The collector also visits CTEs and expression subqueries that are not ordinary plan children.
+        if (ctx.root instanceof LogicalSelectHint) {
+            for (SelectHint hint : ((LogicalSelectHint<?>) ctx.root).getHints().values()) {
+                if (hint instanceof SelectHintSetVar && ((SelectHintSetVar) hint).getParameters().keySet().stream()
+                        .anyMatch(SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER::equalsIgnoreCase)) {
+                    ctx.statementContext.markDistributePlannerHint();
+                }
+            }
+        }
         Set<SubqueryExpr> subqueryExprs = ctx.root.getExpressions().stream()
                 .<Set<SubqueryExpr>>map(p -> p.collect(SubqueryExpr.class::isInstance))
                 .flatMap(Set::stream)
