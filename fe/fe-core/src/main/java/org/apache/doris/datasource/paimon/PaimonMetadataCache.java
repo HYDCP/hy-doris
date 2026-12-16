@@ -146,7 +146,7 @@ public class PaimonMetadataCache {
     public void invalidateDbCache(long catalogId, String dbName) {
         snapshotCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getCtlId() == catalogId
-                        && key.getNameMapping().getLocalTblName().equals(dbName))
+                        && key.getNameMapping().getLocalDbName().equals(dbName))
                 .forEach(snapshotCache::invalidate);
     }
 
