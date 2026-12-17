@@ -22,6 +22,9 @@ import org.apache.doris.catalog.TableIf;
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.privilege.PrivilegeChecker;
@@ -32,6 +35,10 @@ import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -97,20 +104,37 @@ public class PaimonRowCountTest {
                     "Expected UNKNOWN_ROW_COUNT for " + option[0] + "=" + option[1]);
         }
 
-        FileStoreTable deletionVectors = newTable("dv", true,
-                ImmutableMap.of("deletion-vectors.enabled", "true"));
-        writeSnapshot(deletionVectors, 1L, 10L, 1000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(deletionVectors));
-
-        FileStoreTable firstRow = newTable("first_row", true,
-                ImmutableMap.of("merge-engine", "first-row"));
-        writeSnapshot(firstRow, 1L, 10L, 1000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(firstRow));
-
         FileStoreTable postponedBuckets = newTable("postpone", true,
                 ImmutableMap.of("bucket", "-2"));
         writeSnapshot(postponedBuckets, 1L, 10L, 1000L, null);
         Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(postponedBuckets));
+    }
+
+    @Test
+    public void testPrimaryKeyLevel0SkippingTablesFallbackToSplits() throws Exception {
+        FileStoreTable deletionVectors = newTable("dv_splits", true,
+                ImmutableMap.of("deletion-vectors.enabled", "true", "file.format", "avro"));
+        writeCompactedRows(deletionVectors, 25);
+        Assertions.assertEquals(25L, rowCount(deletionVectors));
+
+        FileStoreTable firstRow = newTable("first_row_splits", true,
+                ImmutableMap.of("merge-engine", "first-row", "file.format", "avro"));
+        writeCompactedRows(firstRow, 30);
+        Assertions.assertEquals(30L, rowCount(firstRow));
+
+        // Privilege wrapper SELECT-only enforcement must also hold on the split fallback path.
+        PrivilegeChecker checker = Mockito.mock(PrivilegeChecker.class);
+        Identifier identifier = Identifier.create("db", "dv_tbl");
+        Mockito.doThrow(new IllegalStateException("INSERT is not granted"))
+                .when(checker).assertCanInsert(identifier);
+        FileStoreTable privileged = PrivilegedFileStoreTable.wrap(deletionVectors, checker, identifier);
+        Assertions.assertEquals(25L, rowCount(privileged));
+        Mockito.verify(checker, Mockito.atLeastOnce()).assertCanSelect(identifier);
+        Mockito.verify(checker, Mockito.never()).assertCanInsert(identifier);
+
+        Mockito.doThrow(new IllegalStateException("SELECT is not granted"))
+                .when(checker).assertCanSelect(identifier);
+        Assertions.assertThrows(IllegalStateException.class, () -> rowCount(privileged));
     }
 
     @Test
@@ -166,6 +190,21 @@ public class PaimonRowCountTest {
         options.forEach(schema::option);
         new SchemaManager(fileIO, path).createTable(schema.build());
         return FileStoreTableFactory.create(fileIO, path);
+    }
+
+    private void writeCompactedRows(FileStoreTable table, int count) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        java.nio.file.Path ioTemp = tempDir.resolve("io_" + System.nanoTime());
+        try (IOManager ioManager = IOManager.create(ioTemp.toString());
+                BatchTableWrite writer = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.withIOManager(ioManager);
+            for (int i = 0; i < count; i++) {
+                writer.write(GenericRow.of(i));
+            }
+            ((TableWriteImpl<?>) writer).compact(BinaryRow.EMPTY_ROW, 0, true);
+            commit.commit(writer.prepareCommit());
+        }
     }
 
     private void writeSnapshot(FileStoreTable table, long id, Long totalRecordCount, long timeMillis,

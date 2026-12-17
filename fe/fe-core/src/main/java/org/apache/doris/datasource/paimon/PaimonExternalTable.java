@@ -66,6 +66,7 @@ import org.apache.paimon.table.DelegatedFileStoreTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -206,7 +207,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             return UNKNOWN_ROW_COUNT;
         }
         CoreOptions options = unwrapped.coreOptions();
-        if (!isEligibleForSnapshotRowCount(unwrapped, options)) {
+        if (options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                == CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE
+                || options.bucket() == BucketMode.POSTPONE_BUCKET) {
             return UNKNOWN_ROW_COUNT;
         }
         switch (options.startupMode()) {
@@ -221,13 +224,31 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 // a complete snapshot.
                 return UNKNOWN_ROW_COUNT;
         }
+        if (isBatchScanSkippingLevel0(unwrapped, options)) {
+            // Preserve SELECT privilege checks and positive row-count estimates via split fallback
+            // when snapshot totalRecordCount includes level-0 / deleted records skipped by batch scan.
+            return fetchRowCountFromSplits(rawTable);
+        }
         FileStoreTable authorizedTable = authorizeAndUnwrap(rawTable);
         Snapshot snapshot = resolveRowCountSnapshot(authorizedTable, options);
         return extractRowCountFromSnapshot(snapshot);
     }
 
+    private long fetchRowCountFromSplits(Table table) {
+        long rowCount = 0;
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        for (Split split : splits) {
+            rowCount += split.rowCount();
+        }
+        if (rowCount == 0) {
+            LOG.info("Paimon table {} row count is 0, return -1", name);
+        }
+        return rowCount > 0 ? rowCount : UNKNOWN_ROW_COUNT;
+    }
+
     @Override
-    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation) {
+    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation,
+            boolean presetSnapshot) {
         if (statementContext.getPreloadedRowCount(this).isPresent()) {
             return;
         }
@@ -241,10 +262,12 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         }
         ExternalRowCountCache rowCountCache = getRowCountCache();
         long catalogId = catalog.getId();
-        OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, dbId, id);
-        if (completed.isPresent()) {
-            statementContext.putPreloadedRowCount(this, completed.getAsLong());
-            return;
+        if (!presetSnapshot) {
+            OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, dbId, id);
+            if (completed.isPresent()) {
+                statementContext.putPreloadedRowCount(this, completed.getAsLong());
+                return;
+            }
         }
         if (latestOnlyRelation) {
             Optional<MvccSnapshot> mvccSnapshot = statementContext.getSnapshot(this);
@@ -259,7 +282,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                     OptionalLong reused = tryReuseLatestSnapshotRowCount(paimonMvcc);
                     if (reused.isPresent()) {
                         long rowCount = reused.getAsLong();
-                        rowCountCache.putIfAbsent(catalogId, dbId, id, rowCount);
+                        if (!presetSnapshot) {
+                            rowCountCache.putIfAbsent(catalogId, dbId, id, rowCount);
+                        }
                         statementContext.putPreloadedRowCount(this, rowCount);
                         return;
                     }
@@ -346,20 +371,19 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         return current;
     }
 
-    private static boolean isEligibleForSnapshotRowCount(FileStoreTable table, CoreOptions options) {
-        if (options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
-                == CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE) {
-            return false;
-        }
+    private static boolean isBatchScanSkippingLevel0(FileStoreTable table, CoreOptions options) {
         // In Paimon 1.1.1 DataTableBatchScan skips level-0 files for primary-key tables with
-        // deletion vectors or first-row merge engine, and postpone buckets are excluded from
-        // normal batch scans. Do not plan splits merely to refine an optimizer estimate.
-        if (!table.primaryKeys().isEmpty()
+        // deletion vectors or first-row merge engine.
+        return !table.primaryKeys().isEmpty()
                 && (options.deletionVectorsEnabled()
-                        || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW)) {
-            return false;
-        }
-        return options.bucket() != BucketMode.POSTPONE_BUCKET;
+                        || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW);
+    }
+
+    private static boolean isEligibleForSnapshotRowCount(FileStoreTable table, CoreOptions options) {
+        return options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                != CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE
+                && options.bucket() != BucketMode.POSTPONE_BUCKET
+                && !isBatchScanSkippingLevel0(table, options);
     }
 
     private static Snapshot resolveRowCountSnapshot(FileStoreTable table, CoreOptions options) {

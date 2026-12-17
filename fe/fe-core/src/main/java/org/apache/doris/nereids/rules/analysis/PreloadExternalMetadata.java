@@ -104,7 +104,10 @@ public class PreloadExternalMetadata {
         // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
-        String validation = preloadLatestSnapshot ? preloadSnapshot(statementContext, table) : "not_latest";
+        boolean presetSnapshot = table instanceof PaimonExternalTable
+                && statementContext.getSnapshot(table).isPresent();
+        String validation = preloadLatestSnapshot
+                ? preloadSnapshot(statementContext, table, presetSnapshot) : "not_latest";
         if (preloadSchema) {
             table.getBaseSchema();
         }
@@ -119,24 +122,23 @@ public class PreloadExternalMetadata {
         if (preloadRowCount) {
             boolean sync = statementContext.isFetchHiveRowCountSync(
                     statementContext.getConnectContext().getSessionVariable());
-            table.preloadRowCount(statementContext, sync, latestOnlyRelation);
+            table.preloadRowCount(statementContext, sync, latestOnlyRelation, presetSnapshot);
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
                             + "[supportsLatestSnapshot={}, preloadLatestSnapshot={}, paimonValidation={}, "
-                            + "preloadSchema={}, preloadPartition={}, preloadRowCount={}, "
+                            + "preloadSchema={}, preloadPartition={}, preloadRowCount={}, presetSnapshot={}, "
                             + "hasLatestRelation={}, hasNonLatestRelation={}, elapsedMs={}]",
                     getPreloadQueryIdentifier(statementContext), getExternalTableLogName(table), supportsLatestSnapshot,
                     preloadLatestSnapshot, validation, preloadSchema, preloadPartition, preloadRowCount,
-                    preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
+                    presetSnapshot, preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
                     TimeUtils.getElapsedTimeMs(preloadStartTime));
         }
         return preloadLatestSnapshot || preloadSchema || preloadPartition || preloadRowCount;
     }
 
-    private String preloadSnapshot(StatementContext statementContext, ExternalTable table) {
+    private String preloadSnapshot(StatementContext statementContext, ExternalTable table, boolean preset) {
         // Keep pre-existing snapshots (including MTMV and multi-stage CTAS) unchanged.
-        boolean preset = table instanceof PaimonExternalTable && statementContext.getSnapshot(table).isPresent();
         statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
         if (!(table instanceof PaimonExternalTable)) {
             return "not_paimon";

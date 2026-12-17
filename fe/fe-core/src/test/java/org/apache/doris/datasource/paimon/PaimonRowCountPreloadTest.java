@@ -21,16 +21,19 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountCacheLoader;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountKey;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
+import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
@@ -40,7 +43,11 @@ import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
+import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -48,11 +55,16 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -60,6 +72,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -368,7 +381,7 @@ public class PaimonRowCountPreloadTest {
                 ctx.setStatementContext(stmt);
                 stmt.setSnapshot(new MvccTableInfo(external), historicalMvcc);
                 // latestOnlyRelation=false simulates FOR VERSION AS OF 1 / branch / tag relation.
-                external.preloadRowCount(stmt, true, false);
+                external.preloadRowCount(stmt, true, false, false);
                 // Global cache must hold latest snapshot count (50), NEVER historical snapshot count (10).
                 Assertions.assertEquals(50L, rowCountCache.getCachedRowCountIfPresent(100L, 200L, 300L));
                 Assertions.assertEquals(50L, stmt.getPreloadedRowCount(external).orElse(-1L));
@@ -381,9 +394,132 @@ public class PaimonRowCountPreloadTest {
     }
 
     @Test
-    public void testJoinReorderNotDisabledWithValidPreloadedRowCount() throws Exception {
+    public void testPresetStaleSnapshotDoesNotPolluteGlobalRowCountCache() throws Exception {
         CountingFileIO io = new CountingFileIO();
-        FileStoreTable table = createTableWithSnapshot(io, "join_reorder", 1L, 2000L);
+        FileStoreTable table = createTableWithSnapshot(io, "preset_stale", 1L, 10L);
+        writeSnapshot(table, 2L, 1000L, 2000L);
+        Snapshot staleS1 = table.snapshot(1L);
+        Snapshot latestS2 = table.snapshot(2L);
+
+        PaimonMvccSnapshot presetS1 = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY,
+                new PaimonSnapshot(1L, 0L, table.copy(Collections.singletonMap("scan.snapshot-id", "1")), staleS1)));
+        PaimonMvccSnapshot loadedS2 = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY,
+                new PaimonSnapshot(2L, 0L, table.copy(Collections.singletonMap("scan.snapshot-id", "2")), latestS2)));
+
+        ExecutorService loaderPool = Executors.newFixedThreadPool(2);
+        AtomicReference<TableIf> tableRef = new AtomicReference<>();
+        ExternalRowCountCache rowCountCache = newRowCountCache(loaderPool, tableRef);
+        OlapTable olapTable = newOlapTable();
+        PaimonExternalTable external = createSpyPaimonTable(table, loadedS2, rowCountCache);
+        tableRef.set(external);
+
+        ConnectContext previous = ConnectContext.get();
+        try {
+            // Statement 1 (e.g. MTMV batch refresh) has S1 pre-injected in StatementContext.
+            try (StatementContext stmt1 = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+                SessionVariable sv1 = stmt1.getConnectContext().getSessionVariable();
+                sv1.setEnablePreloadExternalMetadata(true);
+                sv1.setEnablePaimonSnapshotPreload(false);
+                sv1.fetchHiveRowCountSync = true;
+                stmt1.setSnapshot(new MvccTableInfo(external), presetS1);
+                stmt1.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
+                stmt1.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+                PhysicalPlan plan1 = (PhysicalPlan) new NereidsPlanner(stmt1).planWithLock(
+                        MemoTestUtils.parse(MIXED_QUERY), PhysicalProperties.ANY, ExplainLevel.NONE);
+                Assertions.assertEquals(10.0, findPaimonScan(plan1).getStats().getRowCount(), 0.01);
+            }
+            // Stale preset snapshot S1 must NEVER be written into the global ExternalRowCountCache.
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
+                    rowCountCache.getCachedRowCountIfPresent(100L, 200L, 300L));
+
+            // Statement 2 (ordinary query) loads latest snapshot S2 and seeds the global cache with 1,000.
+            PhysicalPlan plan2 = (PhysicalPlan) planMixedQuery(MIXED_QUERY, olapTable, external,
+                    true, false, true, ExplainLevel.NONE);
+            Assertions.assertEquals(1000.0, findPaimonScan(plan2).getStats().getRowCount(), 0.01);
+            Assertions.assertEquals(1000L, rowCountCache.getCachedRowCountIfPresent(100L, 200L, 300L));
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+            loaderPool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "deletion-vectors.enabled, true, false",
+            "deletion-vectors.enabled, true, true",
+            "merge-engine, first-row, false",
+            "merge-engine, first-row, true"
+    })
+    public void testLevel0SkippingPrimaryKeyTablesPreserveRowCountAndJoinReorder(
+            String optionKey, String optionValue, boolean enablePreload) throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable pkTable = createCompactedPrimaryKeyTable(io,
+                "pk_" + optionKey + "_" + enablePreload,
+                ImmutableMap.of(optionKey, optionValue, "file.format", "avro"),
+                1000);
+        Snapshot latest = pkTable.latestSnapshot().orElseThrow(AssertionError::new);
+        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY,
+                new PaimonSnapshot(latest.id(), 0L,
+                        pkTable.copy(Collections.singletonMap("scan.snapshot-id", String.valueOf(latest.id()))),
+                        latest)));
+
+        ExecutorService loaderPool = Executors.newFixedThreadPool(2);
+        ExecutorService plannerPool = Executors.newSingleThreadExecutor();
+        AtomicReference<TableIf> tableRef = new AtomicReference<>();
+        ExternalRowCountCache rowCountCache = newRowCountCache(loaderPool, tableRef);
+        AtomicInteger fetchCalls = new AtomicInteger(0);
+        CountDownLatch loadStarted = new CountDownLatch(1);
+        CountDownLatch releaseLoad = new CountDownLatch(1);
+
+        OlapTable olapTable = newOlapTable();
+        PaimonExternalTable external = createSpyPaimonTable(pkTable, pinned, rowCountCache);
+        tableRef.set(external);
+        Mockito.doAnswer(inv -> {
+            fetchCalls.incrementAndGet();
+            loadStarted.countDown();
+            if (!releaseLoad.await(15, TimeUnit.SECONDS)) {
+                throw new RuntimeException("Timed out waiting to release delayed fetchRowCount");
+            }
+            return inv.callRealMethod();
+        }).when(external).fetchRowCount();
+
+        try {
+            if (enablePreload) {
+                Future<Plan> planFuture = plannerPool.submit(() -> planMixedQuery(MIXED_QUERY,
+                        olapTable, external, true, false, true, ExplainLevel.NONE));
+                Assertions.assertTrue(loadStarted.await(10, TimeUnit.SECONDS));
+                // Split fallback load runs before OLAP read lock is acquired.
+                Assertions.assertTrue(olapTable.tryWriteLock(5, TimeUnit.SECONDS),
+                        "OLAP write lock must succeed while split fallback row count loads before lock");
+                olapTable.writeUnlock();
+                releaseLoad.countDown();
+                PhysicalPlan plan = (PhysicalPlan) planFuture.get(15, TimeUnit.SECONDS);
+                Assertions.assertEquals(1000.0, findPaimonScan(plan).getStats().getRowCount(), 0.01);
+            } else {
+                releaseLoad.countDown();
+                PhysicalPlan plan = (PhysicalPlan) planMixedQuery(MIXED_QUERY,
+                        olapTable, external, false, false, true, ExplainLevel.NONE);
+                Assertions.assertEquals(1000.0, findPaimonScan(plan).getStats().getRowCount(), 0.01);
+            }
+            Assertions.assertEquals(1, fetchCalls.get());
+            Assertions.assertEquals(1000L, rowCountCache.getCachedRowCountIfPresent(100L, 200L, 300L));
+        } finally {
+            releaseLoad.countDown();
+            plannerPool.shutdownNow();
+            loaderPool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDisableJoinReorderUsesPreloadedRowCountForValidAndUnknownCases() throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable table = createTableWithSnapshot(io, "join_reorder_check", 1L, 2000L);
         Snapshot latest = table.latestSnapshot().orElseThrow(AssertionError::new);
         PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
                 PaimonPartitionInfo.EMPTY,
@@ -396,26 +532,63 @@ public class PaimonRowCountPreloadTest {
         PaimonExternalTable external = createSpyPaimonTable(table, pinned, rowCountCache);
         tableRef.set(external);
 
-        boolean prevInternalSchemaDb = FeConstants.enableInternalSchemaDb;
-        boolean prevRunningUnitTest = FeConstants.runningUnitTest;
         ConnectContext previous = ConnectContext.get();
         try {
-            StatementContext stmt = MemoTestUtils.createStatementContext(MIXED_QUERY);
-            SessionVariable sv = stmt.getConnectContext().getSessionVariable();
-            sv.setEnablePreloadExternalMetadata(true);
-            sv.fetchHiveRowCountSync = true;
-            stmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
-            stmt.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            // Case 1: valid preloaded row count -> join reorder stays enabled.
+            try (StatementContext validStmt = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+                SessionVariable sv = validStmt.getConnectContext().getSessionVariable();
+                sv.setEnablePreloadExternalMetadata(true);
+                sv.fetchHiveRowCountSync = true;
+                validStmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
+                validStmt.registerExternalTableForPreload(external, Optional.empty(), Optional.empty());
+                new PreloadExternalMetadata().executePreload(validStmt);
+                Assertions.assertEquals(2000L, validStmt.getPreloadedRowCount(external).orElse(-1L));
 
-            FeConstants.enableInternalSchemaDb = false;
-            FeConstants.runningUnitTest = true;
-            Plan plan = new NereidsPlanner(stmt).planWithLock(
-                    MemoTestUtils.parse(MIXED_QUERY), PhysicalProperties.ANY, ExplainLevel.NONE);
-            Assertions.assertEquals(2000.0, findPaimonScan((PhysicalPlan) plan).getStats().getRowCount(), 0.01);
-            Assertions.assertFalse(stmt.getDisableJoinReorderReason().isPresent());
+                LogicalFileScan scan = new LogicalFileScan(new RelationId(0), external,
+                        Arrays.asList("catalog", "db"), Optional.empty(), Optional.empty(), Optional.empty());
+                CascadesContext cascadesContext = CascadesContext.initContext(
+                        validStmt, scan, PhysicalProperties.ANY);
+                Optional<String> reason = StatsCalculator.disableJoinReorderIfStatsInvalid(
+                        Collections.singletonList(scan), cascadesContext);
+                Assertions.assertFalse(reason.isPresent());
+                Assertions.assertFalse(sv.isDisableJoinReorder());
+            }
+
+            // Case 2: failed/unknown preloaded row count -> join reorder is disabled without retrying inside lock.
+            ExternalRowCountCache emptyCache = newRowCountCache(loaderPool, tableRef);
+            PaimonMvccSnapshot withoutSnapshotObj = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                    PaimonPartitionInfo.EMPTY,
+                    new PaimonSnapshot(1L, 0L, table.copy(Collections.singletonMap("scan.snapshot-id", "1")))));
+            PaimonExternalTable failingExternal = createSpyPaimonTable(table, withoutSnapshotObj, emptyCache);
+            tableRef.set(failingExternal);
+            AtomicInteger fetchCalls = new AtomicInteger(0);
+            Mockito.doAnswer(inv -> {
+                fetchCalls.incrementAndGet();
+                throw new RuntimeException("simulated failure");
+            }).when(failingExternal).fetchRowCount();
+
+            try (StatementContext failedStmt = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+                SessionVariable sv = failedStmt.getConnectContext().getSessionVariable();
+                sv.setEnablePreloadExternalMetadata(true);
+                sv.fetchHiveRowCountSync = true;
+                failedStmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
+                failedStmt.registerExternalTableForPreload(failingExternal, Optional.empty(), Optional.empty());
+                new PreloadExternalMetadata().executePreload(failedStmt);
+                Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
+                        failedStmt.getPreloadedRowCount(failingExternal).orElse(0L));
+
+                LogicalFileScan scan = new LogicalFileScan(new RelationId(1), failingExternal,
+                        Arrays.asList("catalog", "db"), Optional.empty(), Optional.empty(), Optional.empty());
+                CascadesContext cascadesContext = CascadesContext.initContext(
+                        failedStmt, scan, PhysicalProperties.ANY);
+                Optional<String> reason = StatsCalculator.disableJoinReorderIfStatsInvalid(
+                        Collections.singletonList(scan), cascadesContext);
+                Assertions.assertEquals(Optional.of("table[t] row count is invalid"), reason);
+                Assertions.assertTrue(sv.isDisableJoinReorder());
+                Assertions.assertEquals(1, fetchCalls.get(),
+                        "disableJoinReorderIfStatsInvalid must reuse pinned -1 without retrying fetchRowCount");
+            }
         } finally {
-            FeConstants.enableInternalSchemaDb = prevInternalSchemaDb;
-            FeConstants.runningUnitTest = prevRunningUnitTest;
             ConnectContext.remove();
             if (previous != null) {
                 previous.setThreadLocalInfo();
@@ -490,6 +663,31 @@ public class PaimonRowCountPreloadTest {
                 .when(spy).initSelectedPartitions(Mockito.any());
         Mockito.doReturn(NameMapping.createForTest("db", "t")).when(spy).getOrBuildNameMapping();
         return spy;
+    }
+
+    private FileStoreTable createCompactedPrimaryKeyTable(CountingFileIO io, String dirName,
+            Map<String, String> options, int rowCount) throws Exception {
+        Path path = new Path(tempDir.resolve(dirName).toUri());
+        Schema.Builder schema = Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .primaryKey("id")
+                .option("bucket", "1");
+        options.forEach(schema::option);
+        new SchemaManager(io, path).createTable(schema.build());
+        FileStoreTable table = FileStoreTableFactory.create(io, path);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        java.nio.file.Path ioTemp = tempDir.resolve("io_" + System.nanoTime());
+        try (IOManager ioManager = IOManager.create(ioTemp.toString());
+                BatchTableWrite writer = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.withIOManager(ioManager);
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(GenericRow.of(i));
+            }
+            ((TableWriteImpl<?>) writer).compact(BinaryRow.EMPTY_ROW, 0, true);
+            commit.commit(writer.prepareCommit());
+        }
+        return table;
     }
 
     private FileStoreTable createTableWithSnapshot(CountingFileIO io, String dirName, long snapshotId,

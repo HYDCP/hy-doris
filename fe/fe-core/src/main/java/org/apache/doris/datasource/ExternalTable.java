@@ -231,7 +231,8 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
     /**
      * Preload row count before internal table locks are acquired and pin it in statementContext.
      */
-    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation) {
+    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation,
+            boolean presetSnapshot) {
         // Default no-op; subclasses can opt in to pre-lock row count loading.
     }
 
