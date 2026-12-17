@@ -55,8 +55,10 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.property.storage.BrokerProperties;
 import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.journal.SerializedJournalEntity;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.AgentBatchTask;
@@ -67,6 +69,7 @@ import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.DirMoveTask;
 import org.apache.doris.task.DownloadTask;
 import org.apache.doris.task.SnapshotTask;
+import org.apache.doris.thrift.TDownloadStats;
 import org.apache.doris.thrift.TFinishTaskRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
@@ -94,9 +97,11 @@ import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -1747,5 +1752,480 @@ public class RestoreJobTest {
         Assert.assertFalse(job.finishTabletSnapshotTask(tasks.get(1), report));
         drainNudges();
         Assert.assertEquals(1, backupHandler.nudgedJobIds.size());
+    }
+
+    private static byte[] journalOf(Writable writable) throws IOException {
+        DataOutputBuffer buffer = new DataOutputBuffer();
+        writable.write(buffer);
+        return Arrays.copyOf(buffer.getData(), buffer.getLength());
+    }
+
+    private static DataInputStream journalInput(byte[] journal) {
+        return new DataInputStream(new ByteArrayInputStream(journal));
+    }
+
+    // The json of a job which is not done, as AbstractJob.write puts it into a journal or the image
+    private static String jsonOf(AbstractJob restoreJob) throws IOException {
+        byte[] journal = journalOf(restoreJob);
+        return new String(journal, Integer.BYTES, journal.length - Integer.BYTES, StandardCharsets.UTF_8);
+    }
+
+    // What an FE that replays an OP_RESTORE_JOB_STATE journal reads from it.
+    private static RestoreJobStateChange readStateChangeJournal(Writable journal) throws IOException {
+        DataOutputBuffer buffer = new DataOutputBuffer();
+        buffer.writeShort(OperationType.OP_RESTORE_JOB_STATE);
+        buffer.write(journalOf(journal));
+        JournalEntity entity = new JournalEntity();
+        entity.readFields(new DataInputStream(new ByteArrayInputStream(buffer.getData(), 0, buffer.getLength())));
+        Assert.assertEquals(OperationType.OP_RESTORE_JOB_STATE, entity.getOpCode());
+        return (RestoreJobStateChange) entity.getData();
+    }
+
+    // Logs the DOWNLOAD and COMMIT state change journals like the EditLog does, and keeps them, serialized as the
+    // flusher writes them. The DOWNLOAD one has its place in the log when it is queued, where the job releases its
+    // locks. No whole job journal is logged for these states.
+    private List<byte[]> logStateChangeJournals() {
+        List<byte[]> journals = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                times = 0;
+
+                editLog.logRestoreJobStateChange((Writable) any, (Runnable) any);
+                minTimes = 0;
+                result = new Delegate() {
+                    public void logRestoreJobStateChange(Writable journal, Runnable afterQueued) throws IOException {
+                        afterQueued.run();
+                        journals.add(journalOf(journal));
+                    }
+                };
+
+                editLog.logRestoreJobStateChange((RestoreJobStateChange) any);
+                minTimes = 0;
+                result = new Delegate() {
+                    public void logRestoreJobStateChange(RestoreJobStateChange stateChange) throws IOException {
+                        journals.add(journalOf(stateChange));
+                    }
+                };
+            }
+        };
+        return journals;
+    }
+
+    // Like logDownloadJournals(), for the DOWNLOAD state change: keeps the journals as handed to the EditLog.
+    private List<Writable> logDownloadStateChanges() {
+        List<Writable> journals = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                times = 0;
+
+                editLog.logRestoreJobStateChange((Writable) any, (Runnable) any);
+                minTimes = 0;
+                result = new Delegate() {
+                    public void logRestoreJobStateChange(Writable journal, Runnable afterQueued) {
+                        journals.add(journal);
+                        afterQueued.run();
+                    }
+                };
+            }
+        };
+        return journals;
+    }
+
+    // Like afterEachSerialization(), for the state change.
+    private AtomicInteger afterEachStateChangeSerialization(Consumer<Integer> statement) {
+        AtomicInteger serializedNum = new AtomicInteger();
+        new MockUp<RestoreJobStateChange>() {
+            @Mock
+            public void write(Invocation inv, DataOutput out) {
+                inv.proceed();
+                int num = serializedNum.incrementAndGet();
+                Thread session = new Thread(() -> statement.accept(num));
+                session.start();
+                Uninterruptibles.joinUninterruptibly(session);
+            }
+        };
+        return serializedNum;
+    }
+
+    // The catalog of a follower before the restore job: test_tbl exists, test_tbl2 doesn't
+    private Database mockFollowerDb() throws Exception {
+        Database followerDb = CatalogMocker.mockDb();
+        followerDb.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        new Expectations() {
+            {
+                catalog.getDbOrMetaException(anyLong);
+                minTimes = 0;
+                result = followerDb;
+            }
+        };
+        return followerDb;
+    }
+
+    // The tablets of test_tbl2 in the job info with a manifest root, a logical digest and a prefix digest each, as a
+    // backup with a manifest has them. Returns the ids of the tablets.
+    private List<Long> putManifestAndDigestsIntoJobInfo() {
+        jobInfo.manifestVersion = BackupJobInfo.MANIFEST_VERSION;
+        jobInfo.digestAlgorithm = BackupJobInfo.DIGEST_SHA256;
+        List<Long> tabletIds = Lists.newArrayList();
+        BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(CatalogMocker.TEST_TBL2_NAME);
+        for (BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
+            for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                idxInfo.manifestRootArray = Lists.newArrayList();
+                idxInfo.logicalDigestRootArray = Lists.newArrayList();
+                idxInfo.prefixDigestRootArray = Lists.newArrayList();
+                idxInfo.logicalDigestSchemaSig = "test_schema_sig";
+                idxInfo.logicalDigestAlgo = 1;
+                for (BackupTabletInfo tabletInfo : idxInfo.sortedTabletInfoList) {
+                    idxInfo.tablets.put(tabletInfo.id, tabletInfo.files);
+                    idxInfo.tabletsOrder.add(tabletInfo.id);
+                    idxInfo.manifestRootArray.add("manifest_" + tabletInfo.id);
+                    idxInfo.logicalDigestRootArray.add("logical_" + tabletInfo.id);
+                    idxInfo.prefixDigestRootArray.add("prefix_" + tabletInfo.id);
+                    tabletIds.add(tabletInfo.id);
+                }
+            }
+        }
+        return tabletIds;
+    }
+
+    private static TDownloadStats downloadStats(long localSourceTablets, long downloadedFiles) {
+        TDownloadStats stats = new TDownloadStats();
+        stats.setLocalSourceTablets(localSourceTablets);
+        stats.setDownloadedFiles(downloadedFiles);
+        return stats;
+    }
+
+    @Test
+    public void testStateChangeJournalsReplayToSameJobAsWholeJobJournals() throws Exception {
+        // The master. test_tbl exists locally and gets a restored partition, test_tbl2 is restored as a new table.
+        OlapTable remoteTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL_ID);
+        Partition restoredPart = remoteTbl.getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        long restoredPartId = 40100L;
+        restoredPart.setIdForRestore(restoredPartId);
+
+        BackupPartitionInfo remotePartInfo = new BackupPartitionInfo();
+        remotePartInfo.id = CatalogMocker.TEST_SINGLE_PARTITION_ID;
+        BackupOlapTableInfo remoteTblInfo = new BackupOlapTableInfo();
+        remoteTblInfo.id = CatalogMocker.TEST_TBL_ID;
+        remoteTblInfo.partitions.put(restoredPart.getName(), remotePartInfo);
+        jobInfo.backupOlapTableObjects.put(CatalogMocker.TEST_TBL_NAME, remoteTblInfo);
+        List<Long> tabletIds = putManifestAndDigestsIntoJobInfo();
+        Assert.assertTrue(tabletIds.size() >= 3);
+        Deencapsulation.setField(job, "backupMeta",
+                new BackupMeta(Lists.newArrayList(remoteTbl, expectedRestoreTbl), Lists.newArrayList()));
+
+        // 1. The creation journal is the whole job in both formats.
+        byte[] creationJournal = journalOf(job);
+
+        // 2. What checkAndPrepareMeta, the reuse decision and the snapshot tasks produce before the DOWNLOAD state.
+        Deencapsulation.setField(job, "jobId", 60001L);
+        job.metaPreparedTime = 1700000000000L;
+        job.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL_NAME, restoredPart));
+        job.restoredTbls.add(expectedRestoreTbl);
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo
+                = Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(CatalogMocker.TEST_TBL_ID, restoredPartId, 99L);
+        for (long tabletId = 10001L; tabletId <= 10003L; tabletId++) {
+            for (long beId : Lists.newArrayList(CatalogMocker.BACKEND1_ID, CatalogMocker.BACKEND2_ID)) {
+                job.snapshotInfos.put(tabletId, beId, new SnapshotInfo(db.getId(), CatalogMocker.TEST_TBL2_ID,
+                        30001L, 40001L, tabletId, beId, 1234, "/path/to/snapshot/" + tabletId,
+                        Lists.newArrayList(tabletId + ".dat", tabletId + ".hdr")));
+            }
+            // the partition and the index of the restored table, which the master checks before the DOWNLOAD journal
+            job.fileMapping.putMapping(new RestoreFileMapping.IdChain(CatalogMocker.TEST_TBL2_ID,
+                    CatalogMocker.TEST_PARTITION1_ID, CatalogMocker.TEST_TBL2_ID, tabletId, 1L, -1L),
+                    new RestoreFileMapping.IdChain(CatalogMocker.TEST_TBL2_ID, 30002L, 40002L, tabletId + 100, 2L,
+                            -1L), true);
+        }
+        Map<Long, String> taskErrMsg = Deencapsulation.getField(job, "taskErrMsg");
+        taskErrMsg.put(70001L, "a failed and retried task");
+        RestoreReuseShadowStats shadowStats = new RestoreReuseShadowStats();
+        shadowStats.add(RestoreReuseShadowStats.L0Verdict.REUSABLE, RestoreReuseShadowStats.Unsupported.NONE, 1024L);
+        Deencapsulation.setField(job, "reuseShadowStats", shadowStats);
+        RestoreReuseResult reuseResult = new RestoreReuseResult();
+        reuseResult.addRejected("test_reason");
+        RestoreReuseResult.Decision decision = new RestoreReuseResult.Decision();
+        decision.tableId = CatalogMocker.TEST_TBL_ID;
+        decision.partitionId = CatalogMocker.TEST_SINGLE_PARTITION_ID;
+        decision.tableName = CatalogMocker.TEST_TBL_NAME;
+        decision.partitionName = CatalogMocker.TEST_SINGLE_PARTITION_NAME;
+        decision.kept = true;
+        decision.atomic = true;
+        decision.stagingTableId = 40400L;
+        decision.stagingPartitionId = 40500L;
+        reuseResult.addDecision(decision);
+        Deencapsulation.setField(job, "reuseResult", reuseResult);
+        // the digests are released once the reuse is decided, by two calls here, each with the tablets to keep
+        job.releaseJobInfoDigests(Sets.newHashSet(tabletIds.get(0), tabletIds.get(1)));
+        job.releaseJobInfoDigests(Sets.newHashSet(tabletIds.get(1), tabletIds.get(2)));
+        job.recordLocalSourceStats(new TFinishTaskRequest().setDownloadStats(downloadStats(2, 0)));
+
+        // 3. The master enters DOWNLOAD and COMMIT. Each time, also take the whole job as OP_RESTORE_JOB writes it.
+        List<byte[]> stateChangeJournals = logStateChangeJournals();
+        byte[] wholeDownloadJournal;
+        byte[] wholeCommitJournal;
+        Config.enable_restore_job_state_journal = true;
+        // the restored table has been registered on the master since PENDING, but not on an FE that replays
+        db.registerTable(expectedRestoreTbl);
+        try {
+            job.waitingAllSnapshotsFinished();
+            Assert.assertTrue(job.getStatus().ok());
+            Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, job.getState());
+            wholeDownloadJournal = journalOf(job);
+
+            // what the download tasks report
+            job.recordDownloadStats(CatalogMocker.BACKEND1_ID,
+                    new TFinishTaskRequest().setDownloadStats(downloadStats(0, 3))
+                            .setDownloadedTabletIds(Lists.newArrayList(10001L)));
+            Deencapsulation.invoke(job, "waitingAllDownloadFinished");
+            Assert.assertEquals(RestoreJob.RestoreJobState.COMMIT, job.getState());
+            Assert.assertNotNull(job.getManifestCheck());
+            wholeCommitJournal = journalOf(job);
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+            db.unregisterTable(expectedRestoreTbl.getName());
+        }
+        Assert.assertEquals(2, stateChangeJournals.size());
+        System.out.println("journal bytes, whole job: creation " + creationJournal.length + ", DOWNLOAD "
+                + wholeDownloadJournal.length + ", COMMIT " + wholeCommitJournal.length + "; state change: DOWNLOAD "
+                + stateChangeJournals.get(0).length + ", COMMIT " + stateChangeJournals.get(1).length);
+        Assert.assertTrue(stateChangeJournals.get(0).length < wholeDownloadJournal.length);
+        Assert.assertTrue(stateChangeJournals.get(1).length < wholeCommitJournal.length);
+
+        // 4. Follower A replays the whole job journals.
+        Database dbA = mockFollowerDb();
+        BackupHandler handlerA = new MockBackupHandler(env);
+        List<String> jobJsonsA = Lists.newArrayList();
+        for (byte[] journal : Lists.newArrayList(creationJournal, wholeDownloadJournal, wholeCommitJournal)) {
+            RestoreJob replayedJob = RestoreJob.read(journalInput(journal));
+            replayedJob.setEnv(env);
+            handlerA.replayAddJob(replayedJob);
+            jobJsonsA.add(jsonOf(handlerA.getJob(db.getId())));
+        }
+        RestoreJob jobA = (RestoreJob) handlerA.getJob(db.getId());
+
+        // 5. Follower B replays the creation journal and the state change journals.
+        Database dbB = mockFollowerDb();
+        BackupHandler handlerB = new MockBackupHandler(env);
+        List<String> jobJsonsB = Lists.newArrayList();
+        RestoreJob jobB = RestoreJob.read(journalInput(creationJournal));
+        jobB.setEnv(env);
+        handlerB.replayAddJob(jobB);
+        jobJsonsB.add(jsonOf(handlerB.getJob(db.getId())));
+        for (byte[] journal : stateChangeJournals) {
+            handlerB.replayRestoreJobStateChange(readStateChangeJournal(out -> out.write(journal)));
+            jobJsonsB.add(jsonOf(handlerB.getJob(db.getId())));
+        }
+
+        // 6. Both followers hold the same job after every journal, so they write the same image,
+        // and either of them continues the job the same way after becoming the master.
+        Assert.assertEquals(jobJsonsA.get(0), jobJsonsB.get(0));
+        Assert.assertEquals(jobJsonsA.get(1), jobJsonsB.get(1));
+        Assert.assertEquals(jobJsonsA.get(2), jobJsonsB.get(2));
+        Assert.assertTrue(jobJsonsB.get(1).contains("\"st\":\"DOWNLOAD\""));
+        Assert.assertTrue(jobJsonsB.get(2).contains("\"st\":\"COMMIT\""));
+        // the fields the reuse adds are in the journals, the digests and then the manifest roots are released
+        Assert.assertTrue(jobJsonsB.get(1).contains("\"rss\""));
+        Assert.assertTrue(jobJsonsB.get(1).contains("\"rru\""));
+        Assert.assertTrue(jobJsonsB.get(1).contains("\"dls\""));
+        Assert.assertTrue(jobJsonsB.get(0).contains("prefix_" + tabletIds.get(0)));
+        Assert.assertFalse(jobJsonsB.get(1).contains("prefix_" + tabletIds.get(0)));
+        Assert.assertTrue(jobJsonsB.get(1).contains("logical_" + tabletIds.get(1)));
+        Assert.assertFalse(jobJsonsB.get(1).contains("logical_" + tabletIds.get(0)));
+        Assert.assertFalse(jobJsonsB.get(1).contains("logical_" + tabletIds.get(2)));
+        Assert.assertTrue(jobJsonsB.get(1).contains("manifest_" + tabletIds.get(0)));
+        Assert.assertFalse(jobJsonsB.get(2).contains("manifest_" + tabletIds.get(0)));
+        Assert.assertTrue(jobJsonsB.get(2).contains("\"mck\""));
+        Assert.assertEquals(Sets.newHashSet(40500L), jobB.getLocalSourceStagingPartitions());
+        Assert.assertEquals(jobA.getLocalSourceStagingPartitions(), jobB.getLocalSourceStagingPartitions());
+        // the backup handler knows the job by its id, which the DOWNLOAD state change sets
+        Assert.assertEquals(Sets.newHashSet(60001L), backupHandler.getJobsWithLocalSource());
+
+        // 7. Both followers have the same catalog.
+        for (Database followerDb : Lists.newArrayList(dbA, dbB)) {
+            OlapTable localTbl = (OlapTable) followerDb.getTableNullable(CatalogMocker.TEST_TBL_ID);
+            Assert.assertNotNull(localTbl.getPartition(restoredPartId));
+            Assert.assertNotNull(followerDb.getTableNullable(CatalogMocker.TEST_TBL2_ID));
+        }
+
+        // 8. The state change journals are applied to the job created by the creation journal, so its
+        // restored tables stay the catalog tables, as on the master. A whole job journal replaces the
+        // job, so after the COMMIT journal follower A holds a second copy of the tables.
+        Assert.assertSame(jobB, handlerB.getJob(db.getId()));
+        Assert.assertSame(dbB.getTableNullable(CatalogMocker.TEST_TBL2_ID), jobB.restoredTbls.get(0));
+        Assert.assertNotSame(dbA.getTableNullable(CatalogMocker.TEST_TBL2_ID), jobA.restoredTbls.get(0));
+    }
+
+    @Test
+    public void testStateChangeJournalRequiresJobInPreviousState() throws Exception {
+        Deencapsulation.setField(job, "backupMeta",
+                new BackupMeta(Lists.newArrayList(expectedRestoreTbl), Lists.newArrayList()));
+        byte[] creationJournal = journalOf(job);
+
+        List<byte[]> stateChangeJournals = logStateChangeJournals();
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+            Assert.assertTrue(job.getStatus().ok());
+            Deencapsulation.invoke(job, "waitingAllDownloadFinished");
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+        }
+        Assert.assertEquals(2, stateChangeJournals.size());
+
+        // the COMMIT state change can't be applied to a job which has not replayed the DOWNLOAD one
+        RestoreJob pendingJob = RestoreJob.read(journalInput(creationJournal));
+        pendingJob.setEnv(env);
+        RestoreJobStateChange commit = readStateChangeJournal(out -> out.write(stateChangeJournals.get(1)));
+        Assert.assertThrows(IllegalStateException.class, () -> pendingJob.replayStateChange(commit));
+    }
+
+    // The DOWNLOAD state change is logged the same way as the whole job: see the DOWNLOAD journal cases above.
+    @Test
+    public void testDownloadStateChangeIsNotLoggedAfterRestoredViewIsDropped() {
+        prepareDownloadOfRestoredTable();
+        View restoredView = prepareDownloadOfRestoredView();
+        List<Writable> journals = logDownloadStateChanges();
+
+        // DROP VIEW needs no FORCE, and the view is not in the file mapping
+        afterEachStateChangeSerialization(num -> db.unregisterTable(restoredView.getName()));
+
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+        }
+        Assert.assertEquals(Status.ErrCode.NOT_FOUND, job.getStatus().getErrCode());
+        Assert.assertTrue(journals.isEmpty());
+        boolean skipped = Deencapsulation.getField(job, "isDownloadJournalSkipped");
+        Assert.assertTrue(skipped);
+    }
+
+    @Test
+    public void testDownloadStateChangeCarriesViewAlteredWhileSerialized() throws Exception {
+        prepareDownloadOfRestoredTable();
+        View restoredView = prepareDownloadOfRestoredView();
+        List<Writable> journals = logDownloadStateChanges();
+
+        // ALTER VIEW commits right after the state change has been serialized for the first time
+        AtomicInteger serializedNum = afterEachStateChangeSerialization(num -> {
+            if (num == 1) {
+                alterViewComment(restoredView, "after");
+            }
+        });
+
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+        }
+        Assert.assertTrue(job.getStatus().ok());
+        Assert.assertEquals(2, serializedNum.get());
+        Assert.assertEquals(1, journals.size());
+        Assert.assertTrue(journals.get(0) instanceof SerializedJournalEntity);
+        Assert.assertEquals(OperationType.OP_RESTORE_JOB_STATE,
+                ((SerializedJournalEntity) journals.get(0)).getOpCode());
+
+        RestoreJobStateChange replayed = readStateChangeJournal(journals.get(0));
+        Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, replayed.getState());
+        Table replayedView = replayed.restoredTbls.stream()
+                .filter(tbl -> tbl.getId() == restoredView.getId()).findFirst().get();
+        Assert.assertEquals("after", replayedView.getComment());
+    }
+
+    @Test
+    public void testDownloadStateChangeWithRestoredResourceIsLeftToFlusher() throws Exception {
+        prepareDownloadOfRestoredTable();
+        job.restoredResources.add(new OdbcCatalogResource("test_restored_resource"));
+
+        List<Writable> journals = Lists.newArrayList();
+        List<Integer> serializedNumWhenQueued = Lists.newArrayList();
+        List<Boolean> couldWriteLockWhileWritten = Lists.newArrayList();
+        AtomicInteger serializedNum = afterEachStateChangeSerialization(num -> { });
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                times = 0;
+
+                editLog.logRestoreJobStateChange((Writable) any, (Runnable) any);
+                times = 1;
+                result = new Delegate() {
+                    public void logRestoreJobStateChange(Writable journal, Runnable afterQueued) throws Exception {
+                        journals.add(journal);
+                        afterQueued.run();
+                        serializedNumWhenQueued.add(serializedNum.get());
+                        // the flusher
+                        readStateChangeJournal(journal);
+                        couldWriteLockWhileWritten.add(canWriteLock(db, expectedRestoreTbl));
+                    }
+                };
+            }
+        };
+
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+        }
+        Assert.assertTrue(job.getStatus().ok());
+        Assert.assertTrue(journals.get(0) instanceof RestoreJobStateChange);
+        // only by the flusher, which writes it under the locks
+        Assert.assertEquals(Lists.newArrayList(0), serializedNumWhenQueued);
+        Assert.assertEquals(1, serializedNum.get());
+        Assert.assertEquals(Lists.newArrayList(false), couldWriteLockWhileWritten);
+        Assert.assertTrue(canWriteLock(db, expectedRestoreTbl));
+    }
+
+    @Test
+    public void testDownloadStateChangeCarriesTaintClearedPartitions() throws Exception {
+        byte[] creationJournal = journalOf(job);
+        prepareDownloadOfRestoredTable();
+        Partition localPart = prepareDownloadOfOverwrittenPartition(true);
+
+        List<Writable> journals = Lists.newArrayList();
+        List<RestoreJobStateChange> replayed = Lists.newArrayList();
+        new Expectations() {
+            {
+                editLog.logRestoreJob((Writable) any, (Runnable) any);
+                times = 0;
+
+                editLog.logRestoreJobStateChange((Writable) any, (Runnable) any);
+                times = 1;
+                result = new Delegate() {
+                    public void logRestoreJobStateChange(Writable journal, Runnable afterQueued) throws Exception {
+                        journals.add(journal);
+                        afterQueued.run();
+                        replayed.add(readStateChangeJournal(journal));
+                    }
+                };
+            }
+        };
+
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+        } finally {
+            Config.enable_restore_job_state_journal = false;
+        }
+        Assert.assertTrue(job.getStatus().ok());
+        // a job with a taint to clear leaves its journal to the flusher, so the journal is serialized after the clear
+        Assert.assertTrue(journals.get(0) instanceof RestoreJobStateChange);
+        Assert.assertFalse(PartitionStateToken.isTainted(localPart));
+        Assert.assertEquals(Sets.newHashSet(localPart.getId()), replayed.get(0).taintClearedPartitionIds);
+
+        // a follower has replayed the operation that tainted the partition, then replays the DOWNLOAD state change
+        Database followerDb = mockFollowerDb();
+        Partition followerPart = ((OlapTable) followerDb.getTableNullable(CatalogMocker.TEST_TBL_ID))
+                .getPartition(localPart.getId());
+        PartitionStateToken.taint(followerPart);
+        RestoreJob followerJob = RestoreJob.read(journalInput(creationJournal));
+        followerJob.setEnv(env);
+        followerJob.replayStateChange(replayed.get(0));
+        Assert.assertFalse(PartitionStateToken.isTainted(followerPart));
     }
 }
