@@ -238,6 +238,8 @@ public class StatementContext implements Closeable {
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     private final Map<PreloadedRowCountKey, Long> preloadedRowCounts = new HashMap<>();
+    private final Set<PreloadedRowCountKey> asyncPreloadedRowCounts = new HashSet<>();
+    private final Map<List<String>, LogicalPlan> preloadViewPlans = new HashMap<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
     // if greater than 0 means the duration has used
@@ -306,13 +308,12 @@ public class StatementContext implements Closeable {
         } else if (SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD.equals(name)) {
             // A disabling hint in any query block is enough to leave validation to the native scan.
             paimonSnapshotPreloadDisabledByHint |= VariableMgr.isFalseValue(value.get());
-        } else if (SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC.equals(name)) {
-            if (VariableMgr.isTrueValue(value.get())) {
-                fetchHiveRowCountSyncHint = Boolean.TRUE;
-            } else if (VariableMgr.isFalseValue(value.get())) {
-                fetchHiveRowCountSyncHint = Boolean.FALSE;
-            }
         }
+    }
+
+    /** Record effective fetch_hive_row_count_sync hint resolved in analyzer order. */
+    public void setFetchHiveRowCountSyncHint(Boolean fetchHiveRowCountSyncHint) {
+        this.fetchHiveRowCountSyncHint = fetchHiveRowCountSyncHint;
     }
 
     public boolean isExternalMetadataPreloadDisabledByHint() {
@@ -732,6 +733,8 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
+        asyncPreloadedRowCounts.clear();
+        preloadViewPlans.clear();
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
@@ -973,9 +976,10 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null) {
             return;
         }
-        preloadedRowCounts.put(
-                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()),
-                rowCount);
+        PreloadedRowCountKey key =
+                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId());
+        preloadedRowCounts.put(key, rowCount);
+        asyncPreloadedRowCounts.remove(key);
     }
 
     /** Return the statement-pinned row count if preloaded before table locks. */
@@ -986,6 +990,44 @@ public class StatementContext implements Closeable {
         Long rowCount = preloadedRowCounts.get(
                 new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
         return rowCount == null ? OptionalLong.empty() : OptionalLong.of(rowCount);
+    }
+
+    /** Mark an external table whose row count load was submitted asynchronously before locks. */
+    public void markAsyncPreloadedRowCount(ExternalTable table) {
+        if (table == null || table.getCatalog() == null) {
+            return;
+        }
+        asyncPreloadedRowCounts.add(
+                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
+    }
+
+    /** Return whether this table's row count was submitted asynchronously before table locks. */
+    public boolean isAsyncPreloadedRowCount(ExternalTable table) {
+        if (table == null || table.getCatalog() == null || asyncPreloadedRowCounts.isEmpty()) {
+            return false;
+        }
+        return asyncPreloadedRowCounts.contains(
+                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
+    }
+
+    /** Cache parsed view plan during table collection for analyzer-order hint resolution. */
+    public void putPreloadViewPlan(List<String> qualifier, LogicalPlan plan) {
+        if (qualifier != null && plan != null) {
+            preloadViewPlans.put(ImmutableList.copyOf(qualifier), plan);
+        }
+    }
+
+    /** Return whether any parsed view plans were collected for hint resolution. */
+    public boolean hasPreloadViewPlans() {
+        return !preloadViewPlans.isEmpty();
+    }
+
+    /** Return the cached parsed view plan for a qualified view name, or null if absent. */
+    public LogicalPlan getPreloadViewPlan(List<String> qualifier) {
+        if (qualifier == null || preloadViewPlans.isEmpty()) {
+            return null;
+        }
+        return preloadViewPlans.get(qualifier);
     }
 
     public boolean shouldSkipRowCountPreload() {

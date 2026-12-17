@@ -34,6 +34,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -470,10 +471,14 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
     private double getExternalOrOtherTableRowCount(TableIf table) {
         if (cascadesContext != null && cascadesContext.getStatementContext() != null
                 && table instanceof ExternalTable) {
-            OptionalLong preloaded = cascadesContext.getStatementContext()
-                    .getPreloadedRowCount((ExternalTable) table);
+            ExternalTable externalTable = (ExternalTable) table;
+            StatementContext statementContext = cascadesContext.getStatementContext();
+            OptionalLong preloaded = statementContext.getPreloadedRowCount(externalTable);
             if (preloaded.isPresent()) {
                 return preloaded.getAsLong();
+            }
+            if (statementContext.isAsyncPreloadedRowCount(externalTable)) {
+                return externalTable.getCachedRowCountIfPresent();
             }
         }
         return table.getRowCount();

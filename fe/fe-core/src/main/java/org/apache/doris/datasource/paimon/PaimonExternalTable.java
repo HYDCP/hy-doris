@@ -299,6 +299,8 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         long rowCount = rowCountCache.getCachedRowCount(catalogId, dbId, id, sync);
         if (sync || rowCount != UNKNOWN_ROW_COUNT) {
             statementContext.putPreloadedRowCount(this, rowCount);
+        } else {
+            statementContext.markAsyncPreloadedRowCount(this);
         }
     }
 

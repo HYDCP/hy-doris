@@ -236,6 +236,19 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         // Default no-op; subclasses can opt in to pre-lock row count loading.
     }
 
+    /**
+     * Return the cached row count if already loaded, or UNKNOWN_ROW_COUNT without blocking.
+     */
+    public long getCachedRowCountIfPresent() {
+        try {
+            makeSureInitialized();
+        } catch (Exception e) {
+            LOG.warn("Failed to initialize table {}.{}.{}", catalog.getName(), dbName, name, e);
+            return TableIf.UNKNOWN_ROW_COUNT;
+        }
+        return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), dbId, id);
+    }
+
     @Override
     public long getRowCount() {
         ConnectContext context = ConnectContext.get();
@@ -243,6 +256,9 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
             OptionalLong preloaded = context.getStatementContext().getPreloadedRowCount(this);
             if (preloaded.isPresent()) {
                 return preloaded.getAsLong();
+            }
+            if (context.getStatementContext().isAsyncPreloadedRowCount(this)) {
+                return getCachedRowCountIfPresent();
             }
         }
         // Return -1 if makeSureInitialized throw exception.

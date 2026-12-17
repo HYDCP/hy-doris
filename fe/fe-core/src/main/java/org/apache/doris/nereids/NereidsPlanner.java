@@ -378,6 +378,9 @@ public class NereidsPlanner extends Planner {
         }
         PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.COLLECT_TABLES,
                 () -> keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector().collect()));
+        statementContext.setFetchHiveRowCountSyncHint(
+                PreloadExternalMetadata.resolveEffectiveFetchHiveRowCountSyncHint(
+                        cascadesContext.getRewritePlan(), statementContext));
         Supplier<ExternalMetadataPreloadResult> preload =
                 () -> new PreloadExternalMetadata().executePreload(statementContext);
         if (!willOptimize(level)) {
