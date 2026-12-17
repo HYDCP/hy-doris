@@ -26,6 +26,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.PlannerHook;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.StatementContext.TableFrom;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
@@ -220,7 +221,14 @@ public class CollectRelation implements AnalysisRuleFactory {
             cascadesContext.getStatementContext().getInsertTargetSchema().addAll(table.getFullSchema());
         }
         if (table instanceof View) {
-            parseAndCollectFromView(tableQualifier, (View) table, cascadesContext);
+            StatementContext statement = cascadesContext.getStatementContext();
+            int hintsBefore = statement.getFetchHiveRowCountSyncHintCount();
+            LogicalPlan viewPlan = parseAndCollectFromView(tableQualifier, (View) table, cascadesContext);
+            // The count includes nested views. Keep only the paths that lead to a row count hint.
+            if (unboundRelation.isPresent() && statement.getFetchHiveRowCountSyncHintCount() > hintsBefore
+                    && cascadesContext.getConnectContext().getSessionVariable().isEnablePreloadExternalMetadata()) {
+                statement.putPreloadViewPlan(unboundRelation.get(), viewPlan);
+            }
         }
     }
 
@@ -267,7 +275,7 @@ public class CollectRelation implements AnalysisRuleFactory {
         }
     }
 
-    private void parseAndCollectFromView(List<String> tableQualifier, View view, CascadesContext parentContext) {
+    private LogicalPlan parseAndCollectFromView(List<String> tableQualifier, View view, CascadesContext parentContext) {
         Pair<String, Long> viewInfo = parentContext.getStatementContext().getAndCacheViewInfo(tableQualifier, view);
         long originalSqlMode = parentContext.getConnectContext().getSessionVariable().getSqlMode();
         parentContext.getConnectContext().getSessionVariable().setSqlMode(viewInfo.second);
@@ -280,11 +288,11 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (parsedViewPlan instanceof UnboundResultSink) {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
         }
-        parentContext.getStatementContext().putPreloadViewPlan(tableQualifier, parsedViewPlan);
         CascadesContext viewContext = CascadesContext.initContext(
                 parentContext.getStatementContext(), parsedViewPlan, PhysicalProperties.ANY);
         viewContext.keepOrShowPlanProcess(parentContext.showPlanProcess(),
                 () -> viewContext.newTableCollector().collect());
         parentContext.addPlanProcesses(viewContext.getPlanProcesses());
+        return parsedViewPlan;
     }
 }

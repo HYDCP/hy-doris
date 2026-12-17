@@ -39,11 +39,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalView;
-import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -59,10 +60,12 @@ import java.util.concurrent.atomic.AtomicReference;
 public class PreloadExternalMetadata {
     private static final Logger LOG = LogManager.getLogger(PreloadExternalMetadata.class);
 
-    /**
-     * Execute external metadata preload after relation collection and before internal table locks.
-     */
     public ExternalMetadataPreloadResult executePreload(StatementContext statementContext) {
+        return executePreload(statementContext, null);
+    }
+
+    /** Execute external metadata preload after relation collection and before internal table locks. */
+    public ExternalMetadataPreloadResult executePreload(StatementContext statementContext, Plan plan) {
         long preloadStartTime = TimeUtils.getStartTimeMs();
         Optional<String> skipReason = getSkipReason(statementContext);
         if (skipReason.isPresent()) {
@@ -75,13 +78,16 @@ public class PreloadExternalMetadata {
         }
 
         return PlanningDiagnostics.phase(statementContext.getConnectContext(), Phase.PRELOAD_METADATA,
-                () -> preloadTables(statementContext, preloadStartTime));
+                () -> preloadTables(statementContext, plan, preloadStartTime));
     }
 
-    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, long preloadStartTime) {
+    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, Plan plan,
+            long preloadStartTime) {
+        // Resolve hints once, only when a Paimon table actually needs row count preloading.
+        Supplier<Boolean> fetchSync = Suppliers.memoize(() -> resolveFetchSync(plan, statementContext));
         int preloadedTableCount = 0;
         for (ExternalTablePreloadInfo preloadInfo : statementContext.getExternalTablePreloadInfos()) {
-            if (preloadExternalTable(statementContext, preloadInfo)) {
+            if (preloadExternalTable(statementContext, preloadInfo, fetchSync)) {
                 preloadedTableCount++;
             }
         }
@@ -106,7 +112,8 @@ public class PreloadExternalMetadata {
         return Optional.empty();
     }
 
-    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo) {
+    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo,
+            Supplier<Boolean> fetchSync) {
         ExternalTable table = preloadInfo.getTable();
         if (!table.supportsExternalMetadataPreload()) {
             if (LOG.isDebugEnabled()) {
@@ -139,9 +146,7 @@ public class PreloadExternalMetadata {
                 && !statementContext.isExternalMetadataPreloadDisabledByHint()
                 && table instanceof PaimonExternalTable;
         if (preloadRowCount) {
-            boolean sync = statementContext.isFetchHiveRowCountSync(
-                    statementContext.getConnectContext().getSessionVariable());
-            table.preloadRowCount(statementContext, sync, latestOnlyRelation, presetSnapshot);
+            table.preloadRowCount(statementContext, fetchSync.get(), latestOnlyRelation, presetSnapshot);
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
@@ -206,12 +211,12 @@ public class PreloadExternalMetadata {
      * Resolve the effective SET_VAR(fetch_hive_row_count_sync=...) value in the same 4-phase
      * order used by Analyzer (CTEs -> outer select hints -> views -> expression subqueries).
      */
-    public static Boolean resolveEffectiveFetchHiveRowCountSyncHint(
-            Plan plan, StatementContext statementContext) {
-        if (plan == null) {
-            return null;
+    private static boolean resolveFetchSync(Plan plan, StatementContext statementContext) {
+        boolean sessionValue = statementContext.getConnectContext().getSessionVariable().fetchHiveRowCountSync;
+        if (plan == null || statementContext.getFetchHiveRowCountSyncHintCount() == 0) {
+            return sessionValue;
         }
-        AtomicReference<Boolean> effective = new AtomicReference<>(null);
+        AtomicReference<Boolean> effective = new AtomicReference<>(sessionValue);
         resolveSyncHintInAnalyzerOrder(plan, statementContext, effective);
         return effective.get();
     }
@@ -226,8 +231,7 @@ public class PreloadExternalMetadata {
         // Phase 2: EliminateLogicalSelectHint runs top-down on the remaining query block nodes.
         applySelectHintsTopDown(root, effective);
         // Phase 3: BindRelation expands referenced views bottom-up.
-        if (statementContext != null && statementContext.hasPreloadViewPlans()
-                && statementContext.getConnectContext() != null) {
+        if (statementContext.hasPreloadViewPlans()) {
             applyViewSyncHintsBottomUp(root, statementContext, effective);
         }
         // Phase 4: BindExpression analyzes scalar / IN / EXISTS subqueries bottom-up.
@@ -293,15 +297,9 @@ public class PreloadExternalMetadata {
             applyViewSyncHintsBottomUp(child, statementContext, effective);
         }
         if (node instanceof UnboundRelation) {
-            try {
-                List<String> qualifier = RelationUtil.getQualifierName(
-                        statementContext.getConnectContext(), ((UnboundRelation) node).getNameParts());
-                LogicalPlan viewPlan = statementContext.getPreloadViewPlan(qualifier);
-                if (viewPlan != null) {
-                    resolveSyncHintInAnalyzerOrder(viewPlan, statementContext, effective);
-                }
-            } catch (Exception ignored) {
-                // Analysis will report unresolved relation errors if any.
+            LogicalPlan viewPlan = statementContext.getPreloadViewPlan((UnboundRelation) node);
+            if (viewPlan != null) {
+                resolveSyncHintInAnalyzerOrder(viewPlan, statementContext, effective);
             }
         }
     }
