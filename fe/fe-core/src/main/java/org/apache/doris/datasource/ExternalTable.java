@@ -237,15 +237,10 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
     }
 
     /**
-     * Return the cached row count if already loaded, or UNKNOWN_ROW_COUNT without blocking.
+     * Read only the cache for a matching asynchronous preload. The preload resolved the table IDs
+     * before acquiring plan locks. Reinitializing here could fetch remote metadata after a catalog refresh.
      */
     public long getCachedRowCountIfPresent() {
-        try {
-            makeSureInitialized();
-        } catch (Exception e) {
-            LOG.warn("Failed to initialize table {}.{}.{}", catalog.getName(), dbName, name, e);
-            return TableIf.UNKNOWN_ROW_COUNT;
-        }
         return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), dbId, id);
     }
 

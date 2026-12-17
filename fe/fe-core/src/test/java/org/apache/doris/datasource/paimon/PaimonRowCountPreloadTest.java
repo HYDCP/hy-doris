@@ -742,13 +742,7 @@ public class PaimonRowCountPreloadTest {
 
             // Simulate outer analysis flipping fetchHiveRowCountSync back to true after preload.
             sv.fetchHiveRowCountSync = true;
-            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, external.getRowCount());
-            LogicalFileScan scan = new LogicalFileScan(new RelationId(0), external,
-                    Arrays.asList("catalog", "db"), Optional.empty(), Optional.empty(), Optional.empty());
-            CascadesContext cascadesContext = CascadesContext.initContext(stmt, scan, PhysicalProperties.ANY);
-            Assertions.assertEquals(Optional.of("table[t] row count is invalid"),
-                    StatsCalculator.disableJoinReorderIfStatsInvalid(
-                            Collections.singletonList(scan), cascadesContext));
+            assertPendingRowCount(stmt, external);
 
             // Once background load completes, non-blocking reads pick up the completed value with 1 total load.
             releaseLoad.countDown();
@@ -767,6 +761,77 @@ public class PaimonRowCountPreloadTest {
             }
             loaderPool.shutdownNow();
         }
+    }
+
+    @Test
+    public void testCatalogRefreshDuringAsyncRowCountPreload() throws Exception {
+        PaimonExternalCatalog catalog = Mockito.spy(new PaimonExternalCatalog(100L, "catalog", null,
+                ImmutableMap.of("type", "paimon", "paimon.catalog.type", "filesystem",
+                        "warehouse", tempDir.toUri().toString()), ""));
+        Mockito.doNothing().when(catalog).initLocalObjectsImpl();
+        Mockito.doReturn(Collections.singletonList("db")).when(catalog).listDatabaseNames();
+        Mockito.doReturn(Mockito.mock(FileStoreTable.class)).when(catalog)
+                .getPaimonTable(Mockito.any(NameMapping.class));
+        catalog.setInitializedForTest(true);
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable external = Mockito.spy(new PaimonExternalTable(300L, "t", "t", catalog, db));
+        Mockito.doReturn(LogicalFileScan.SelectedPartitions.NOT_PRUNED)
+                .when(external).initSelectedPartitions(Mockito.any());
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        ExternalRowCountCache cache = newRowCountCache(pool, new AtomicReference<>(external));
+        Mockito.doReturn(cache).when(external).getRowCountCache();
+        CountDownLatch loadStarted = new CountDownLatch(1);
+        CountDownLatch releaseLoad = new CountDownLatch(1);
+        Mockito.doAnswer(inv -> {
+            loadStarted.countDown();
+            Assertions.assertTrue(releaseLoad.await(15, TimeUnit.SECONDS));
+            return 1000L;
+        }).when(external).fetchRowCount();
+
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+            SessionVariable sv = stmt.getConnectContext().getSessionVariable();
+            sv.setEnablePreloadExternalMetadata(true);
+            sv.fetchHiveRowCountSync = false;
+            external.preloadRowCount(stmt, false, false, false);
+            Assertions.assertTrue(loadStarted.await(10, TimeUnit.SECONDS));
+            Assertions.assertTrue(stmt.isAsyncPreloadedRowCount(external));
+            Assertions.assertTrue(catalog.getDbForReplay("db").isPresent());
+
+            stmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), newOlapTable());
+            stmt.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            stmt.lock();
+            Assertions.assertTrue(stmt.hasAcquiredPlanLocks());
+            pool.submit(() -> catalog.onRefreshCache(false)).get(10, TimeUnit.SECONDS);
+            // getDbForReplay(String) observes the database cache without populating it.
+            Assertions.assertFalse(catalog.getDbForReplay("db").isPresent());
+            assertPendingRowCount(stmt, external);
+            Assertions.assertFalse(catalog.getDbForReplay("db").isPresent(),
+                    "Reading an in-flight row count must not reload the database under the OLAP read lock");
+
+            releaseLoad.countDown();
+            Assertions.assertEquals(1000L,
+                    cache.getCachedRowCount(catalog.getId(), db.getId(), external.getId(), true));
+            Assertions.assertEquals(1000L, external.getRowCount());
+            Assertions.assertFalse(catalog.getDbForReplay("db").isPresent());
+            Mockito.verify(external, Mockito.times(1)).fetchRowCount();
+        } finally {
+            releaseLoad.countDown();
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+            pool.shutdownNow();
+        }
+    }
+
+    private void assertPendingRowCount(StatementContext stmt, PaimonExternalTable external) {
+        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, external.getRowCount());
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(0), external,
+                Arrays.asList("catalog", "db"), Optional.empty(), Optional.empty(), Optional.empty());
+        CascadesContext context = CascadesContext.initContext(stmt, scan, PhysicalProperties.ANY);
+        Assertions.assertEquals(Optional.of("table[t] row count is invalid"),
+                StatsCalculator.disableJoinReorderIfStatsInvalid(Collections.singletonList(scan), context));
     }
 
     private ExternalRowCountCache newRowCountCache(ExecutorService executor, AtomicReference<TableIf> tableRef) {
