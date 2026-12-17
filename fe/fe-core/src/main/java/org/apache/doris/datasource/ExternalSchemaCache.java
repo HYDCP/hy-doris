@@ -89,6 +89,12 @@ public class ExternalSchemaCache {
         return schemaCache.get(key);
     }
 
+    /** Check for an unexpired entry without invoking the catalog loader or scheduling a refresh. */
+    public Optional<SchemaCacheValue> getSchemaValueIfPresent(SchemaCacheKey key) {
+        Optional<SchemaCacheValue> value = schemaCache.policy().getIfPresentQuietly(key);
+        return value == null ? Optional.empty() : value;
+    }
+
     public void invalidateTableCache(ExternalTable dorisTable) {
         schemaCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getLocalDbName().equals(dorisTable.getDbName())

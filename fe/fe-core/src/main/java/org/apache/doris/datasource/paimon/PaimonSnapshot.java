@@ -19,16 +19,29 @@ package org.apache.doris.datasource.paimon;
 
 import org.apache.paimon.table.Table;
 
+import java.lang.ref.WeakReference;
+
 public class PaimonSnapshot {
     public static long INVALID_SNAPSHOT_ID = -1;
     private final long snapshotId;
     private final long schemaId;
     private final Table table;
+    // The pinned copy is distinct from the original catalog instance. Do not retain evicted tables.
+    private final WeakReference<Table> catalogTable;
 
     public PaimonSnapshot(long snapshotId, long schemaId, Table table) {
+        this(snapshotId, schemaId, table, null);
+    }
+
+    PaimonSnapshot(long snapshotId, long schemaId, Table table, Table catalogTable) {
+        this.catalogTable = new WeakReference<>(catalogTable);
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.table = table;
+    }
+
+    Table getCatalogTable() {
+        return catalogTable.get();
     }
 
     public long getSnapshotId() {

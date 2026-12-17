@@ -312,7 +312,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                     partitionColumns.add(column);
                 }
             }
-            return Optional.of(new PaimonSchemaCacheValue(dorisColumns, partitionColumns, tableSchema));
+            return Optional.of(new PaimonSchemaCacheValue(dorisColumns, partitionColumns, tableSchema, table));
         } catch (Exception e) {
             throw new CacheException("failed to initSchema for: %s.%s.%s.%s",
                     null, getCatalog().getName(), key.getNameMapping().getLocalDbName(),

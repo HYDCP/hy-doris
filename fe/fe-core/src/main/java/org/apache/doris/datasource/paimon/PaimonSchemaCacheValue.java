@@ -21,20 +21,33 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.datasource.SchemaCacheValue;
 
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.Table;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 
 public class PaimonSchemaCacheValue extends SchemaCacheValue {
 
     private List<Column> partitionColumns;
 
+    private final WeakReference<Table> catalogTable;
     private TableSchema tableSchema;
     // Caching TableSchema can reduce the reading of schema files and json parsing.
 
     public PaimonSchemaCacheValue(List<Column> schema, List<Column> partitionColumns, TableSchema tableSchema) {
+        this(schema, partitionColumns, tableSchema, null);
+    }
+
+    PaimonSchemaCacheValue(List<Column> schema, List<Column> partitionColumns, TableSchema tableSchema,
+            Table catalogTable) {
         super(schema);
+        this.catalogTable = new WeakReference<>(catalogTable);
         this.partitionColumns = partitionColumns;
         this.tableSchema = tableSchema;
+    }
+
+    boolean isFrom(Table table) {
+        return table != null && catalogTable.get() == table;
     }
 
     public List<Column> getPartitionColumns() {
