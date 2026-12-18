@@ -872,16 +872,6 @@ public class StatisticsUtil {
         return false;
     }
 
-    public static boolean enableAutoAnalyzeSampleRepair() {
-        try {
-            return findConfigFromGlobalSessionVar(SessionVariable.ENABLE_AUTO_ANALYZE_SAMPLE_REPAIR)
-                    .enableAutoAnalyzeSampleRepair;
-        } catch (Exception e) {
-            LOG.warn("Failed to get enable_auto_analyze_sample_repair", e);
-            return false;
-        }
-    }
-
     public static boolean enableAutoAnalyzeInternalCatalog() {
         try {
             return findConfigFromGlobalSessionVar(
@@ -1154,8 +1144,9 @@ public class StatisticsUtil {
         if (tableStatsStatus.partitionChanged != null && tableStatsStatus.partitionChanged.get()) {
             return true;
         }
-        // Legacy jobs may have copied update counters for large partitions they did not scan.
-        if (includeHugePartitions && !columnStatsMeta.fullPartitionSnapshot) {
+        // A sample can advance the column counter without refreshing the partition snapshot.
+        Long snapshotRows = columnStatsMeta.partitionSnapshotRows;
+        if (includeHugePartitions && (snapshotRows == null || snapshotRows != columnStatsMeta.updatedRows)) {
             return true;
         }
         ConcurrentMap<Long, Long> partitionUpdateRows = columnStatsMeta.partitionUpdateRows;

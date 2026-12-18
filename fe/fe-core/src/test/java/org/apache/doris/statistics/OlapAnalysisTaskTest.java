@@ -36,13 +36,17 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PropertyAnalyzer.AutoAnalyzeMode;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TStorageMedium;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
@@ -64,60 +68,215 @@ import java.util.Set;
 public class OlapAnalysisTaskTest {
 
     @Test
+    public void testFullAfterSampleRemovesReplacedPartitionBeforeMerge() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.replacePartitionAndSample();
+
+        fixture.full();
+        Assertions.assertEquals(Lists.newArrayList("delete:1", "scan:p_new", "merge"), fixture.operations);
+        Assertions.assertEquals(ImmutableSet.of(2L, 3L), fixture.column().partitionUpdateRows.keySet());
+        Assertions.assertFalse(fixture.needsFull());
+    }
+
+    @Test
+    public void testFailedPartitionCleanupIsRetriedBeforeMerge() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.replacePartitionAndSample();
+        fixture.failDelete = true;
+        Assertions.assertThrows(DdlException.class, fixture::full);
+        Assertions.assertTrue(fixture.column().partitionUpdateRows.containsKey(1L));
+        Assertions.assertEquals(Collections.singletonList("delete:1"), fixture.operations);
+
+        fixture.failDelete = false;
+        fixture.full();
+        Assertions.assertEquals(Lists.newArrayList("delete:1", "scan:p_new", "merge"), fixture.operations);
+        Assertions.assertFalse(fixture.needsFull());
+    }
+
+    @Test
+    public void testFullRescansWhenTableUpdatesLackPartitionCounters() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.meta.updatedRows.addAndGet(100);
+        Assertions.assertTrue(fixture.needsFull());
+        fixture.full();
+        fixture.assertBothPartitionsScanned();
+        Assertions.assertFalse(fixture.needsFull());
+
+        fixture.full();
+        Assertions.assertEquals(Collections.singletonList("merge"), fixture.operations);
+    }
+
+    @Test
+    public void testFullReusesOnlyWhenAllUpdatesAreAccountedFor() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.meta.updatedRows.addAndGet(100);
+        fixture.meta.partitionUpdateRows.put(2L, 100L);
+        fixture.full();
+        Assertions.assertEquals(Lists.newArrayList("scan:p_keep", "merge"), fixture.operations);
+
+        fixture.meta.updatedRows.addAndGet(100);
+        fixture.meta.partitionUpdateRows.put(2L, 120L);
+        fixture.full();
+        fixture.assertBothPartitionsScanned();
+    }
+
+    @Test
+    public void testSampleCannotHideUntrackedPartitionUpdates() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.meta.updatedRows.addAndGet(100);
+        fixture.sample();
+        Assertions.assertTrue(fixture.needsFull());
+        fixture.full();
+        fixture.assertBothPartitionsScanned();
+        Assertions.assertFalse(fixture.needsFull());
+    }
+
+    @Test
     public void testManualFullAnalyzeRebuildsUnverifiedPartitions() throws Exception {
-        OlapTable table = Mockito.mock(OlapTable.class);
-        MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
-        Mockito.when(table.isPartitionedTable()).thenReturn(true);
-        Mockito.when(table.getName()).thenReturn("t");
-        Mockito.when(table.getPartitionNames()).thenReturn(Collections.singleton("p"));
-        Mockito.when(table.getPartition("p")).thenReturn(new Partition(1, "p", index, null));
-        Mockito.when(index.getRowCount()).thenReturn(Long.MAX_VALUE);
-        TableStatsMeta tableMeta = new TableStatsMeta();
-        tableMeta.partitionUpdateRows.put(1L, 10L);
-        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setIndexId(-1L).setColName("v")
-                .setJobColumns(Collections.singleton(Pair.of("t", "v"))).setPartitionNames(Collections.emptySet())
-                .setEnablePartition(true).setPartitionUpdateRows(tableMeta.partitionUpdateRows);
-        tableMeta.update(builder.setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.SAMPLE).build(), table);
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.meta.update(fixture.job().setAnalysisMethod(AnalysisMethod.SAMPLE).setForceFull(false)
+                .setPartitionUpdateRows(fixture.column().partitionUpdateRows).build(), fixture.table);
+        AnalysisInfoBuilder manual = fixture.job().setJobType(JobType.MANUAL).setForceFull(false);
+        fixture.full(manual.build());
+        fixture.assertBothPartitionsScanned();
+        fixture.full(manual.build());
+        Assertions.assertEquals(Collections.singletonList("merge"), fixture.operations);
+    }
 
-        new MockUp<AnalysisManager>() {
-            @Mock
-            public TableStatsMeta findTableStatsStatus(long tableId) {
-                return tableMeta;
-            }
+    @Test
+    public void testLaterLoadCannotMaskMissingCountersInQueuedJob() throws Exception {
+        PartitionFixture fixture = new PartitionFixture();
+        fixture.meta.updatedRows.addAndGet(100);
+        AnalysisInfo queued = fixture.job().build();
+        fixture.meta.updatedRows.addAndGet(100);
+        fixture.meta.partitionUpdateRows.put(2L, 100L);
+        fixture.full(queued);
+        fixture.assertBothPartitionsScanned();
+        Assertions.assertTrue(fixture.needsFull());
+        fixture.full();
+        Assertions.assertEquals(Lists.newArrayList("scan:p_keep", "merge"), fixture.operations);
+    }
 
-            @Mock
-            public void updatePartitionStatsCache(long catalogId, long dbId, long tableId, long indexId,
-                    Set<String> partitions, String colName) {}
-        };
-        List<String> partitionScans = new ArrayList<>();
-        OlapAnalysisTask task = new OlapAnalysisTask() {
-            @Override
-            protected void deleteNotExistPartitionStats(AnalysisInfo jobInfo) {}
+    private static class PartitionFixture {
+        final OlapTable table = Mockito.mock(OlapTable.class);
+        final TableStatsMeta meta = new TableStatsMeta();
+        final List<String> operations = new ArrayList<>();
+        final Pair<String, String> column = Pair.of("t", "v");
+        final MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
+        boolean failDelete;
 
-            @Override
-            protected Map<String, String> buildSqlParams() {
-                return Maps.newHashMap();
-            }
+        PartitionFixture() {
+            Mockito.when(table.isPartitionedTable()).thenReturn(true);
+            Mockito.when(table.autoAnalyzeEnabled()).thenReturn(true);
+            Mockito.when(table.getName()).thenReturn("t");
+            Mockito.when(table.getRowCount()).thenReturn(200L);
+            Mockito.when(index.getRowCount()).thenReturn(StatisticsUtil.getHugePartitionLowerBoundRows() + 1);
+            setPartitions(1L, "p_old");
+            meta.update(job().setPartitionUpdateRows(ImmutableMap.of(1L, 0L, 2L, 0L)).build(), table);
+            new MockUp<AnalysisManager>() {
+                @Mock
+                public TableStatsMeta findTableStatsStatus(long tableId) {
+                    return meta;
+                }
 
-            @Override
-            protected void runInsert(String sql) {
-                partitionScans.add(sql);
-            }
+                @Mock
+                public void updatePartitionStatsCache(long catalogId, long dbId, long tableId, long indexId,
+                        Set<String> parts, String colName) {}
+            };
+            new MockUp<StatisticsRepository>() {
+                @Mock
+                public void dropPartitionsColumnStatistics(long ctlId, long dbId, long tblId,
+                        String columnCondition, String partitionCondition) throws DdlException {
+                    Assertions.assertEquals(" AND part_id in (1)", partitionCondition);
+                    operations.add("delete:1");
+                    if (failDelete) {
+                        throw new DdlException("partition cleanup failed");
+                    }
+                }
+            };
+        }
 
-            @Override
-            protected void runQuery(String sql) {}
-        };
-        task.info = builder.setJobType(JobType.MANUAL).setAnalysisMethod(AnalysisMethod.FULL).build();
-        task.tbl = table;
-        task.col = new Column("v", PrimitiveType.INT);
-        task.job = new AnalysisJob(task.info, Collections.emptyList());
-        task.doFull();
-        Assertions.assertEquals(1, partitionScans.size());
-        Assertions.assertTrue(partitionScans.get(0).contains("'p' AS `part_name`"));
+        private void setPartitions(long id, String name) {
+            Partition part = new Partition(id, name, index, null);
+            Partition keep = new Partition(2L, "p_keep", index, null);
+            Mockito.when(table.getPartitions()).thenReturn(Lists.newArrayList(part, keep));
+            Mockito.when(table.getPartitionNames()).thenReturn(ImmutableSet.of(name, "p_keep"));
+            Mockito.when(table.getPartition(id)).thenReturn(part);
+            Mockito.when(table.getPartition(2L)).thenReturn(keep);
+            Mockito.when(table.getPartition(name)).thenReturn(part);
+            Mockito.when(table.getPartition("p_keep")).thenReturn(keep);
+        }
 
-        tableMeta.update(task.info, table);
-        task.doFull();
-        Assertions.assertEquals(1, partitionScans.size());
+        AnalysisInfoBuilder job() {
+            return new AnalysisInfoBuilder().setJobType(JobType.SYSTEM).setForceFull(true)
+                    .setAnalysisMethod(AnalysisMethod.FULL).setEnablePartition(true)
+                    .setJobColumns(Collections.singleton(column)).setPartitionNames(Collections.emptySet())
+                    .setIndexId(-1L).setColName("v").setRowCount(200L).setUpdateRows(meta.updatedRows.get())
+                    .setPartitionUpdateRows(meta.partitionUpdateRows);
+        }
+
+        ColStatsMeta column() {
+            return meta.findColumnStatsMeta("t", "v");
+        }
+
+        boolean needsFull() {
+            return StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true);
+        }
+
+        void replacePartitionAndSample() {
+            Mockito.when(table.getPartition(1L)).thenReturn(null);
+            setPartitions(3L, "p_new");
+            meta.partitionChanged.set(true);
+            meta.updatedRows.addAndGet(100);
+            meta.partitionUpdateRows.put(3L, 100L);
+            sample();
+            Assertions.assertFalse(meta.partitionChanged.get());
+            Assertions.assertTrue(needsFull());
+        }
+
+        void sample() {
+            meta.update(job().setAnalysisMethod(AnalysisMethod.SAMPLE).setForceFull(false)
+                    .setEnablePartition(false).build(), table);
+        }
+
+        void full() throws Exception {
+            full(job().build());
+        }
+
+        void full(AnalysisInfo info) throws Exception {
+            operations.clear();
+            OlapAnalysisTask task = new OlapAnalysisTask() {
+                @Override
+                protected Map<String, String> buildSqlParams() {
+                    return Maps.newHashMap();
+                }
+
+                @Override
+                protected void runInsert(String sql) {
+                    for (String partition : table.getPartitionNames()) {
+                        if (sql.contains("'" + partition + "' AS `part_name`")) {
+                            operations.add("scan:" + partition);
+                        }
+                    }
+                }
+
+                @Override
+                protected void runQuery(String sql) {
+                    Assertions.assertTrue(sql.contains("partition_statistics"));
+                    operations.add("merge");
+                }
+            };
+            task.info = info;
+            task.tbl = table;
+            task.col = new Column("v", PrimitiveType.INT);
+            task.job = new AnalysisJob(task.info, Collections.emptyList());
+            task.doFull();
+            meta.update(task.info, table);
+        }
+
+        void assertBothPartitionsScanned() {
+            Assertions.assertEquals(Lists.newArrayList("scan:p_old", "scan:p_keep", "merge"), operations);
+        }
     }
 
     // test manual
@@ -199,8 +358,7 @@ public class OlapAnalysisTaskTest {
             }
 
             @Mock
-            public void runQuery(String sql, boolean sampled) {
-                Assertions.assertTrue(sampled);
+            public void runQuery(String sql) {
                 Assertions.assertEquals("SELECT CONCAT(30001, '-', -1, '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, "
@@ -226,8 +384,7 @@ public class OlapAnalysisTaskTest {
 
         new MockUp<OlapAnalysisTask>() {
             @Mock
-            public void runQuery(String sql, boolean sampled) {
-                Assertions.assertTrue(sampled);
+            public void runQuery(String sql) {
                 Assertions.assertEquals("SELECT CONCAT('30001', '-', '-1', '-', 'null') AS `id`, "
                         + "10001 AS `catalog_id`, 20001 AS `db_id`, 30001 AS `tbl_id`, -1 AS `idx_id`, "
                         + "'null' AS `col_id`, NULL AS `part_id`, ${rowCount} AS `row_count`, ${ndvFunction} as `ndv`, "

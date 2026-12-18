@@ -157,6 +157,20 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         colToColStatsMeta.remove(Pair.of(indexName, colName));
     }
 
+    void invalidateWithoutCatalog(Set<String> columns, boolean partitionsOnly) {
+        userInjected = false;
+        if (!partitionsOnly) {
+            colToColStatsMeta.keySet().removeIf(key -> columns == null || columns.contains(key.second));
+            return;
+        }
+        // Partition IDs cannot be resolved. Force a refresh of these columns' partition baselines only.
+        colToColStatsMeta.forEach((key, meta) -> {
+            if ((columns == null || columns.contains(key.second)) && meta.partitionUpdateRows != null) {
+                meta.partitionUpdateRows.clear();
+            }
+        });
+    }
+
     public Set<Pair<String, String>> analyzeColumns() {
         return colToColStatsMeta.keySet();
     }
@@ -167,20 +181,16 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         if (analyzedJob.userInject) {
             userInjected = true;
         }
-        boolean fullPartitionSnapshot = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
-                && tableIf != null && tableIf.isPartitionedTable();
-        Map<Pair<String, String>, String> repairSources = analyzedJob.sampleRepairSources;
-        Set<Pair<String, String>> unchangedColumns = analyzedJob.sampleRepairUnchangedColumns;
+        Long partitionSnapshotRows = analyzedJob.requiresFullPartitionCoverage() && analyzedJob.enablePartition
+                && tableIf != null && tableIf.isPartitionedTable() ? analyzedJob.updateRows : null;
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
-            String repairSource = repairSources == null ? null : repairSources.get(colPair);
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);
             if (colStatsMeta == null) {
                 colStatsMeta = new ColStatsMeta(analyzedJob.createTime, analyzedJob.analysisMethod,
                         analyzedJob.analysisType, analyzedJob.jobType, 0, analyzedJob.rowCount,
                         analyzedJob.updateRows, analyzedJob.tableVersion,
                         analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null);
-                colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
-                colStatsMeta.sampleRepairSource = repairSource;
+                colStatsMeta.partitionSnapshotRows = partitionSnapshotRows;
                 colToColStatsMeta.put(colPair, colStatsMeta);
             } else {
                 colStatsMeta.updatedTime = analyzedJob.createTime;
@@ -191,15 +201,12 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                 colStatsMeta.rowCount = analyzedJob.rowCount;
                 colStatsMeta.tableVersion = analyzedJob.tableVersion;
                 if (analyzedJob.enablePartition) {
-                    colStatsMeta.fullPartitionSnapshot = false;
+                    colStatsMeta.partitionSnapshotRows = null;
                     if (colStatsMeta.partitionUpdateRows == null) {
                         colStatsMeta.partitionUpdateRows = new ConcurrentHashMap<>();
                     }
                     colStatsMeta.partitionUpdateRows.putAll(analyzedJob.partitionUpdateRows);
-                    colStatsMeta.fullPartitionSnapshot = fullPartitionSnapshot;
-                }
-                if (unchangedColumns == null || !unchangedColumns.contains(colPair)) {
-                    colStatsMeta.sampleRepairSource = repairSource;
+                    colStatsMeta.partitionSnapshotRows = partitionSnapshotRows;
                 }
             }
         }

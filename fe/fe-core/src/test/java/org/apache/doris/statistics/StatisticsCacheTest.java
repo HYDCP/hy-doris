@@ -34,6 +34,7 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.UtFrameUtils;
 
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.thrift.TApplicationException;
@@ -49,6 +50,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 
@@ -63,6 +65,31 @@ public class StatisticsCacheTest {
         } else {
             ctx = ConnectContext.get();
         }
+    }
+
+    @Test
+    public void testCatalogFailureInvalidatesOnlyRequestedKeysIncludingPendingLoads() {
+        StatisticsCache cache = new StatisticsCache();
+        AsyncLoadingCache<StatisticsCacheKey, ?> columns = Deencapsulation.getField(cache, "columnStatisticsCache");
+        AsyncLoadingCache<PartitionColumnStatisticCacheKey, ?> partitions =
+                Deencapsulation.getField(cache, "partitionColumnStatisticCache");
+        cache.updateColStatsCache(1, 2, 3, -1, "c1", ColumnStatistic.UNKNOWN);
+        cache.updateColStatsCache(1, 2, 3, -1, "c2", ColumnStatistic.UNKNOWN);
+        cache.updatePartitionColStatsCache(1, 2, 3, -1, "p1", "c1", PartitionColumnStatistic.UNKNOWN);
+        cache.updatePartitionColStatsCache(1, 2, 4, -1, "p1", "c1", PartitionColumnStatistic.UNKNOWN);
+        PartitionColumnStatisticCacheKey pending = new PartitionColumnStatisticCacheKey(1, 2, 3, -1, "p2", "c1");
+        partitions.put(pending, new CompletableFuture<>());
+
+        cache.invalidateByKey(1, 2, 3, Collections.singleton("c1"), Collections.singleton("p1"));
+        Assertions.assertEquals(2, columns.asMap().size());
+        Assertions.assertEquals(2, partitions.asMap().size());
+        Assertions.assertTrue(partitions.asMap().containsKey(pending));
+
+        cache.invalidateByKey(1, 2, 3, Collections.singleton("c1"), null);
+        Assertions.assertEquals(Collections.singleton(new StatisticsCacheKey(1, 2, 3, -1, "c2")),
+                columns.asMap().keySet());
+        Assertions.assertEquals(Collections.singleton(new PartitionColumnStatisticCacheKey(1, 2, 4, -1, "p1", "c1")),
+                partitions.asMap().keySet());
     }
 
     @Test
