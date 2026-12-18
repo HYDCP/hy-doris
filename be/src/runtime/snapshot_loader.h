@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
@@ -242,6 +243,28 @@ bool is_rowset_file(const std::string& file_name, const std::string& rowset_id);
 Status cut_manifest_to_increment(const SnapshotManifest& manifest, const TabletMetaPB& increment,
                                  const std::vector<std::string>& rowset_ids, SnapshotManifest* cut);
 
+// A set of version ranges [start, end] (both included), which tells whether some range of the set overlaps a
+// query range, in O(log n) after an O(n log n) build, instead of looking at all the ranges for every query.
+// The ranges which start no later than the end of the query are a prefix of the ranges sorted by start, and one
+// of them overlaps the query iff the largest end among them is not less than the start of the query.
+class VersionRangeIndex {
+public:
+    explicit VersionRangeIndex(std::vector<std::pair<int64_t, int64_t>> ranges);
+
+    // Whether some range [s, e] of the set has s <= end and e >= start.
+    bool overlaps(int64_t start, int64_t end) const;
+
+    // The number of ranges looked at by all the overlaps() so far, so that a test can check the complexity.
+    int64_t probes() const { return _probes; }
+
+private:
+    // sorted by start
+    std::vector<std::pair<int64_t, int64_t>> _ranges;
+    // _max_ends[i] is the largest end of _ranges[0 .. i]
+    std::vector<int64_t> _max_ends;
+    mutable int64_t _probes = 0;
+};
+
 // Count the rowsets of the remote tablet which have no lineage match in the local tablet, with the reason.
 // A remote rowset matches if a local rowset has it as source_rowset_id, or it has a local rowset as
 // source_rowset_id, with the same version range. Rowsets without segments and remote storage rowsets
@@ -251,6 +274,8 @@ Status cut_manifest_to_increment(const SnapshotManifest& manifest, const TabletM
 //    this rowset (e.g. the source rowset was compacted in the snapshot);
 //  - no_source_rowset_id: otherwise, a local rowset overlapping its version range has no source, or no
 //    local rowset overlaps it.
+// The lineage is found by id, and the overlaps by VersionRangeIndex, so the cost is O((n + m) log m) for n
+// remote and m local rowsets, whatever the number of the rowsets without match.
 void count_unmatched_rowsets(const TabletMetaPB& local_meta, const TabletMetaPB& remote_meta,
                              SnapshotDownloadStats* stats);
 

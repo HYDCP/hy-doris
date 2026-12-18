@@ -598,6 +598,14 @@ public:
     std::shared_ptr<roaring::Roaring> get_agg_without_cache(const BitmapKey& bmk,
                                                             const int64_t start_version = 0) const;
 
+    /**
+     * Makes get_agg() of this bitmap work like get_agg_without_cache(): nothing of it goes into the
+     * aggregation cache. For a bitmap which is built for one scan and thrown away with it: no one
+     * looks its entries up again, but they take the room of the bitmaps of the tablets which are
+     * read. Call it before the bitmap is shared.
+     */
+    void disable_agg_cache();
+
     void remove_sentinel_marks();
 
     uint64_t get_delete_bitmap_count();
@@ -630,6 +638,8 @@ private:
     DeleteBitmap::Version _get_rowset_cache_version(const BitmapKey& bmk) const;
 
     int64_t _tablet_id;
+    // false: get_agg() does not use the aggregation cache, see disable_agg_cache()
+    bool _use_agg_cache = true;
     mutable std::shared_mutex _rowset_cache_version_lock;
     mutable std::map<RowsetId, std::map<SegmentId, Version>> _rowset_cache_version;
 };

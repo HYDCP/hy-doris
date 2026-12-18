@@ -32,7 +32,9 @@ class StorageEngine;
 // Debug-only, read-only endpoint of the restore reuse prototype:
 //   GET /api/_restore_digest?tablet_id=<id>&version=<v>
 // returns the order-independent logical digest of the tablet at (0, v] as JSON.
-// Debug only, off unless the BE config enable_restore_digest_http_api is true.
+// Debug only, off unless the BE config enable_restore_digest_http_api is true. When it is on the request must
+// authenticate as an admin, whatever enable_all_http_auth says: the API reads whole tablets, and (with
+// prefix_file) local files.
 class RestoreDigestAction final : public HttpHandlerWithAuth {
 public:
     RestoreDigestAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
@@ -42,8 +44,13 @@ public:
 
     void handle(HttpRequest* req) override;
 
-    // The largest decomposed digest file the prefix_file request reads (it is read into memory whole).
-    static constexpr int64_t kMaxPrefixFileBytes = 256LL << 20;
+    // Every request is authenticated while the API is on, even if the other http APIs are not.
+    bool auth_required() const override;
+
+    // The number of threads of a digest computation: the one asked for, at least 1 and at most the BE config
+    // restore_digest_threads, which is what the digest tasks of the BE use, so that a request can not take more
+    // threads than the BE grants to a task.
+    static int clamp_threads(int requested);
 
     // The prefix_file request reads only a regular file under <store>/snapshot/ of one of `store_paths`, of at
     // most `max_bytes`: the debug API must not read any other local file. On success `*real_path` is the
