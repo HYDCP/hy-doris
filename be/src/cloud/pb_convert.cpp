@@ -525,6 +525,9 @@ void doris_tablet_meta_to_cloud(TabletMetaCloudPB* out, const TabletMetaPB& in) 
     if (in.has_restore_stage()) {
         out->mutable_restore_stage()->CopyFrom(in.restore_stage());
     }
+    if (in.has_restore_epoch()) {
+        out->set_restore_epoch(in.restore_epoch());
+    }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
     out->set_time_series_compaction_file_count_threshold(
@@ -596,6 +599,9 @@ void doris_tablet_meta_to_cloud(TabletMetaCloudPB* out, TabletMetaPB&& in) {
     }
     if (in.has_restore_stage()) {
         out->mutable_restore_stage()->CopyFrom(in.restore_stage());
+    }
+    if (in.has_restore_epoch()) {
+        out->set_restore_epoch(in.restore_epoch());
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
@@ -678,6 +684,9 @@ void cloud_tablet_meta_to_doris(TabletMetaPB* out, const TabletMetaCloudPB& in) 
     if (in.has_restore_stage()) {
         out->mutable_restore_stage()->CopyFrom(in.restore_stage());
     }
+    if (in.has_restore_epoch()) {
+        out->set_restore_epoch(in.restore_epoch());
+    }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());
     out->set_time_series_compaction_file_count_threshold(
@@ -749,6 +758,9 @@ void cloud_tablet_meta_to_doris(TabletMetaPB* out, TabletMetaCloudPB&& in) {
     }
     if (in.has_restore_stage()) {
         out->mutable_restore_stage()->CopyFrom(in.restore_stage());
+    }
+    if (in.has_restore_epoch()) {
+        out->set_restore_epoch(in.restore_epoch());
     }
     out->set_compaction_policy(in.compaction_policy());
     out->set_time_series_compaction_goal_size_mbytes(in.time_series_compaction_goal_size_mbytes());

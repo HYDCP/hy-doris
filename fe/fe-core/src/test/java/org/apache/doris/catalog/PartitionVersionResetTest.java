@@ -197,4 +197,41 @@ public class PartitionVersionResetTest {
                 db.getFullName(), table.getName(), 987654321L, 5, false));
         Assertions.assertNull(partition.getVersionResetCommitSeq());
     }
+
+    @Test
+    public void testRestoreEpochPersistenceAndCompatibility() {
+        // Never overwritten by a non-atomic restore: null is omitted from JSON.
+        Assertions.assertNull(partition.getRestoreEpoch());
+        String emptyJson = GsonUtils.GSON.toJson(partition, Partition.class);
+        Assertions.assertFalse(JsonParser.parseString(emptyJson).getAsJsonObject().has("rse"));
+        Assertions.assertNull(GsonUtils.GSON.fromJson(emptyJson, Partition.class).getRestoreEpoch());
+
+        partition.setRestoreEpoch(5000L);
+        boolean oldStreaming = Config.enable_table_meta_streaming_json;
+        try {
+            for (boolean streaming : new boolean[] {false, true}) {
+                Config.enable_table_meta_streaming_json = streaming;
+                String message = "streaming: " + streaming;
+
+                String json = GsonUtils.GSON.toJson(partition, Partition.class);
+                JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+                Assertions.assertEquals(5000L, obj.get("rse").getAsLong(), message);
+
+                Partition read = GsonUtils.GSON.fromJson(json, Partition.class);
+                Assertions.assertEquals(Long.valueOf(5000L), read.getRestoreEpoch(), message);
+
+                String tableJson = GsonUtils.GSON.toJson(table, Table.class);
+                Table readTable = GsonUtils.GSON.fromJson(tableJson, Table.class);
+                Assertions.assertEquals(Long.valueOf(5000L),
+                        ((OlapTable) readTable).getPartition(partition.getId()).getRestoreEpoch(), message);
+
+                // Legacy image without "rse" deserializes as null.
+                obj.remove("rse");
+                Assertions.assertNull(GsonUtils.GSON.fromJson(obj.toString(), Partition.class).getRestoreEpoch(),
+                        message);
+            }
+        } finally {
+            Config.enable_table_meta_streaming_json = oldStreaming;
+        }
+    }
 }

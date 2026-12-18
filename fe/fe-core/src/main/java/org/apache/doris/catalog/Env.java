@@ -2410,7 +2410,7 @@ public class Env {
 
     // load binlogs
     public long loadBinlogs(DataInputStream dis, long checksum) throws IOException {
-        binlogManager.read(dis, checksum);
+        binlogManager.read(dis, checksum, replayedJournalId.get());
         LOG.info("finished replay binlogMgr from image");
         return checksum;
     }

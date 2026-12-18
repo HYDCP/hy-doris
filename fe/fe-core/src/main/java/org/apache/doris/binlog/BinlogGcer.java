@@ -173,6 +173,7 @@ public class BinlogGcer extends MasterDaemon {
 
                 // BE never recycles the versions the partition does not have
                 long version = Math.min(partitionRecord.version, partition.getCachedVisibleVersion());
+                long restoreEpoch = partition.getRestoreEpoch() == null ? 0L : partition.getRestoreEpoch();
 
                 List<MaterializedIndex> indexes = partition.getMaterializedIndices(IndexExtState.VISIBLE);
                 for (MaterializedIndex index : indexes) {
@@ -190,7 +191,7 @@ public class BinlogGcer extends MasterDaemon {
                                 beBinlogGcTaskMap.put(beId, binlogGcTask);
                             }
 
-                            binlogGcTask.addTask(tablet.getId(), version);
+                            binlogGcTask.addTask(tablet.getId(), version, restoreEpoch);
                         }
                     }
                 }

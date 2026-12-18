@@ -2923,6 +2923,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
                 task.setBackupLogicalDigest(getBackupLogicalDigest(backupTabletIds, info.getTabletId()));
             } else {
+                if (!isAtomicRestore && restoredVersionInfo.contains(info.getTblId(), info.getPartitionId())) {
+                    // Non-atomic overwrite of an existing partition reuses tablet ids and can reset versions.
+                    // Record jobId as the tablet's restore epoch on BE so stale in-flight GC_BINLOG tasks are
+                    // rejected even if post-restore writes reach the same version.
+                    task.setRestoreEpoch(jobId);
+                }
                 RestoreReuseResult.Decision kept = getAtomicLocalDecision(info.getTblId(), info.getPartitionId());
                 if (kept != null && kept.kept) {
                     // The snapshot task may have loaded the tablet (restore_reuse_kept_load_at_snapshot), then the
@@ -3041,7 +3047,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
                     // update partition visible version
                     part.updateVersionForRestore(entry.getValue());
-                    part.setVersionResetCommitSeq(versionResetCommitSeq);
+                    // Non-atomic incremental append keeps the existing tablet and appends higher versions on top of
+                    // it, so earlier binlogs still belong to the current version sequence and must remain eligible
+                    // for GC (preserving any earlier reset boundary/epoch if present).
+                    if (!isIncrementalPartition(tblId, partId)) {
+                        part.setVersionResetCommitSeq(versionResetCommitSeq);
+                        part.setRestoreEpoch(jobId);
+                    }
                     long visibleVersion = part.getVisibleVersion();
 
                     // we also need to update the replica version of these overwritten restored partitions
@@ -4564,6 +4576,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 remotePart.setStateToken(null);
                 // the backup is a copy of the source table, whose partitions may have been reset
                 remotePart.setVersionResetCommitSeq(null);
+                remotePart.setRestoreEpoch(null);
             }
         }
     }

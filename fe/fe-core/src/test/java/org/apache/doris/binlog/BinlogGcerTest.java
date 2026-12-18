@@ -229,6 +229,44 @@ public class BinlogGcerTest {
         Assert.assertTrue(e.getMessage(), e.getMessage().contains("partitionId: " + partitionA));
     }
 
+    // GC tasks carry each partition's overwrite-restore epoch (0 when never overwritten by a non-atomic restore),
+    // so BE can reject stale in-flight tasks built before a restore even if post-restore writes reach the same
+    // version.
+    @Test
+    public void testGcTaskCarriesPartitionRestoreEpoch() {
+        a.updateVisibleVersion(4);
+        a.setRestoreEpoch(5000L);
+        a.setVersionResetCommitSeq(baseNum);
+        b.updateVisibleVersion(2);
+        Assert.assertNull(b.getRestoreEpoch());
+
+        Map<Long, BinlogGcTask> tasks = gc(Lists.newArrayList(
+                newUpsertBinlog(baseNum + 1, partitionA, 4),
+                newUpsertBinlog(baseNum + 2, partitionB, 2)), baseNum + 2);
+        assertGcTablets(tasks, tabletA, 4, tabletB, 2);
+
+        for (BinlogGcTask task : tasks.values()) {
+            Map<Long, Long> epochs = Maps.newHashMap();
+            for (TTabletGcBinlogInfo info : task.toThrift().getTabletGcBinlogInfos()) {
+                Assert.assertTrue(info.isSetRestoreEpoch());
+                epochs.put(info.getTabletId(), info.getRestoreEpoch());
+            }
+            Assert.assertEquals(BinlogTestUtils.longMap(tabletA, 5000L, tabletB, 0L), epochs);
+        }
+    }
+
+    // Non-atomic incremental append keeps the existing tablet and does not advance vrcs: when an older binlog
+    // (A v5) expires after A was incrementally appended to v8 with no further writes, FE still sends A <= 5.
+    @Test
+    public void testIncrementalAppendWithoutNewWritesStillRecyclesOldBinlog() {
+        a.updateVersionForRestore(8);
+        Assert.assertNull(a.getVersionResetCommitSeq());
+
+        assertGcTablets(gc(Lists.newArrayList(
+                newUpsertBinlog(baseNum, partitionA, 5)), baseNum),
+                tabletA, 5);
+    }
+
     // A partition with one tablet, which has a replica on each of the two backends.
     private Partition newPartition(long partitionId, long tabletId) {
         MaterializedIndex index = new MaterializedIndex(partitionId + 1000, IndexState.NORMAL);

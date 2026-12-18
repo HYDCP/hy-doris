@@ -273,6 +273,11 @@ public:
         _has_restore_stage = false;
     }
 
+    // The restore epoch (job_id) of the last non-atomic overwrite restore on this tablet (0 if none).
+    // Saved with the tablet meta so it survives restart, compaction, clone and storage migration.
+    int64_t restore_epoch() const { return _restore_epoch; }
+    void set_restore_epoch(int64_t restore_epoch) { _restore_epoch = restore_epoch; }
+
     void set_compaction_policy(std::string compaction_policy) {
         _compaction_policy = compaction_policy;
     }
@@ -374,6 +379,8 @@ private:
     // the evidence of the restore job which loaded the data, see has_restore_stage()
     RestoreStagePB _restore_stage;
     bool _has_restore_stage = false;
+    // the restore epoch (job_id) of the last non-atomic overwrite restore, see restore_epoch()
+    int64_t _restore_epoch = 0;
 
     // meta for compaction
     std::string _compaction_policy;

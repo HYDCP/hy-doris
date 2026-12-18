@@ -85,6 +85,12 @@ public class DBBinlog {
     // syncer id => commit seq
     private Map<String, Long> lockedBinlogs;
 
+    // Conservative binlog GC start boundary for records recovered from an older image written before
+    // Partition#versionResetCommitSeq (vrcs) existed. UPSERT binlogs with commitSeq <= this value are
+    // recycled from FE memory as usual, but are not sent to BE to avoid deleting retained post-reset
+    // binlogs. -1 means all binlogs in this db are covered by vrcs.
+    private long untrackedGcCommitSeq = -1L;
+
     public DBBinlog(BinlogConfigCache binlogConfigCache, TBinlog binlog) {
         lock = new ReentrantReadWriteLock();
         this.dbId = binlog.getDbId();
@@ -125,6 +131,14 @@ public class DBBinlog {
         }
 
         return dbBinlog;
+    }
+
+    public long getUntrackedGcCommitSeq() {
+        return untrackedGcCommitSeq;
+    }
+
+    public void setUntrackedGcCommitSeq(long untrackedGcCommitSeq) {
+        this.untrackedGcCommitSeq = untrackedGcCommitSeq;
     }
 
     // not thread safety, do this without lock
@@ -411,7 +425,7 @@ public class DBBinlog {
         }
 
         for (TableBinlog tableBinlog : tableBinlogs) {
-            BinlogTombstone tombstone = tableBinlog.gc(maxExpiredNum);
+            BinlogTombstone tombstone = tableBinlog.gc(maxExpiredNum, untrackedGcCommitSeq);
             if (tombstone != null) {
                 tombstones.add(tombstone);
             }
@@ -589,7 +603,8 @@ public class DBBinlog {
         for (TableBinlog tableBinlog : tableBinlogs) {
             // step 2.1: gc tableBinlog，and get table tombstone. The binlogs of a table are a subset of
             // allBinlogs, so a table recycles at most the binlogs recycled by the db gc above.
-            BinlogTombstone tableTombstone = tableBinlog.commitSeqGc(lastExpiredBinlog.getCommitSeq());
+            BinlogTombstone tableTombstone = tableBinlog.commitSeqGc(
+                    lastExpiredBinlog.getCommitSeq(), untrackedGcCommitSeq);
             if (tableTombstone != null) {
                 tableTombstones.add(tableTombstone);
             }

@@ -199,15 +199,29 @@ public class TableBinlog {
         }
     }
 
+    private static final class ExpiredUpserts {
+        final List<TBinlog> upserts;
+        final long largestCommitSeq;
+        final long skippedUntrackedUpserts;
+
+        ExpiredUpserts(List<TBinlog> upserts, long largestCommitSeq, long skippedUntrackedUpserts) {
+            this.upserts = upserts;
+            this.largestCommitSeq = largestCommitSeq;
+            this.skippedUntrackedUpserts = skippedUntrackedUpserts;
+        }
+    }
+
     // At most maxExpiredNum binlogs are recycled, the rest are left to the next round so that the
     // write lock is not held for a long time.
     //
     // Returns the UPSERT binlogs recycled and the largest commit seq recycled, or null if no binlog is recycled.
     // The UPSERT binlogs are only collected here, they are parsed after the lock is released, see newTombstone.
+    // UPSERT binlogs with commitSeq <= untrackedGcCommitSeq came from an older image without vrcs tracking and
+    // are skipped rather than collected so BE is not told potentially pre-reset versions.
     // Only the master tells BE the partitions of the UPSERT binlogs, so the replay does not collect them
     // (collectUpserts is false and the list returned is empty).
-    private Pair<List<TBinlog>, Long> getExpiredUpsertsAndLargestCommitSeq(BinlogComparator checker,
-            long maxExpiredNum, boolean collectUpserts) {
+    private ExpiredUpserts getExpiredUpsertsAndLargestCommitSeq(BinlogComparator checker,
+            long maxExpiredNum, boolean collectUpserts, long untrackedGcCommitSeq) {
         Preconditions.checkArgument(maxExpiredNum > 0, "maxExpiredNum must be greater than 0");
         if (binlogs.size() <= 1) {
             return null;
@@ -218,6 +232,7 @@ public class TableBinlog {
         List<TBinlog> expiredUpserts = Lists.newArrayList();
         TBinlog lastExpiredBinlog = null;
         long expiredNum = 0;
+        long skippedUntrackedUpserts = 0;
         while (iter.hasNext()) {
             TBinlog binlog = iter.next();
             if (!checker.isExpired(binlog)) {
@@ -232,7 +247,11 @@ public class TableBinlog {
             --binlog.table_ref;
             binlogSize -= BinlogUtils.getApproximateMemoryUsage(binlog);
             if (collectUpserts && binlog.getType() == TBinlogType.UPSERT) {
-                expiredUpserts.add(binlog);
+                if (binlog.getCommitSeq() <= untrackedGcCommitSeq) {
+                    ++skippedUntrackedUpserts;
+                } else {
+                    expiredUpserts.add(binlog);
+                }
             }
             iter.remove();
             ++expiredNum;
@@ -249,7 +268,7 @@ public class TableBinlog {
         BinlogUtils.removeExpiredPrefix(timestamps, ts -> ts.first <= expiredCommitSeq);
 
         lockedBinlogs.entrySet().removeIf(ent -> ent.getValue() <= expiredCommitSeq);
-        return Pair.of(expiredUpserts, expiredCommitSeq);
+        return new ExpiredUpserts(expiredUpserts, expiredCommitSeq, skippedUntrackedUpserts);
     }
 
     // Build the tombstone of the recycled binlogs. BE only recycles the binlogs of the tablets it is told, so the
@@ -264,9 +283,14 @@ public class TableBinlog {
     // the same reset, so the version of the binlog is the largest of them.
     //
     // Call it without the lock, as it parses the data of the UPSERT binlogs.
-    private BinlogTombstone newTombstone(List<TBinlog> expiredUpserts, long largestCommitSeq) {
-        BinlogTombstone tombstone = new BinlogTombstone(tableId, largestCommitSeq);
-        if (expiredUpserts.isEmpty()) {
+    private BinlogTombstone newTombstone(ExpiredUpserts expired, long untrackedGcCommitSeq) {
+        if (expired.skippedUntrackedUpserts > 0) {
+            LOG.info("gc table binlog skipped {} upsert binlogs from untracked image (commitSeq <= {}). "
+                    + "dbId: {}, tableId: {}",
+                    expired.skippedUntrackedUpserts, untrackedGcCommitSeq, dbId, tableId);
+        }
+        BinlogTombstone tombstone = new BinlogTombstone(tableId, expired.largestCommitSeq);
+        if (expired.upserts.isEmpty()) {
             return tombstone;
         }
 
@@ -274,7 +298,7 @@ public class TableBinlog {
         Map<Long, UpsertRecord.TableRecord.PartitionRecord> partitionRecords = Maps.newHashMap();
         Map<Long, Long> partitionCommitSeqs = Maps.newHashMap();
         // the binlogs are in the order of the commit seq, so a binlog replaces the earlier ones of its partitions
-        for (TBinlog binlog : expiredUpserts) {
+        for (TBinlog binlog : expired.upserts) {
             UpsertRecord upsertRecord = UpsertRecord.fromJson(binlog.getData());
 
             // the binlog is a binlog of this table, so it writes the table
@@ -296,13 +320,17 @@ public class TableBinlog {
                 partitionCommitSeqs);
 
         LOG.info("gc table binlog parsed {} upsert binlogs, merged {} partitions in {} ms. dbId: {}, tableId: {}",
-                expiredUpserts.size(), partitionRecords.size(), System.currentTimeMillis() - startMs, dbId, tableId);
+                expired.upserts.size(), partitionRecords.size(), System.currentTimeMillis() - startMs, dbId, tableId);
         return tombstone;
     }
 
     // this method call when db binlog enable
     public BinlogTombstone commitSeqGc(long expiredCommitSeq) {
-        Pair<List<TBinlog>, Long> tombstoneInfo;
+        return commitSeqGc(expiredCommitSeq, -1L);
+    }
+
+    public BinlogTombstone commitSeqGc(long expiredCommitSeq, long untrackedGcCommitSeq) {
+        ExpiredUpserts tombstoneInfo;
 
         // step 1: get the expired upsert binlogs and dummyBinlog
         lock.writeLock().lock();
@@ -310,7 +338,7 @@ public class TableBinlog {
             BinlogComparator check = (binlog) -> binlog.getCommitSeq() <= expiredCommitSeq;
             // The binlogs of a table are a subset of the db binlogs, so a table recycles at most the
             // binlogs recycled by the db gc, which already limits the recycled number.
-            tombstoneInfo = getExpiredUpsertsAndLargestCommitSeq(check, Long.MAX_VALUE, true);
+            tombstoneInfo = getExpiredUpsertsAndLargestCommitSeq(check, Long.MAX_VALUE, true, untrackedGcCommitSeq);
         } finally {
             lock.writeLock().unlock();
         }
@@ -321,11 +349,15 @@ public class TableBinlog {
             return null;
         }
 
-        return newTombstone(tombstoneInfo.first, tombstoneInfo.second);
+        return newTombstone(tombstoneInfo, untrackedGcCommitSeq);
     }
 
     // this method call when db binlog disable
     public BinlogTombstone gc(long maxExpiredNum) {
+        return gc(maxExpiredNum, -1L);
+    }
+
+    public BinlogTombstone gc(long maxExpiredNum, long untrackedGcCommitSeq) {
         // step 1: get expire time
         BinlogConfig tableBinlogConfig = binlogConfigCache.getTableBinlogConfig(dbId, tableId);
         Boolean isCleanFullBinlog = false;
@@ -347,7 +379,7 @@ public class TableBinlog {
                 isCleanFullBinlog);
 
         // step 2: get the expired upsert binlogs and dummyBinlog
-        Pair<List<TBinlog>, Long> tombstoneInfo;
+        ExpiredUpserts tombstoneInfo;
         lock.writeLock().lock();
         try {
             long expiredCommitSeq = -1;
@@ -384,7 +416,7 @@ public class TableBinlog {
                         || maxBytes < binlogSize
                         || maxHistoryNums < binlogs.size();
             };
-            tombstoneInfo = getExpiredUpsertsAndLargestCommitSeq(check, maxExpiredNum, true);
+            tombstoneInfo = getExpiredUpsertsAndLargestCommitSeq(check, maxExpiredNum, true, untrackedGcCommitSeq);
         } finally {
             lock.writeLock().unlock();
         }
@@ -395,7 +427,7 @@ public class TableBinlog {
             return null;
         }
 
-        return newTombstone(tombstoneInfo.first, tombstoneInfo.second);
+        return newTombstone(tombstoneInfo, untrackedGcCommitSeq);
     }
 
     public void replayGc(long largestExpiredCommitSeq) {
@@ -404,7 +436,7 @@ public class TableBinlog {
             BinlogComparator checker = (binlog) -> binlog.getCommitSeq() <= largestExpiredCommitSeq;
             // The tombstone is bounded by the master, replay it exactly. The recycled UPSERT binlogs are not
             // collected nor parsed, the partitions are only told to BE by the master.
-            getExpiredUpsertsAndLargestCommitSeq(checker, Long.MAX_VALUE, false);
+            getExpiredUpsertsAndLargestCommitSeq(checker, Long.MAX_VALUE, false, -1L);
         } finally {
             lock.writeLock().unlock();
         }

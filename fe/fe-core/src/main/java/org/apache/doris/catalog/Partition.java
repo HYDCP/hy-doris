@@ -124,6 +124,11 @@ public class Partition extends MetaObject {
     // never reset, which is not written to the image.
     @SerializedName(value = "vrcs")
     private Long versionResetCommitSeq;
+    // The job id of the last non-atomic overwrite restore on this partition, null if never overwritten by a
+    // non-atomic restore (not written to the image when null). Sent with BE GC_BINLOG tasks so BE can reject
+    // stale in-flight tasks built before the restore once the tablet meta records the new restore epoch.
+    @SerializedName(value = "rse")
+    private Long restoreEpoch;
 
     protected Partition() {
     }
@@ -528,5 +533,13 @@ public class Partition extends MetaObject {
 
     public void setVersionResetCommitSeq(Long versionResetCommitSeq) {
         this.versionResetCommitSeq = versionResetCommitSeq;
+    }
+
+    public Long getRestoreEpoch() {
+        return restoreEpoch;
+    }
+
+    public void setRestoreEpoch(Long restoreEpoch) {
+        this.restoreEpoch = restoreEpoch;
     }
 }

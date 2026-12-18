@@ -24,6 +24,10 @@ import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
 import org.apache.doris.backup.RestoreReuseShadowStats.L0Verdict;
+import org.apache.doris.binlog.BinlogGcer;
+import org.apache.doris.binlog.BinlogTestUtils;
+import org.apache.doris.binlog.BinlogTombstone;
+import org.apache.doris.binlog.TableBinlog;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -49,7 +53,12 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.task.BinlogGcTask;
+import org.apache.doris.task.DirMoveTask;
+import org.apache.doris.thrift.TBinlog;
+import org.apache.doris.thrift.TMoveDirReq;
 import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.thrift.TTabletGcBinlogInfo;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -358,11 +367,13 @@ public class RestoreLineageTest {
         // resets: the journal ids of the source cluster mean nothing to the restored partitions.
         for (Partition part : tbl2.getPartitions()) {
             part.setVersionResetCommitSeq(123456L);
+            part.setRestoreEpoch(654321L);
         }
         BackupMeta backupMeta = backupMetaWithStaleLineage();
         OlapTable remoteTbl = (OlapTable) backupMeta.getTable(CatalogMocker.TEST_TBL2_NAME);
         for (Partition part : remoteTbl.getPartitions()) {
             Assertions.assertEquals(Long.valueOf(123456L), part.getVersionResetCommitSeq());
+            Assertions.assertEquals(Long.valueOf(654321L), part.getRestoreEpoch());
         }
         RestoreJob restoreJob = newJob(jobInfo, backupMeta, false);
 
@@ -370,6 +381,7 @@ public class RestoreLineageTest {
 
         for (Partition part : remoteTbl.getPartitions()) {
             Assertions.assertNull(part.getVersionResetCommitSeq());
+            Assertions.assertNull(part.getRestoreEpoch());
         }
     }
 
@@ -377,7 +389,7 @@ public class RestoreLineageTest {
     public void testVersionResetCommitSeqOnCommitAndReplay() throws Exception {
         // p1 and p2 exist locally and are overwritten (non-atomic restore): the restore job writes back their
         // versions. The binlogs written before carry the versions of the sequence before it, see
-        // Partition#getVersionResetCommitSeq, the boundary is set for them.
+        // Partition#getVersionResetCommitSeq, the boundary and restore epoch are set for them.
         com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
                 Deencapsulation.getField(job, "restoredVersionInfo");
         restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
@@ -386,6 +398,7 @@ public class RestoreLineageTest {
         Partition untouched = ((OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID))
                 .getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
         Assertions.assertNull(p1().getVersionResetCommitSeq());
+        Assertions.assertNull(p1().getRestoreEpoch());
         Mockito.when(editLog.getMaxJournalId()).thenReturn(777L);
 
         Status st = job.allTabletCommitted(false /* not replay */);
@@ -393,7 +406,10 @@ public class RestoreLineageTest {
         Assertions.assertEquals(SRC_P1_VERSION, p1().getVisibleVersion());
         Assertions.assertEquals(Long.valueOf(777L), p1().getVersionResetCommitSeq());
         Assertions.assertEquals(Long.valueOf(777L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
         Assertions.assertNull(untouched.getVersionResetCommitSeq());
+        Assertions.assertNull(untouched.getRestoreEpoch());
         Mockito.verify(env, Mockito.never()).getReplayedJournalId();
 
         // The follower replays the FINISHED job written above, with the journal it replayed last. The edit log
@@ -401,14 +417,128 @@ public class RestoreLineageTest {
         RestoreJob replayed = writeAndRead(job);
         replayed.setEnv(env);
         p1().setVersionResetCommitSeq(null);
+        p1().setRestoreEpoch(null);
         p2().setVersionResetCommitSeq(5L);
+        p2().setRestoreEpoch(1L);
         Mockito.clearInvocations(editLog);
         Mockito.when(env.getReplayedJournalId()).thenReturn(800L);
         replayed.replayRun();
         Assertions.assertEquals(Long.valueOf(800L), p1().getVersionResetCommitSeq());
         Assertions.assertEquals(Long.valueOf(800L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
         Assertions.assertNull(untouched.getVersionResetCommitSeq());
+        Assertions.assertNull(untouched.getRestoreEpoch());
         Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
+    }
+
+    @Test
+    public void testIncrementalAppendSkipsVersionResetBoundaryAndEpochOnCommitAndReplay() throws Exception {
+        // Non-atomic incremental append keeps the existing tablet and appends (5, 8] on top of it:
+        // p1 is incrementally appended and must keep its existing vrcs/restoreEpoch (null or earlier value),
+        // while p2 is overwritten as a whole and gets the new vrcs/restoreEpoch.
+        RestoreReuseResult reuseResult = new RestoreReuseResult();
+        RestoreReuseResult.Decision incDecision = new RestoreReuseResult.Decision();
+        incDecision.tableId = tbl2.getId();
+        incDecision.partitionId = p1().getId();
+        incDecision.tableName = tbl2.getName();
+        incDecision.partitionName = p1().getName();
+        incDecision.version = 5L;
+        incDecision.targetVersion = 8L;
+        incDecision.incremental = true;
+        incDecision.atomic = false;
+        incDecision.reason = RestoreReuseResult.INCREMENTAL_VERIFIED;
+        reuseResult.addDecision(incDecision);
+
+        RestoreReuseResult.Decision overwriteDecision = new RestoreReuseResult.Decision();
+        overwriteDecision.tableId = tbl2.getId();
+        overwriteDecision.partitionId = p2().getId();
+        overwriteDecision.tableName = tbl2.getName();
+        overwriteDecision.partitionName = p2().getName();
+        overwriteDecision.version = SRC_P2_VERSION;
+        overwriteDecision.incremental = false;
+        overwriteDecision.atomic = false;
+        overwriteDecision.reason = RestoreReuseResult.DOWNLOAD_ROOT_MISMATCH;
+        reuseResult.addDecision(overwriteDecision);
+
+        Deencapsulation.setField(job, "reuseResult", reuseResult);
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p1().getId(), 8L);
+        restoredVersionInfo.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+
+        // Case 1: p1 had no earlier boundary/epoch; after incremental append to v8 with no further writes,
+        // old binlog v5 must still be recycled by BinlogGcer.
+        p1().updateVisibleVersion(5L);
+        p1().setVersionResetCommitSeq(null);
+        p1().setRestoreEpoch(null);
+        Mockito.when(editLog.getMaxJournalId()).thenReturn(900L);
+
+        Status st = job.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertEquals(8L, p1().getVisibleVersion());
+        Assertions.assertNull(p1().getVersionResetCommitSeq());
+        Assertions.assertNull(p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(900L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+
+        // Verify old binlog v5 (commitSeq 100) of p1 is still sent to BE when it expires with no new writes.
+        TBinlog oldUpsert = BinlogTestUtils.newUpsertBinlog(db.getId(), tbl2.getId(), 100L, 100L, p1().getId(), 5L);
+        TableBinlog tableBinlog = new TableBinlog(
+                BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap()), oldUpsert, db.getId(), tbl2.getId());
+        tableBinlog.addBinlog(new TBinlog(oldUpsert));
+        BinlogTombstone tombstone = tableBinlog.commitSeqGc(100L);
+        Assertions.assertNotNull(tombstone);
+        Map<Long, BinlogGcTask> gcTasks = Maps.newHashMap();
+        Deencapsulation.invoke(new BinlogGcer(), "sendTableGcInfoToBe",
+                gcTasks, tbl2, tombstone.getTableVersionMap().get(tbl2.getId()),
+                tombstone.getPartitionCommitSeqMap());
+        Assertions.assertFalse(gcTasks.isEmpty());
+        for (BinlogGcTask task : gcTasks.values()) {
+            List<TTabletGcBinlogInfo> infos = task.toThrift().getTabletGcBinlogInfos();
+            Assertions.assertFalse(infos.isEmpty());
+            for (TTabletGcBinlogInfo info : infos) {
+                Assertions.assertEquals(5L, info.getVersion());
+                Assertions.assertTrue(info.isSetRestoreEpoch());
+                Assertions.assertEquals(0L, info.getRestoreEpoch());
+            }
+        }
+
+        // Case 2: replay path with an earlier boundary/epoch on p1 must preserve them rather than overwriting.
+        RestoreJob replayed = writeAndRead(job);
+        replayed.setEnv(env);
+        p1().setVersionResetCommitSeq(120L);
+        p1().setRestoreEpoch(55L);
+        p2().setVersionResetCommitSeq(null);
+        p2().setRestoreEpoch(null);
+        Mockito.when(env.getReplayedJournalId()).thenReturn(950L);
+        replayed.replayRun();
+        Assertions.assertEquals(Long.valueOf(120L), p1().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(55L), p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(950L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+    }
+
+    @Test
+    public void testDirMoveTaskRestoreEpochInThrift() {
+        DirMoveTask overwriteTask = new DirMoveTask(null, 1L, 10L, 5000L, db.getId(), tbl2.getId(),
+                p1().getId(), 1L, 100L, "/path", 123, true);
+        overwriteTask.setRestoreEpoch(5000L);
+        TMoveDirReq overwriteReq = overwriteTask.toThrift();
+        Assertions.assertTrue(overwriteReq.isSetRestoreEpoch());
+        Assertions.assertEquals(5000L, overwriteReq.getRestoreEpoch());
+
+        // Incremental append task does not send restore_epoch even if set.
+        DirMoveTask incTask = new DirMoveTask(null, 1L, 11L, 5000L, db.getId(), tbl2.getId(),
+                p1().getId(), 1L, 100L, "/path", 123, true);
+        incTask.setIncrementalRange(5L, 8L);
+        TMoveDirReq incReq = incTask.toThrift();
+        Assertions.assertFalse(incReq.isSetRestoreEpoch());
+
+        // Atomic or newly-created partition task without restoreEpoch omits the field.
+        DirMoveTask plainTask = new DirMoveTask(null, 1L, 12L, 5000L, db.getId(), tbl2.getId(),
+                p1().getId(), 1L, 100L, "/path", 123, true);
+        Assertions.assertFalse(plainTask.toThrift().isSetRestoreEpoch());
     }
 
     @Test
