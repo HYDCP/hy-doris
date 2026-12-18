@@ -6796,4 +6796,351 @@ public class RestoreReuseTest {
     public void testRestoreOfAnUnpartitionedTableAsAnAliasStampsItsOnlyPartition() throws Exception {
         restoreSingleTblAndCheckTheStamps(false, "test_tbl_alias");
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // unpartitioned (SinglePartitionInfo) table reuse: state token, logical digest (L0_TABLE),
+    // and incremental append, across DUP_KEYS / UNIQUE_KEYS (MoW) and non-atomic / atomic restore
+    // ---------------------------------------------------------------------------------------------
+
+    private Partition configureSingleTblForReuse(KeysType keysType, boolean mow, long version) {
+        OlapTable single = singleTbl();
+        // remove any staging table left by an earlier atomic sub-case
+        String atomicName = RestoreJob.tableAliasWithAtomicRestore(single.getName());
+        if (db.getTableNullable(atomicName) != null) {
+            db.unregisterTable(atomicName);
+        }
+        Deencapsulation.setField(single, "keysType", keysType);
+        single.setEnableUniqueKeyMergeOnWrite(mow);
+        single.setState(OlapTableState.NORMAL);
+        single.setRestoreSource(null);
+        digestAlgo = mow ? 2 : 1;
+
+        Partition part = single.getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        part.updateVersionForRestore(version);
+        part.setRestoreLineage(null);
+        part.setStateToken(null);
+        for (MaterializedIndex index : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            for (Tablet tablet : index.getTablets()) {
+                for (Replica replica : tablet.getReplicas()) {
+                    replica.updateVersionForRestore(version);
+                    replica.setDataSize(1000);
+                }
+            }
+        }
+        submitted.clear();
+        return part;
+    }
+
+    private BackupJobInfo singleTblReuseBackupJobInfo(long version, boolean withToken, boolean withDigest,
+            boolean withIncremental) {
+        OlapTable single = singleTbl();
+        BackupJobInfo info = singleTblBackupJobInfo(null);
+        BackupOlapTableInfo tblInfo = info.getOlapTableInfo(single.getName());
+        BackupPartitionInfo partInfo = tblInfo.getPartInfo(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        partInfo.version = version;
+        partInfo.stateToken = withToken ? TOKEN_OF_SINGLE : null;
+        if (withDigest) {
+            for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                for (int pos = 0; pos < idxInfo.tabletsOrder.size(); pos++) {
+                    idxInfo.putLogicalDigestAt(pos, LogicalDigestInfo.of(digestAlgo, SIG, ROOT_P1));
+                }
+            }
+        }
+        if (withIncremental) {
+            info.manifestVersion = BackupJobInfo.MANIFEST_VERSION;
+            info.extraInfo = new BackupJobInfo.ExtraInfo();
+            info.extraInfo.token = "token";
+            BackupJobInfo.ExtraInfo.NetworkAddrss addr = new BackupJobInfo.ExtraInfo.NetworkAddrss();
+            addr.ip = "127.0.0.1";
+            addr.port = 8040;
+            info.extraInfo.beNetworkMap.put(1L, addr);
+            for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                idxInfo.manifestRootArray = Lists.newArrayList();
+                StringBuilder present = new StringBuilder();
+                for (BackupTabletInfo tablet : idxInfo.sortedTabletInfoList) {
+                    idxInfo.manifestRootArray.add("m" + tablet.id);
+                    present.append('1');
+                    info.tabletBeMap.put(tablet.id, 1L);
+                    info.tabletSnapshotPathMap.put(tablet.id, "/snapshot/ss");
+                }
+                idxInfo.prefixDigestPresent = present.toString();
+            }
+        }
+        return info;
+    }
+
+    @Test
+    public void testUnpartitionedTableKeptByStateTokenNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_state_token_track = true;
+        Config.enable_restore_atomic_reuse = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    localPart.setStateToken(new PartitionStateToken(TOKEN_OF_SINGLE, V1,
+                            localPart.getVisibleVersionTime()));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V1, true /* token */, false /* digest */, false);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertEquals(RestoreJobState.CREATING, job.getState(), tag);
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    // Finalize decisions: no digest tasks needed, enters SNAPSHOTING directly with KEPT_STATE_TOKEN.
+                    submitted.clear();
+                    Deencapsulation.invoke(job, "allReplicasCreated");
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+                    Assertions.assertTrue(digestTasks(submitted).isEmpty(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getKeptPartitions(), tag);
+                    Assertions.assertEquals(1, result.getDecisions().size(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.kept, tag);
+                    Assertions.assertEquals(RestoreReuseResult.KEPT_STATE_TOKEN, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TOKEN, decision.l0Path, tag);
+                    Assertions.assertEquals(single.getId(), decision.tableId, tag);
+                    Assertions.assertEquals(localPart.getId(), decision.partitionId, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertFalse(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertEquals(0, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertTrue(versionInfo(job).isEmpty(), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableReuseByLogicalDigestAndTableLineageNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        Config.restore_reuse_trust_state_token = false;
+        Config.enable_restore_atomic_reuse = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    // Only table-level RestoreSource (no partition RestoreLineage, no state token):
+                    // forces L0_TABLE -> RestoreReuseJudge.sameRange() on SinglePartitionInfo.
+                    single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V1, false, true /* digest */, false);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    submitted.clear();
+                    toVerifying(job);
+                    List<RestoreDigestTask> tasks = newDigestTasks();
+                    Assertions.assertEquals(replicasOf(localPart), tasks.size(), tag);
+                    for (RestoreDigestTask task : tasks) {
+                        Assertions.assertTrue(job.finishRestoreDigestTask(task, okReport(ROOT_P1, SIG, digestAlgo)),
+                                tag);
+                    }
+                    waitDigests(job);
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getKeptPartitions(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.kept, tag);
+                    Assertions.assertEquals(RestoreReuseResult.KEPT_DIGEST_VERIFIED, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TABLE, decision.l0Path, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertFalse(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertTrue(versionInfo(job).isEmpty(), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableIncrementalAppendNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        Config.restore_reuse_trust_state_token = false;
+        Config.enable_restore_atomic_reuse = true;
+        Config.enable_restore_incremental_append = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    // Table-level relation only, local at V1, backup at V2: exercises L0_TABLE + incremental append.
+                    single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V2, false, true /* digest */,
+                            true /* incremental */);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    submitted.clear();
+                    toVerifying(job);
+                    List<RestoreDigestTask> tasks = newDigestTasks();
+                    Assertions.assertEquals(replicasOf(localPart), tasks.size(), tag);
+                    for (RestoreDigestTask task : tasks) {
+                        Assertions.assertNotNull(task.getPrefixSource(), tag);
+                        Assertions.assertTrue(job.finishRestoreDigestTask(task, prefixReport("OK")), tag);
+                    }
+                    waitDigests(job);
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getIncrementalPartitions(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.incremental, tag);
+                    Assertions.assertEquals(RestoreReuseResult.INCREMENTAL_VERIFIED, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TABLE, decision.l0Path, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getIncrementalAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertTrue(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertNotNull(result.getIncremental(single.getId(), localPart.getId()), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedJudgeChecksStructureDistributionPartitionTypeAndAtomicBinding() {
+        OlapTable single = singleTbl();
+        Partition localPart = configureSingleTblForReuse(KeysType.DUP_KEYS, false, V1);
+        localPart.setStateToken(new PartitionStateToken(TOKEN_OF_SINGLE, V1, localPart.getVisibleVersionTime()));
+        single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+        BackupJobInfo info = singleTblReuseBackupJobInfo(V1, true, true, false);
+        BackupOlapTableInfo tblInfo = info.getOlapTableInfo(single.getName());
+        BackupPartitionInfo partInfo = tblInfo.getPartInfo(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+
+        // Renamed staging/backup UNPARTITIONED table matches sameRange and checkSameStructure.
+        OlapTable renamedBackup = single.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        renamedBackup.setName(RestoreJob.tableAliasWithAtomicRestore(single.getName()));
+        Assertions.assertNull(renamedBackup.getPartition(localPart.getName(), false));
+
+        RestoreReuseJudge.Input in = new RestoreReuseJudge.Input();
+        in.atomicRestore = false;
+        in.level = CheckLevel.FULL;
+        in.jobInfo = info;
+        in.backupTable = tblInfo;
+        in.backupPartition = partInfo;
+        in.localDbId = db.getId();
+        in.localClusterId = LOCAL_CLUSTER;
+        in.localTable = single;
+        in.localPartition = localPart;
+        in.backupOlapTable = renamedBackup;
+        in.localStateToken = TOKEN_OF_SINGLE;
+        in.backupStateToken = TOKEN_OF_SINGLE;
+        in.minPartitionBytes = 100;
+        single.setState(OlapTableState.RESTORE);
+
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        Assertions.assertEquals(RestoreReuseJudge.L0_TOKEN, in.l0Path);
+        Assertions.assertEquals(RestoreReuseShadowStats.L0Verdict.REUSABLE, RestoreReuseJudge.TABLE_L0.check(in));
+
+        // Different distribution (bucket num) on the sole partition is still caught by checkSameStructure.
+        Partition backupPart = renamedBackup.getPartitions().iterator().next();
+        Deencapsulation.setField(backupPart, "distributionInfo", new RandomDistributionInfo(16));
+        Assertions.assertEquals("STRUCTURE_DISTRIBUTION", RestoreReuseJudge.firstRejectByToken(in));
+
+        // Partitioned backup table vs unpartitioned local table is rejected by sameRange.
+        in.backupOlapTable = tbl2;
+        Assertions.assertEquals("STRUCTURE_RANGE", RestoreReuseJudge.firstRejectByToken(in));
+        Assertions.assertEquals(RestoreReuseShadowStats.L0Verdict.PARTITION_MISMATCH,
+                RestoreReuseJudge.TABLE_L0.check(in));
+
+        // checkAtomicBinding matches renamed UNPARTITIONED staging table when tablets and replicas are bound,
+        // and rejects when staging table has no formal partition.
+        OlapTable stagingTbl = single.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        stagingTbl.setName(RestoreJob.tableAliasWithAtomicRestore(single.getName()));
+        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+        Map<Long, RestoreJob.TabletRef> bases = Maps.newHashMap();
+        List<Tablet> localTablets = localPart.getBaseIndex().getTablets();
+        List<Tablet> stagingTablets = stagingPart.getBaseIndex().getTablets();
+        int schemaHash = single.getSchemaHashByIndexId(single.getBaseIndexId());
+        for (int i = 0; i < localTablets.size(); i++) {
+            Tablet localTablet = localTablets.get(i);
+            Tablet stagingTablet = stagingTablets.get(i);
+            List<Replica> localReplicas = localTablet.getReplicas();
+            List<Replica> stagingReplicas = stagingTablet.getReplicas();
+            for (int j = 0; j < localReplicas.size(); j++) {
+                if (j < stagingReplicas.size()) {
+                    stagingReplicas.get(j).setBackendId(localReplicas.get(j).getBackendIdWithoutException());
+                } else {
+                    stagingTablet.addReplica(new Replica(80000L + i * 10L + j,
+                            localReplicas.get(j).getBackendIdWithoutException(), schemaHash, ReplicaState.NORMAL));
+                }
+            }
+            bases.put(stagingTablet.getId(), new RestoreJob.TabletRef(localTablet.getId(), schemaHash));
+        }
+        Assertions.assertNull(RestoreJob.checkAtomicBinding(single, localPart, stagingTbl, bases));
+        stagingTbl.dropPartitionAndReserveTablet(stagingPart.getName());
+        Assertions.assertEquals("ATOMIC_NOT_BOUND_PARTITION",
+                RestoreJob.checkAtomicBinding(single, localPart, stagingTbl, bases));
+    }
 }

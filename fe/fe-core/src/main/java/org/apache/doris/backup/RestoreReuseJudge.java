@@ -32,6 +32,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionStateToken;
+import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.RestoreLineage;
@@ -45,6 +46,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -342,20 +344,48 @@ public final class RestoreReuseJudge {
         }
     };
 
-    // The partition name is the same by the way the local partition is found, compare the partition types and ranges
-    // of the two tables. Unknown is not the same.
+    // Whether the table is unpartitioned (SinglePartitionInfo), whose sole formal partition is renamed together with
+    // the table (e.g. to the atomic restore staging name) and has no PartitionItem in PartitionInfo#idToItem.
+    static boolean isUnpartitioned(OlapTable table) {
+        PartitionInfo info = table == null ? null : table.getPartitionInfo();
+        return info != null && info.getType() == PartitionType.UNPARTITIONED;
+    }
+
+    /**
+     * Find the formal partition of {@code otherTable} that corresponds to {@code localPartition} of {@code localTable}:
+     * when both tables are {@link PartitionType#UNPARTITIONED}, return the sole formal partition of {@code otherTable}
+     * regardless of its current name (an atomic restore renames the staging table, which also renames its sole
+     * partition); otherwise look up by {@code localPartition.getName()}.
+     */
+    static Partition findMatchingPartition(OlapTable localTable, Partition localPartition, OlapTable otherTable) {
+        if (localTable == null || localPartition == null || otherTable == null) {
+            return null;
+        }
+        if (isUnpartitioned(localTable) && isUnpartitioned(otherTable)) {
+            Collection<Partition> partitions = otherTable.getPartitions();
+            return partitions.size() == 1 ? partitions.iterator().next() : null;
+        }
+        return otherTable.getPartition(localPartition.getName(), false);
+    }
+
+    // Compare the partition types and ranges of the two tables. Unknown is not the same. An unpartitioned table
+    // (SinglePartitionInfo) has no PartitionItem in idToItem and its sole partition is renamed together with the
+    // table (e.g. the staging table of an atomic restore), so matching the sole formal partition suffices.
     private static boolean sameRange(Input in) {
         if (in.backupOlapTable == null) {
-            return false;
-        }
-        Partition backupPart = in.backupOlapTable.getPartition(in.localPartition.getName(), false);
-        if (backupPart == null) {
             return false;
         }
         PartitionInfo localInfo = in.localTable.getPartitionInfo();
         PartitionInfo backupInfo = in.backupOlapTable.getPartitionInfo();
         if (localInfo == null || backupInfo == null || localInfo.getType() != backupInfo.getType()) {
             return false;
+        }
+        Partition backupPart = findMatchingPartition(in.localTable, in.localPartition, in.backupOlapTable);
+        if (backupPart == null) {
+            return false;
+        }
+        if (localInfo.getType() == PartitionType.UNPARTITIONED) {
+            return true;
         }
         PartitionItem localItem = localInfo.getItem(in.localPartition.getId());
         PartitionItem backupItem = backupInfo.getItem(backupPart.getId());
@@ -506,8 +536,8 @@ public final class RestoreReuseJudge {
         if (!sameRange(in)) {
             return "STRUCTURE_RANGE";
         }
-        // sameRange found the partition of the same name in the backup
-        Partition backupPart = backup.getPartition(in.localPartition.getName(), false);
+        // sameRange found the matching partition in the backup
+        Partition backupPart = findMatchingPartition(local, in.localPartition, backup);
         if (!in.localPartition.getDistributionInfo().equals(backupPart.getDistributionInfo())) {
             return "STRUCTURE_DISTRIBUTION";
         }

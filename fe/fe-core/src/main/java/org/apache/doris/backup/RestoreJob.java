@@ -3351,11 +3351,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     private Status dropAllNonRestoredTableAndPartitions(Database db) {
         // by the name that the views have once restored, which is the alias if there is one
         Set<String> restoredViews = jobInfo.newBackupObjects.views.stream()
-                .map(view -> restoredTableName(view.name)).collect(Collectors.toSet());
+                .map(view -> tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(view.name)))
+                .collect(Collectors.toSet());
         Map<String, String> backupTableNameByRestoredName = Maps.newHashMapWithExpectedSize(
                 jobInfo.backupOlapTableObjects.size());
         for (String backupTableName : jobInfo.backupOlapTableObjects.keySet()) {
-            backupTableNameByRestoredName.put(restoredTableName(backupTableName), backupTableName);
+            backupTableNameByRestoredName.put(
+                    tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(backupTableName)), backupTableName);
         }
         Map<Long, String> backupTableNameByRestoredId = buildBackupTableNameByRestoredTableId();
 
@@ -3363,6 +3365,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             for (Table table : db.getTables()) {
                 long tableId = table.getId();
                 String tableName = table.getName();
+                String tableNameKey = tableNameMatchKey(tableName);
                 TableType tableType = table.getType();
                 if (tableType == TableType.OLAP) {
                     // The table that this job restored is found by its id, not by its name: it is not under the name
@@ -3370,8 +3373,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     // without restoredOlapTables falls back to the restored name.
                     String backupTableName = backupTableNameByRestoredId != null
                             ? backupTableNameByRestoredId.get(tableId)
-                            : backupTableNameByRestoredName.get(tableName);
-                    if (backupTableName == null && backupTableNameByRestoredName.containsKey(tableName)) {
+                            : backupTableNameByRestoredName.get(tableNameKey);
+                    if (backupTableName == null && backupTableNameByRestoredName.containsKey(tableNameKey)) {
                         // The tables are released before this step, and a DDL has put another table under the name of
                         // a table that this job restored since the job fixed the tables (a follower replays the
                         // journal of that DDL before the job). That table is neither one that this job restored nor
@@ -3391,7 +3394,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                         boolean isForceDrop = false; // move this table into recyclebin.
                         env.getInternalCatalog().dropTableWithoutCheck(db, table, isView, isForceDrop);
                     }
-                } else if (tableType == TableType.VIEW && isCleanTables && !restoredViews.contains(tableName)) {
+                } else if (tableType == TableType.VIEW && isCleanTables && !restoredViews.contains(tableNameKey)) {
                     LOG.info("drop non restored view {}, table id: {}. {}", tableName, tableId, this);
                     boolean isView = false;
                     boolean isForceDrop = false; // move this view into recyclebin.
@@ -3410,8 +3413,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             RestoredOlapTable restored) throws DdlException {
         // An unpartitioned table has only its single partition, which is renamed together with the table when
         // restored as an alias (or lower-cased): it never has excess partitions to clean.
-        if (!isCleanPartitions || table.getPartitionInfo().getType() == PartitionType.UNPARTITIONED
-                || !table.writeLockIfExist()) {
+        if (!isCleanPartitions || !table.isPartitionedTable() || !table.writeLockIfExist()) {
             return;
         }
 
@@ -3815,7 +3817,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                             atomicReject = stagingTbl == null ? "ATOMIC_NOT_BOUND_TABLE"
                                     : checkAtomicBinding(localOlapTbl, localPart, stagingTbl, tabletBases);
                             if (stagingTbl != null) {
-                                stagingPart = stagingTbl.getPartition(partEntry.getKey(), false);
+                                stagingPart = RestoreReuseJudge.findMatchingPartition(
+                                        localOlapTbl, localPart, stagingTbl);
                             }
                         } else if (!restoredVersionInfo.contains(localOlapTbl.getId(), localPart.getId())) {
                             continue;
@@ -3931,7 +3934,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     @VisibleForTesting
     static String checkAtomicBinding(OlapTable localTbl, Partition localPart, OlapTable stagingTbl,
             Map<Long, TabletRef> tabletBases) {
-        Partition stagingPart = stagingTbl.getPartition(localPart.getName(), false);
+        Partition stagingPart = RestoreReuseJudge.findMatchingPartition(localTbl, localPart, stagingTbl);
         if (stagingPart == null) {
             return "ATOMIC_NOT_BOUND_PARTITION";
         }
@@ -4989,10 +4992,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return Status.OK;
     }
 
-    // The name that the table of the backup has once it is restored: the alias if there is one.
-    private String restoredTableName(String backupTableName) {
-        String name = jobInfo.getAliasByOriginNameIfSet(backupTableName);
-        return Env.isStoredTableNamesLowerCase() ? name.toLowerCase() : name;
+    // Normalized table name key for matching restored tables/views under lower_case_table_names = 1 or 2.
+    private static String tableNameMatchKey(String tableName) {
+        return (Env.isStoredTableNamesLowerCase() || Env.isTableNamesCaseInsensitive())
+                ? tableName.toLowerCase() : tableName;
     }
 
     // The OLAP table that the table of the backup is restored as, by name, null if there is none.
