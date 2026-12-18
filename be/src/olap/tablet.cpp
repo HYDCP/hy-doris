@@ -2615,12 +2615,42 @@ void Tablet::set_binlog_config(BinlogConfig binlog_config) {
     tablet_meta()->set_binlog_config(binlog_config);
 }
 
-void Tablet::gc_binlogs(int64_t version) {
+void Tablet::gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch) {
     auto meta = _data_dir->get_meta();
     DCHECK(meta != nullptr);
 
     const auto& tablet_uid = this->tablet_uid();
     const auto tablet_id = this->tablet_id();
+
+    // A non-atomic overwrite restore records its job id as the tablet's restore_epoch when it
+    // reloads the tablet. Any in-flight GC_BINLOG task built by FE before that restore carries an
+    // older restore_epoch and must be skipped, even if post-restore writes have reached the same
+    // or a higher version. Tasks from an older FE do not set restore_epoch (nullopt) and fall back
+    // to the max_version check below.
+    if (restore_epoch.has_value()) {
+        const int64_t current_restore_epoch = this->tablet_meta()->restore_epoch();
+        if (current_restore_epoch > *restore_epoch) {
+            LOG(INFO) << fmt::format(
+                    "skip gc binlog, tablet {} restore epoch {} is newer than task restore epoch "
+                    "{} (version {})",
+                    tablet_id, current_restore_epoch, *restore_epoch, version);
+            return;
+        }
+    }
+
+    // FE tells a version not larger than the visible version of the partition, so a version larger
+    // than the max version of the tablet comes either from a task FE made before a version reset
+    // (e.g., an older FE before restore_epoch, or ADMIN SET PARTITION VERSION), or from a replica
+    // that misses the latest versions. Skip it in both cases: the binlogs are recycled when a later
+    // UPSERT binlog of the partition is recycled.
+    const int64_t max_version = this->max_version().second;
+    if (version > max_version) {
+        LOG(INFO) << fmt::format(
+                "skip gc binlog, version {} is larger than the max version {} of tablet {}",
+                version, max_version, tablet_id);
+        return;
+    }
+
     std::string begin_key = make_binlog_meta_key_prefix(tablet_uid);
     std::string end_key = make_binlog_meta_key_prefix(tablet_uid, version + 1);
     LOG(INFO) << fmt::format("gc binlog meta, tablet_id:{}, begin_key:{}, end_key:{}", tablet_id,

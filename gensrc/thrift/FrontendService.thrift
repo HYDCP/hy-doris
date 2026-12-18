@@ -1391,6 +1391,10 @@ struct TBinlog {
     7: optional i64 belong  // belong == -1 if type is not DUMMY
     8: optional i64 table_ref // only use for gc
     9: optional bool remove_enable_cache
+    // Set on the db dummy binlog when FE writes an image with Partition#versionResetCommitSeq (vrcs)
+    // tracking. UPSERT binlogs with commit_seq <= this value came from an older image without vrcs
+    // tracking and must not trigger BE binlog GC (-1 if none). Absent on images written by older FEs.
+    7601: optional i64 binlog_gc_untracked_commit_seq
 }
 
 struct TGetBinlogResult {

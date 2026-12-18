@@ -424,6 +424,7 @@ TabletMeta::TabletMeta(const TabletMeta& b)
           _binlog_config(b._binlog_config),
           _restore_stage(b._restore_stage),
           _has_restore_stage(b._has_restore_stage),
+          _restore_epoch(b._restore_epoch),
           _compaction_policy(b._compaction_policy),
           _time_series_compaction_goal_size_mbytes(b._time_series_compaction_goal_size_mbytes),
           _time_series_compaction_file_count_threshold(
@@ -803,6 +804,7 @@ void TabletMeta::init_from_pb(const TabletMetaPB& tablet_meta_pb) {
         _restore_stage.Clear();
         _has_restore_stage = false;
     }
+    _restore_epoch = tablet_meta_pb.has_restore_epoch() ? tablet_meta_pb.restore_epoch() : 0;
     _compaction_policy = tablet_meta_pb.compaction_policy();
     _time_series_compaction_goal_size_mbytes =
             tablet_meta_pb.time_series_compaction_goal_size_mbytes();
@@ -900,6 +902,9 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb) {
     _binlog_config.to_pb(tablet_meta_pb->mutable_binlog_config());
     if (_has_restore_stage) {
         *tablet_meta_pb->mutable_restore_stage() = _restore_stage;
+    }
+    if (_restore_epoch > 0) {
+        tablet_meta_pb->set_restore_epoch(_restore_epoch);
     }
     tablet_meta_pb->set_compaction_policy(compaction_policy());
     tablet_meta_pb->set_time_series_compaction_goal_size_mbytes(
@@ -1162,6 +1167,7 @@ bool operator==(const TabletMeta& a, const TabletMeta& b) {
         a._restore_stage.SerializeAsString() != b._restore_stage.SerializeAsString()) {
         return false;
     }
+    if (a._restore_epoch != b._restore_epoch) return false;
     if (a._compaction_policy != b._compaction_policy) return false;
     if (a._time_series_compaction_goal_size_mbytes != b._time_series_compaction_goal_size_mbytes)
         return false;

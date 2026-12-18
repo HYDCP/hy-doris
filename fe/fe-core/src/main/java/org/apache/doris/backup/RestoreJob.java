@@ -2923,6 +2923,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
                 task.setBackupLogicalDigest(getBackupLogicalDigest(backupTabletIds, info.getTabletId()));
             } else {
+                if (!isAtomicRestore && restoredVersionInfo.contains(info.getTblId(), info.getPartitionId())) {
+                    // Non-atomic overwrite of an existing partition reuses tablet ids and can reset versions.
+                    // Record jobId as the tablet's restore epoch on BE so stale in-flight GC_BINLOG tasks are
+                    // rejected even if post-restore writes reach the same version.
+                    task.setRestoreEpoch(jobId);
+                }
                 RestoreReuseResult.Decision kept = getAtomicLocalDecision(info.getTblId(), info.getPartitionId());
                 if (kept != null && kept.kept) {
                     // The snapshot task may have loaded the tablet (restore_reuse_kept_load_at_snapshot), then the
@@ -3024,6 +3030,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
             try {
                 Map<Long, Long> map = restoredVersionInfo.rowMap().get(tblId);
+                // The binlogs written before the versions are reset carry the versions of the sequence before it,
+                // see Partition#getVersionResetCommitSeq. The master takes the largest journal id under the table
+                // lock: it is not smaller than the journal id of any earlier binlog of the table, and the binlogs
+                // written after the reset get a larger one. The replay takes the last journal replayed, which is not
+                // smaller than the master's: the binlogs written after the reset and before the journal of this job
+                // are taken as written before it: they are never deleted by mistake, their BE files are recycled
+                // with a later UPSERT binlog of the partition.
+                long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getEditLog().getMaxJournalId();
                 for (Map.Entry<Long, Long> entry : map.entrySet()) {
                     long partId = entry.getKey();
                     Partition part = olapTbl.getPartition(partId);
@@ -3033,6 +3047,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
                     // update partition visible version
                     part.updateVersionForRestore(entry.getValue());
+                    // Non-atomic incremental append keeps the existing tablet and appends higher versions on top of
+                    // it, so earlier binlogs still belong to the current version sequence and must remain eligible
+                    // for GC (preserving any earlier reset boundary/epoch if present).
+                    if (!isIncrementalPartition(tblId, partId)) {
+                        part.setVersionResetCommitSeq(versionResetCommitSeq);
+                        part.setRestoreEpoch(jobId);
+                    }
                     long visibleVersion = part.getVisibleVersion();
 
                     // we also need to update the replica version of these overwritten restored partitions
@@ -4553,6 +4574,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             for (Partition remotePart : ((OlapTable) remoteTbl).getAllPartitions()) {
                 remotePart.setRestoreLineage(null);
                 remotePart.setStateToken(null);
+                // the backup is a copy of the source table, whose partitions may have been reset
+                remotePart.setVersionResetCommitSeq(null);
+                remotePart.setRestoreEpoch(null);
             }
         }
     }

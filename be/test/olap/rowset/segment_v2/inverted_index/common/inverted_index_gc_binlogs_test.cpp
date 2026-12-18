@@ -171,4 +171,220 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_test) {
     test(InvertedIndexStorageFormatPB::V2);
 }
 
+// A gc task FE made before a restore reset the partition to a lower version names a version larger
+// than any version of the tablet that replaced it. It must not recycle the binlogs of the tablet.
+TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_version_larger_than_max_version) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(30, 30));
+    tablet_meta.get()->_tablet_id = 300;
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    RowsetSharedPtr rowset;
+    const auto& res =
+            RowsetFactory::create_rowset_writer(*_engine_ref, rowset_writer_context(), false);
+    EXPECT_TRUE(res.has_value()) << res.error();
+    const auto& rowset_writer = res.value();
+    Block block = _tablet_schema->create_block();
+    auto columns = block.mutate_columns();
+    vectorized::Field key = 10;
+    vectorized::Field v1 = "v1";
+    columns[0]->insert(key);
+    columns[1]->insert(v1);
+    EXPECT_TRUE(rowset_writer->add_block(&block).ok());
+    EXPECT_TRUE(rowset_writer->flush().ok());
+    EXPECT_TRUE(rowset_writer->build(rowset).ok());
+    EXPECT_TRUE(rowset->add_to_binlog().ok());
+    EXPECT_TRUE(_tablet->add_rowset(rowset).ok());
+    EXPECT_TRUE(RowsetMetaManager::save(_data_dir->get_meta(), _tablet->tablet_uid(),
+                                        rowset->rowset_id(), rowset->rowset_meta()->get_rowset_pb(),
+                                        true)
+                        .ok());
+    _tablet->save_meta();
+
+    const int64_t version = rowset->end_version();
+    ASSERT_EQ(version, _tablet->max_version().second);
+    auto binlog_num = [&]() {
+        RowsetBinlogMetasPB metas_pb;
+        EXPECT_TRUE(_tablet->get_rowset_binlog_metas(Version(0, version), &metas_pb).ok());
+        return metas_pb.rowset_binlog_metas_size();
+    };
+    ASSERT_EQ(1, binlog_num());
+
+    // a version larger than the max version of the tablet is skipped
+    _tablet->gc_binlogs(version + 100);
+    EXPECT_EQ(1, binlog_num());
+
+    // the max version of the tablet is recycled
+    _tablet->gc_binlogs(version);
+    EXPECT_EQ(0, binlog_num());
+}
+
+// Regression test for the same-version race window: a delayed GC_BINLOG task built before an
+// in-place overwrite restore (e.g., A <= v4 with restore_epoch=0) arrives after A was restored
+// to v3 (tablet restore_epoch=5000) and written once to a new v4 (max_version == 4).
+// Even though 4 > 4 is false, BE must skip the stale task based on restore_epoch so the new v4
+// binlog metadata and files remain intact and readable; a task with restore_epoch=5000 recycles it.
+TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_stale_restore_epoch_even_at_same_version) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(40, 40));
+    tablet_meta.get()->_tablet_id = 400;
+    tablet_meta->set_restore_epoch(5000);
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    auto write_version = [&](int64_t ver) {
+        RowsetWriterContext context = rowset_writer_context();
+        context.version = Version(ver, ver);
+        RowsetSharedPtr rowset;
+        const auto& res = RowsetFactory::create_rowset_writer(*_engine_ref, context, false);
+        EXPECT_TRUE(res.has_value()) << res.error();
+        const auto& rowset_writer = res.value();
+        Block block = _tablet_schema->create_block();
+        auto columns = block.mutate_columns();
+        vectorized::Field key = static_cast<int32_t>(ver);
+        vectorized::Field v1 = "v" + std::to_string(ver);
+        columns[0]->insert(key);
+        columns[1]->insert(v1);
+        EXPECT_TRUE(rowset_writer->add_block(&block).ok());
+        EXPECT_TRUE(rowset_writer->flush().ok());
+        EXPECT_TRUE(rowset_writer->build(rowset).ok());
+        EXPECT_TRUE(rowset->add_to_binlog().ok());
+        EXPECT_TRUE(_tablet->add_rowset(rowset).ok());
+        EXPECT_TRUE(RowsetMetaManager::save(_data_dir->get_meta(), _tablet->tablet_uid(),
+                                            rowset->rowset_id(),
+                                            rowset->rowset_meta()->get_rowset_pb(), true)
+                            .ok());
+        return rowset;
+    };
+
+    // Simulate post-restore state: restored up to v3, then written once to a new v4.
+    write_version(3);
+    RowsetSharedPtr new_v4 = write_version(4);
+    _tablet->save_meta();
+    ASSERT_EQ(4, _tablet->max_version().second);
+
+    auto binlog_v4_readable = [&]() {
+        RowsetBinlogMetasPB metas_pb;
+        if (!_tablet->get_rowset_binlog_metas(Version(4, 4), &metas_pb).ok() ||
+            metas_pb.rowset_binlog_metas_size() != 1) {
+            return false;
+        }
+        bool seg_exists = false;
+        auto seg_path = _tablet->get_segment_filepath(new_v4->rowset_id().to_string(),
+                                                      static_cast<int64_t>(0));
+        return io::global_local_filesystem()->exists(seg_path, &seg_exists).ok() && seg_exists;
+    };
+    ASSERT_TRUE(binlog_v4_readable());
+
+    // Delayed GC task from before the restore (restore_epoch=0, version=4 == max_version): must skip.
+    _tablet->gc_binlogs(4, 0);
+    EXPECT_TRUE(binlog_v4_readable());
+
+    // Delayed GC task from an earlier restore epoch (4999 < 5000): must also skip.
+    _tablet->gc_binlogs(4, 4999);
+    EXPECT_TRUE(binlog_v4_readable());
+
+    // Current restore epoch (5000 == 5000): recycles new v4 normally.
+    _tablet->gc_binlogs(4, 5000);
+    EXPECT_FALSE(binlog_v4_readable());
+}
+
+// Rolling upgrade / FE downgrade compatibility: when an older FE sends GC_BINLOG without
+// restore_epoch (nullopt), BE skips the epoch check and falls back to the max_version guard so
+// normal GC is never stuck after an FE downgrade.
+TEST_F(IndexGcBinglogsTest, gc_binlogs_older_fe_without_restore_epoch_keeps_compatibility) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(50, 50));
+    tablet_meta.get()->_tablet_id = 500;
+    tablet_meta->set_restore_epoch(5000);
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    RowsetWriterContext context = rowset_writer_context();
+    context.version = Version(4, 4);
+    RowsetSharedPtr rowset;
+    const auto& res = RowsetFactory::create_rowset_writer(*_engine_ref, context, false);
+    EXPECT_TRUE(res.has_value()) << res.error();
+    const auto& rowset_writer = res.value();
+    Block block = _tablet_schema->create_block();
+    auto columns = block.mutate_columns();
+    vectorized::Field key = 4;
+    vectorized::Field v1 = "v4";
+    columns[0]->insert(key);
+    columns[1]->insert(v1);
+    EXPECT_TRUE(rowset_writer->add_block(&block).ok());
+    EXPECT_TRUE(rowset_writer->flush().ok());
+    EXPECT_TRUE(rowset_writer->build(rowset).ok());
+    EXPECT_TRUE(rowset->add_to_binlog().ok());
+    EXPECT_TRUE(_tablet->add_rowset(rowset).ok());
+    EXPECT_TRUE(RowsetMetaManager::save(_data_dir->get_meta(), _tablet->tablet_uid(),
+                                        rowset->rowset_id(), rowset->rowset_meta()->get_rowset_pb(),
+                                        true)
+                        .ok());
+    _tablet->save_meta();
+
+    auto binlog_num = [&]() {
+        RowsetBinlogMetasPB metas_pb;
+        EXPECT_TRUE(_tablet->get_rowset_binlog_metas(Version(0, 4), &metas_pb).ok());
+        return metas_pb.rowset_binlog_metas_size();
+    };
+    ASSERT_EQ(1, binlog_num());
+
+    // Older FE (nullopt) with version > max_version is still skipped.
+    _tablet->gc_binlogs(10, std::nullopt);
+    EXPECT_EQ(1, binlog_num());
+
+    // Older FE (nullopt) with version <= max_version proceeds despite tablet restore_epoch=5000.
+    _tablet->gc_binlogs(4, std::nullopt);
+    EXPECT_EQ(0, binlog_num());
+}
+
+TEST_F(IndexGcBinglogsTest, tablet_meta_restore_epoch_pb_roundtrip) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(60, 60));
+    tablet_meta.get()->_tablet_id = 600;
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    // Default epoch 0 is omitted from TabletMetaPB.
+    TabletMetaPB pb_zero;
+    tablet_meta->to_meta_pb(&pb_zero);
+    EXPECT_FALSE(pb_zero.has_restore_epoch());
+
+    // Non-zero restore_epoch is persisted and restored across PB roundtrip and copy.
+    tablet_meta->set_restore_epoch(5000);
+    TabletMetaPB pb_set;
+    tablet_meta->to_meta_pb(&pb_set);
+    EXPECT_TRUE(pb_set.has_restore_epoch());
+    EXPECT_EQ(5000, pb_set.restore_epoch());
+
+    TabletMeta restored;
+    restored.init_from_pb(pb_set);
+    EXPECT_EQ(5000, restored.restore_epoch());
+    EXPECT_EQ(*tablet_meta, restored);
+
+    TabletMeta copied(restored);
+    EXPECT_EQ(5000, copied.restore_epoch());
+    EXPECT_EQ(restored, copied);
+
+    copied.set_restore_epoch(6000);
+    EXPECT_NE(restored, copied);
+}
+
 } // namespace doris

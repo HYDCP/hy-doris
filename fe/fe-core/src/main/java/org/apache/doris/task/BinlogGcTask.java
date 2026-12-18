@@ -32,9 +32,14 @@ public class BinlogGcTask extends AgentTask {
     }
 
     public void addTask(long tabletId, long version) {
+        addTask(tabletId, version, 0L);
+    }
+
+    public void addTask(long tabletId, long version, long restoreEpoch) {
         TTabletGcBinlogInfo tabletGcBinlogInfo = new TTabletGcBinlogInfo();
         tabletGcBinlogInfo.setTabletId(tabletId);
         tabletGcBinlogInfo.setVersion(version);
+        tabletGcBinlogInfo.setRestoreEpoch(restoreEpoch);
         tabletGcBinlogInfos.add(tabletGcBinlogInfo);
     }
 

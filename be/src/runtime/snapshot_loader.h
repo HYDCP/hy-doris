@@ -328,12 +328,15 @@ public:
     // An empty snapshot dir (no tablet meta, no data file) is the one of a tablet which the snapshot task loaded
     // from the local source itself (TSnapshotRequest.restore_kept_load): nothing is moved, the evidence of the load
     // of this job in the tablet meta is checked instead, an error with kRestoreNotRetryable if it is not there.
-    Status move(const std::string& snapshot_path, TabletSharedPtr tablet, bool overwrite);
+    Status move(const std::string& snapshot_path, TabletSharedPtr tablet, bool overwrite,
+                int64_t restore_epoch = 0);
 
     // move(), the tablet meta saved with the loaded tablet has restore_stage as the evidence of the restore job
-    // (none if null). The restore stage of the source snapshot is always dropped.
+    // (none if null) and restore_epoch as its non-atomic overwrite restore epoch (0 to clear). The restore stage
+    // and restore epoch of the source snapshot are always dropped.
     Status move_with_restore_stage(const std::string& snapshot_path, TabletSharedPtr tablet,
-                                   bool overwrite, const RestoreStagePB* restore_stage);
+                                   bool overwrite, const RestoreStagePB* restore_stage,
+                                   int64_t restore_epoch = 0);
 
     // Atomic restore with partition level reuse, a tablet whose increment is to be downloaded, or a kept tablet
     // (request.restore_kept_load): the tablet being replaced (request.ref_tablet_id) is the source of the data up to
