@@ -25,6 +25,7 @@ import org.apache.doris.statistics.BasicAsyncCacheLoader;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.google.common.annotations.VisibleForTesting;
 import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -40,6 +41,11 @@ public class ExternalRowCountCache {
     private final AsyncLoadingCache<RowCountKey, Optional<Long>> rowCountCache;
 
     public ExternalRowCountCache(ExecutorService executor) {
+        this(executor, new RowCountCacheLoader());
+    }
+
+    @VisibleForTesting
+    public ExternalRowCountCache(ExecutorService executor, RowCountCacheLoader loader) {
         // 1. set expireAfterWrite to 1 day, avoid too many entries
         // 2. set refreshAfterWrite to 10min(default), so that the cache will be refreshed after 10min
         CacheFactory rowCountCacheFactory = new CacheFactory(
@@ -48,7 +54,7 @@ public class ExternalRowCountCache {
                 Config.max_external_table_row_count_cache_num,
                 false,
                 null);
-        rowCountCache = rowCountCacheFactory.buildAsyncCache(new RowCountCacheLoader(), executor);
+        rowCountCache = rowCountCacheFactory.buildAsyncCache(loader, executor);
     }
 
     @Getter
@@ -81,10 +87,14 @@ public class ExternalRowCountCache {
     }
 
     public static class RowCountCacheLoader extends BasicAsyncCacheLoader<RowCountKey, Optional<Long>> {
+        protected TableIf findTable(RowCountKey rowCountKey) {
+            return StatisticsUtil.findTable(rowCountKey.catalogId, rowCountKey.dbId, rowCountKey.tableId);
+        }
+
         @Override
         protected Optional<Long> doLoad(RowCountKey rowCountKey) {
             try {
-                TableIf table = StatisticsUtil.findTable(rowCountKey.catalogId, rowCountKey.dbId, rowCountKey.tableId);
+                TableIf table = findTable(rowCountKey);
                 return Optional.of(table.fetchRowCount());
             } catch (Exception e) {
                 String message = String.format("Failed to get table row count with catalogId %s, dbId %s, tableId %s. "
@@ -114,12 +124,20 @@ public class ExternalRowCountCache {
      * @return Cached row count or -1 if not exist
      */
     public long getCachedRowCount(long catalogId, long dbId, long tableId) {
+        boolean sync = ConnectContext.get() == null
+                || ConnectContext.get().getSessionVariable().fetchHiveRowCountSync;
+        return getCachedRowCount(catalogId, dbId, tableId, sync);
+    }
+
+    /**
+     * Get cached row count for the given table with an explicit sync/async waiting mode.
+     * @return Cached row count or -1 if not exist or still loading asynchronously
+     */
+    public long getCachedRowCount(long catalogId, long dbId, long tableId, boolean sync) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
         try {
             CompletableFuture<Optional<Long>> f = rowCountCache.get(key);
-            // Get row count synchronously by default.
-            if (ConnectContext.get() == null
-                    || ConnectContext.get().getSessionVariable().fetchHiveRowCountSync) {
+            if (sync) {
                 return f.get().orElse(TableIf.UNKNOWN_ROW_COUNT);
             } else {
                 if (f.isDone()) {
@@ -131,6 +149,38 @@ public class ExternalRowCountCache {
             LOG.warn("Unexpected exception while returning row count", e);
         }
         return TableIf.UNKNOWN_ROW_COUNT;
+    }
+
+    /**
+     * Return a completed cached row count without blocking on a cold or in-flight load.
+     * Still triggers Caffeine's refreshAfterWrite asynchronously when an entry is already completed.
+     */
+    public OptionalLong getCompletedCachedRowCount(long catalogId, long dbId, long tableId) {
+        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
+        try {
+            CompletableFuture<Optional<Long>> existing = rowCountCache.getIfPresent(key);
+            if (existing == null || !existing.isDone() || existing.isCompletedExceptionally()) {
+                return OptionalLong.empty();
+            }
+            Optional<Long> value = existing.getNow(null);
+            if (value == null) {
+                return OptionalLong.empty();
+            }
+            // Preserve Caffeine's refreshAfterWrite trigger without blocking on any reload.
+            rowCountCache.get(key);
+            return OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
+        } catch (Exception e) {
+            LOG.warn("Unexpected exception while reading completed row count", e);
+            return OptionalLong.empty();
+        }
+    }
+
+    /**
+     * Seed the row count cache only when no entry (completed or in-flight) is currently present.
+     */
+    public void putIfAbsent(long catalogId, long dbId, long tableId, long rowCount) {
+        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
+        rowCountCache.asMap().putIfAbsent(key, CompletableFuture.completedFuture(Optional.of(rowCount)));
     }
 
     /**

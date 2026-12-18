@@ -27,6 +27,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -41,6 +42,7 @@ import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.mtmv.MTMVTimestampSnapshot;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.BaseAnalysisTask;
 import org.apache.doris.statistics.ExternalAnalysisTask;
@@ -56,10 +58,16 @@ import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.partition.Partition;
+import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.DelegatedFileStoreTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.tag.Tag;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
 
@@ -68,7 +76,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -173,11 +183,60 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         return new ExternalAnalysisTask(info);
     }
 
+    protected Table getBasePaimonTable() {
+        return paimonTable;
+    }
+
+    @Override
+    protected ExternalRowCountCache getRowCountCache() {
+        return super.getRowCountCache();
+    }
+
     @Override
     public long fetchRowCount() {
         makeSureInitialized();
+        Table effectiveTable = getBasePaimonTable();
+        if (!(effectiveTable instanceof FileStoreTable)) {
+            return UNKNOWN_ROW_COUNT;
+        }
+        FileStoreTable rawTable = (FileStoreTable) effectiveTable;
+        FileStoreTable unwrapped = unwrapToFallbackOrBase(rawTable);
+        if (unwrapped instanceof FallbackReadFileStoreTable
+                || rawTable.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                || unwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+            return UNKNOWN_ROW_COUNT;
+        }
+        CoreOptions options = unwrapped.coreOptions();
+        if (options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                == CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE
+                || options.bucket() == BucketMode.POSTPONE_BUCKET) {
+            return UNKNOWN_ROW_COUNT;
+        }
+        switch (options.startupMode()) {
+            case LATEST:
+            case LATEST_FULL:
+            case FROM_TIMESTAMP:
+            case FROM_SNAPSHOT:
+            case FROM_SNAPSHOT_FULL:
+                break;
+            default:
+                // Incremental, file-creation-time and compacted scans do not necessarily read
+                // a complete snapshot.
+                return UNKNOWN_ROW_COUNT;
+        }
+        if (isBatchScanSkippingLevel0(unwrapped, options)) {
+            // Preserve SELECT privilege checks and positive row-count estimates via split fallback
+            // when snapshot totalRecordCount includes level-0 / deleted records skipped by batch scan.
+            return fetchRowCountFromSplits(rawTable);
+        }
+        FileStoreTable authorizedTable = authorizeAndUnwrap(rawTable);
+        Snapshot snapshot = resolveRowCountSnapshot(authorizedTable, options);
+        return extractRowCountFromSnapshot(snapshot);
+    }
+
+    private long fetchRowCountFromSplits(Table table) {
         long rowCount = 0;
-        List<Split> splits = paimonTable.newReadBuilder().newScan().plan().splits();
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
         for (Split split : splits) {
             rowCount += split.rowCount();
         }
@@ -185,6 +244,190 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             LOG.info("Paimon table {} row count is 0, return -1", name);
         }
         return rowCount > 0 ? rowCount : UNKNOWN_ROW_COUNT;
+    }
+
+    @Override
+    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation,
+            boolean presetSnapshot) {
+        if (statementContext.getPreloadedRowCount(this).isPresent()) {
+            return;
+        }
+        try {
+            makeSureInitialized();
+        } catch (Exception e) {
+            LOG.warn("Failed to initialize table {}.{}.{} during row count preload",
+                    catalog.getName(), dbName, name, e);
+            statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+            return;
+        }
+        ExternalRowCountCache rowCountCache = getRowCountCache();
+        long catalogId = catalog.getId();
+        if (!presetSnapshot) {
+            OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, dbId, id);
+            if (completed.isPresent()) {
+                statementContext.putPreloadedRowCount(this, completed.getAsLong());
+                return;
+            }
+        }
+        if (latestOnlyRelation) {
+            Optional<MvccSnapshot> mvccSnapshot = statementContext.getSnapshot(this);
+            if (mvccSnapshot.isPresent() && mvccSnapshot.get() instanceof PaimonMvccSnapshot) {
+                PaimonMvccSnapshot paimonMvcc = (PaimonMvccSnapshot) mvccSnapshot.get();
+                if (paimonMvcc.hasValidationFailure()) {
+                    // Keep deferred validation failure semantics and avoid extra remote I/O before or inside locks.
+                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+                    return;
+                }
+                try {
+                    OptionalLong reused = tryReuseLatestSnapshotRowCount(paimonMvcc);
+                    if (reused.isPresent()) {
+                        long rowCount = reused.getAsLong();
+                        if (!presetSnapshot) {
+                            rowCountCache.putIfAbsent(catalogId, dbId, id, rowCount);
+                        }
+                        statementContext.putPreloadedRowCount(this, rowCount);
+                        return;
+                    }
+                } catch (Exception e) {
+                    LOG.warn("Failed to reuse Paimon snapshot row count for {}.{}.{}, reason: {}",
+                            catalog.getName(), dbName, name, e.getMessage());
+                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+                    return;
+                }
+            }
+        }
+        long rowCount = rowCountCache.getCachedRowCount(catalogId, dbId, id, sync);
+        if (sync || rowCount != UNKNOWN_ROW_COUNT) {
+            statementContext.putPreloadedRowCount(this, rowCount);
+        } else {
+            statementContext.markAsyncPreloadedRowCount(this);
+        }
+    }
+
+    private OptionalLong tryReuseLatestSnapshotRowCount(PaimonMvccSnapshot mvccSnapshot) {
+        Table baseRaw = getBasePaimonTable();
+        PaimonSnapshot pinned = mvccSnapshot.getSnapshotCacheValue().getSnapshot();
+        Table pinnedRaw = pinned.getTable();
+        if (!(baseRaw instanceof FileStoreTable) || !(pinnedRaw instanceof FileStoreTable)) {
+            return OptionalLong.empty();
+        }
+        FileStoreTable baseFileStore = (FileStoreTable) baseRaw;
+        FileStoreTable pinnedFileStore = (FileStoreTable) pinnedRaw;
+        FileStoreTable baseUnwrapped = unwrapToFallbackOrBase(baseFileStore);
+        FileStoreTable pinnedUnwrapped = unwrapToFallbackOrBase(pinnedFileStore);
+        if (baseUnwrapped instanceof FallbackReadFileStoreTable
+                || pinnedUnwrapped instanceof FallbackReadFileStoreTable
+                || baseFileStore.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                || baseUnwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                || pinnedFileStore.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                || pinnedUnwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+            return OptionalLong.empty();
+        }
+        CoreOptions baseOptions = baseUnwrapped.coreOptions();
+        CoreOptions pinnedOptions = pinnedUnwrapped.coreOptions();
+        if (!isEligibleForSnapshotRowCount(baseUnwrapped, baseOptions)
+                || !isEligibleForSnapshotRowCount(pinnedUnwrapped, pinnedOptions)) {
+            return OptionalLong.empty();
+        }
+        // Only reuse the latest default-branch snapshot when the base table itself reads the latest snapshot.
+        CoreOptions.StartupMode baseMode = baseOptions.startupMode();
+        if ((baseMode != CoreOptions.StartupMode.LATEST && baseMode != CoreOptions.StartupMode.LATEST_FULL)
+                || !Objects.equals(baseOptions.branch(), CoreOptions.BRANCH.defaultValue())
+                || !Objects.equals(pinnedOptions.branch(), CoreOptions.BRANCH.defaultValue())
+                || pinnedOptions.scanTagName() != null) {
+            return OptionalLong.empty();
+        }
+        authorizeAndUnwrap(baseFileStore);
+        authorizeAndUnwrap(pinnedFileStore);
+        Snapshot snapshot = mvccSnapshot.getValidatedSnapshot(this);
+        if (snapshot == null) {
+            snapshot = pinned.getSnapshot();
+        }
+        if (snapshot != null) {
+            return OptionalLong.of(extractRowCountFromSnapshot(snapshot));
+        }
+        if (pinned.getSnapshotId() == PaimonSnapshot.INVALID_SNAPSHOT_ID) {
+            return OptionalLong.of(UNKNOWN_ROW_COUNT);
+        }
+        return OptionalLong.empty();
+    }
+
+    private static FileStoreTable unwrapToFallbackOrBase(FileStoreTable table) {
+        FileStoreTable current = table;
+        while (current instanceof DelegatedFileStoreTable && !(current instanceof FallbackReadFileStoreTable)) {
+            current = ((DelegatedFileStoreTable) current).wrapped();
+        }
+        return current;
+    }
+
+    private static FileStoreTable authorizeAndUnwrap(FileStoreTable table) {
+        FileStoreTable current = table;
+        while (current instanceof DelegatedFileStoreTable) {
+            if (current instanceof PrivilegedFileStoreTable) {
+                // Preserve SELECT authorization without planning. Calling tagManager() on the
+                // privilege wrapper would incorrectly require INSERT permission.
+                current.newScan();
+            }
+            current = ((DelegatedFileStoreTable) current).wrapped();
+        }
+        return current;
+    }
+
+    private static boolean isBatchScanSkippingLevel0(FileStoreTable table, CoreOptions options) {
+        // In Paimon 1.1.1 DataTableBatchScan skips level-0 files for primary-key tables with
+        // deletion vectors or first-row merge engine.
+        return !table.primaryKeys().isEmpty()
+                && (options.deletionVectorsEnabled()
+                        || options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW);
+    }
+
+    private static boolean isEligibleForSnapshotRowCount(FileStoreTable table, CoreOptions options) {
+        return options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                != CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE
+                && options.bucket() != BucketMode.POSTPONE_BUCKET
+                && !isBatchScanSkippingLevel0(table, options);
+    }
+
+    private static Snapshot resolveRowCountSnapshot(FileStoreTable table, CoreOptions options) {
+        switch (options.startupMode()) {
+            case LATEST:
+            case LATEST_FULL:
+                return table.latestSnapshot().orElse(null);
+            case FROM_TIMESTAMP:
+                Long timestampMillis = options.scanTimestampMills();
+                return timestampMillis == null
+                        ? null : table.snapshotManager().earlierOrEqualTimeMills(timestampMillis);
+            case FROM_SNAPSHOT:
+                if (options.scanSnapshotId() != null) {
+                    long snapshotId = options.scanSnapshotId();
+                    return table.snapshotManager().snapshotExists(snapshotId)
+                            ? table.snapshotManager().snapshot(snapshotId) : null;
+                }
+                if (options.scanWatermark() != null) {
+                    return table.snapshotManager().laterOrEqualWatermark(options.scanWatermark());
+                }
+                if (options.scanTagName() != null) {
+                    return table.tagManager().get(options.scanTagName()).map(Tag::trimToSnapshot).orElse(null);
+                }
+                return null;
+            case FROM_SNAPSHOT_FULL:
+                Long snapshotId = options.scanSnapshotId();
+                return snapshotId != null && table.snapshotManager().snapshotExists(snapshotId)
+                        ? table.snapshotManager().snapshot(snapshotId) : null;
+            default:
+                return null;
+        }
+    }
+
+    private long extractRowCountFromSnapshot(Snapshot snapshot) {
+        // Read the snapshot counter without enumerating manifests/files or materializing splits.
+        // For primary-key tables this is a physical record estimate, not an exact logical count.
+        Long totalRecordCount = snapshot == null ? null : snapshot.totalRecordCount();
+        if (totalRecordCount == null || totalRecordCount <= 0) {
+            LOG.info("Paimon table {} row count is {}, return -1", name, totalRecordCount);
+            return UNKNOWN_ROW_COUNT;
+        }
+        return totalRecordCount;
     }
 
     @Override

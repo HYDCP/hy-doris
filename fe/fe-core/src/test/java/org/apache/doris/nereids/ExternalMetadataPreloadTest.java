@@ -18,20 +18,30 @@
 package org.apache.doris.nereids;
 
 import org.apache.doris.analysis.TableSnapshot;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.View;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.Arrays;
@@ -135,6 +145,112 @@ public class ExternalMetadataPreloadTest {
         Assertions.assertFalse(result.isExecuted());
         Assertions.assertEquals("no internal tables require plan-time read lock", result.getSkipReason());
         Mockito.verify(externalTable, Mockito.never()).getBaseSchema();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testViewShadowedByLocalCte(boolean enablePreload) {
+        String sql = "SELECT id FROM internal.db.v";
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
+            stmt.getConnectContext().setDatabase("db");
+            stmt.getConnectContext().getSessionVariable().setEnablePreloadExternalMetadata(enablePreload);
+            addView(stmt, "v", "WITH v AS (SELECT 1 AS id) SELECT id FROM v");
+            Plan plan = new NereidsPlanner(stmt).planWithLock(
+                    MemoTestUtils.parse(sql), PhysicalProperties.ANY, ExplainLevel.NONE);
+            Assertions.assertEquals("id", plan.getOutput().get(0).getName());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testNestedViewHintWithShadowingCte(boolean viewSync) {
+        String sql = "SELECT /*+ SET_VAR(fetch_hive_row_count_sync=" + !viewSync + ") */ p.id "
+                + "FROM catalog.db.t p JOIN internal.db.wrapper w ON p.id = w.id";
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
+            stmt.getConnectContext().setDatabase("db");
+            SessionVariable session = stmt.getConnectContext().getSessionVariable();
+            session.setEnablePreloadExternalMetadata(true);
+            session.fetchHiveRowCountSync = !viewSync;
+            addInternalTable(stmt, true);
+            PaimonExternalTable table = mockPaimonTable(stmt);
+            addView(stmt, "wrapper", "SELECT id FROM internal.db.v");
+            addView(stmt, "v", "WITH v AS (SELECT /*+ SET_VAR(fetch_hive_row_count_sync="
+                    + viewSync + ") */ 1 AS id) SELECT id FROM v");
+
+            CascadesContext context = CascadesContext.initContext(
+                    stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
+            context.newTableCollector().collect();
+            new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
+            Mockito.verify(table).preloadRowCount(stmt, viewSync, true, false);
+            stmt.releasePlannerResources();
+            Assertions.assertFalse(stmt.hasPreloadViewPlans());
+            Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testSkipPlanTraversalWithoutRowCountHint() {
+        StatementContext stmt = createStatementContext(true);
+        addInternalTable(stmt, true);
+        PaimonExternalTable table = mockPaimonTable(stmt);
+        stmt.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        stmt.getConnectContext().getSessionVariable().fetchHiveRowCountSync = false;
+        Plan plan = Mockito.mock(Plan.class);
+        new PreloadExternalMetadata().executePreload(stmt, plan);
+        Mockito.verify(table).preloadRowCount(stmt, false, true, false);
+        Mockito.verifyNoInteractions(plan);
+    }
+
+    @Test
+    public void testSkipHintTraversalWithoutPaimonRowCountPreload() {
+        StatementContext stmt = createStatementContext(true);
+        addInternalTable(stmt, true);
+        stmt.collectPreloadHint(SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC, Optional.of("true"));
+        ExternalTable external = mockExternalTable(7L, false);
+        stmt.registerExternalTableForPreload(external, Optional.empty(), Optional.empty());
+        Plan plan = Mockito.mock(Plan.class);
+        PreloadExternalMetadata preload = new PreloadExternalMetadata();
+        preload.executePreload(stmt, plan);
+        Mockito.verify(external).getBaseSchema();
+
+        PaimonExternalTable table = mockPaimonTable(stmt);
+        stmt.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        stmt.withoutRowCountPreload(() -> preload.executePreload(stmt, plan));
+        stmt.getConnectContext().getSessionVariable().setEnablePreloadExternalMetadata(false);
+        preload.executePreload(stmt, plan);
+        Mockito.verifyNoInteractions(plan);
+    }
+
+    private PaimonExternalTable mockPaimonTable(StatementContext stmt) {
+        PaimonExternalTable table = Mockito.mock(PaimonExternalTable.class);
+        mockExternalTableBase(table, 8L, false);
+        mockDatabase(table);
+        stmt.getTables().put(Arrays.asList("catalog", "db", "t"), table);
+        return table;
+    }
+
+    private void addView(StatementContext stmt, String name, String definition) {
+        View view = Mockito.spy(new View(stmt.getTables().size() + 10L, name,
+                Collections.singletonList(new Column("id", Type.INT))));
+        view.setQualifiedDbName("db");
+        view.setInlineViewDefWithSqlMode(definition, 0L);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.doReturn(stmt.getConnectContext().getCurrentCatalog()).when(database).getCatalog();
+        Mockito.doReturn("db").when(database).getFullName();
+        Mockito.doReturn(database).when(view).getDatabase();
+        stmt.getTables().put(Arrays.asList("internal", "db", name), view);
     }
 
     private StatementContext createStatementContext(boolean enablePreload) {

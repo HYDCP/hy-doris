@@ -32,7 +32,9 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -168,6 +170,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -234,7 +237,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             if (scan instanceof LogicalOlapScan) {
                 row = calculator.getOlapTableRowCount((LogicalOlapScan) scan);
             } else {
-                row = scan.getTable().getRowCount();
+                row = calculator.getExternalOrOtherTableRowCount(scan.getTable());
             }
             max = Math.max(row, max);
         }
@@ -461,8 +464,24 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         if (scan instanceof OlapScan) {
             return getOlapTableRowCount((OlapScan) scan);
         } else {
-            return scan.getTable().getRowCount();
+            return getExternalOrOtherTableRowCount(scan.getTable());
         }
+    }
+
+    private double getExternalOrOtherTableRowCount(TableIf table) {
+        if (cascadesContext != null && cascadesContext.getStatementContext() != null
+                && table instanceof ExternalTable) {
+            ExternalTable externalTable = (ExternalTable) table;
+            StatementContext statementContext = cascadesContext.getStatementContext();
+            OptionalLong preloaded = statementContext.getPreloadedRowCount(externalTable);
+            if (preloaded.isPresent()) {
+                return preloaded.getAsLong();
+            }
+            if (statementContext.isAsyncPreloadedRowCount(externalTable)) {
+                return externalTable.getCachedRowCountIfPresent();
+            }
+        }
+        return table.getRowCount();
     }
 
     /**
@@ -1297,7 +1316,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
     private Statistics computeCatalogRelation(CatalogRelation catalogRelation) {
         StatisticsBuilder builder = new StatisticsBuilder();
 
-        double tableRowCount = catalogRelation.getTable().getRowCount();
+        double tableRowCount = getExternalOrOtherTableRowCount(catalogRelation.getTable());
         // for FeUt, use ColumnStatistic.UNKNOWN
         if (!FeConstants.enableInternalSchemaDb
                 || ConnectContext.get() == null
