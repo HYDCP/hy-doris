@@ -39,9 +39,11 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
+import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -1155,6 +1157,162 @@ public class RestoreLineageTest {
         } finally {
             Config.restore_state_token_track = oldTrack;
         }
+    }
+
+    @Test
+    public void testCancelOfNewTableAfterDownloadKeepsReplacedTableOnMasterAndReplay() throws Exception {
+        // Non-atomic restore creates a new table (in restoredTbls, fixed in rot). After DOWNLOAD is logged,
+        // another session runs DROP TABLE FORCE + RENAME of an unrelated table (foreign) to the same name.
+        // COMMITTING detects the missing fixed table id and cancels: both master cancel and follower replay
+        // (via existingJob.replayCancel()) must unregister by id and keep the unrelated foreign table intact.
+        mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
+        Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
+
+        OlapTable restoredNewTbl = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        long restoredTblId = tbl2.getId() + 50;
+        Deencapsulation.setField(restoredNewTbl, "id", restoredTblId);
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(restoredNewTbl));
+
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+        RestoreJob master = new RestoreJob("restore_label", "2024-01-01 00:00:00", db.getId(), db.getFullName(),
+                selfBackupJobInfo(V2), false, new ReplicaAllocation((short) 3), 100000, -1, false, false, false,
+                false, false, false, false, env, Repository.KEEP_ON_LOCAL_REPO_ID, null);
+        master.restoredTbls.add(restoredNewTbl);
+        fixRestoredOlapTable(master, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+        Deencapsulation.setField(master, "state", RestoreJobState.DOWNLOAD);
+
+        // Follower's existingJob saved when DOWNLOAD was replayed (carries restoredTbls and rot).
+        RestoreJob followerExistingJob = writeAndRead(master);
+        followerExistingJob.setEnv(env);
+        Assertions.assertNotNull(Deencapsulation.getField(followerExistingJob, "restoredOlapTables"));
+
+        // Master advances to COMMITTING; before checkRestoredOlapTables, DROP TABLE FORCE + RENAME replaces
+        // restoredNewTbl (id +50) with foreign (id +200) under the same name.
+        Deencapsulation.setField(master, "state", RestoreJobState.COMMITTING);
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(foreign));
+
+        master.run();
+
+        Assertions.assertEquals(RestoreJobState.CANCELLED, master.getState());
+        Assertions.assertTrue(master.getStatus().getErrMsg().contains("dropped or replaced"),
+                master.getStatus().getErrMsg());
+        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Assertions.assertTrue(foreign.readLockIfExist());
+        foreign.readUnlock();
+        assertNotStamped(foreign);
+
+        // Follower replays CANCELLED via BackupHandler -> existingJob.replayCancel(): foreign must remain intact.
+        followerExistingJob.replayCancel();
+        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Assertions.assertTrue(foreign.readLockIfExist());
+        foreign.readUnlock();
+
+        // Normal cancel when the restored table was NOT replaced still unregisters it by id on master and replay.
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        restoredNewTbl.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(restoredNewTbl));
+        RestoreJob normalMaster = newJob(selfBackupJobInfo(V2), null, false);
+        normalMaster.restoredTbls.add(restoredNewTbl);
+        fixRestoredOlapTable(normalMaster, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+        Deencapsulation.setField(normalMaster, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob normalFollower = writeAndRead(normalMaster);
+        normalFollower.setEnv(env);
+
+        Assertions.assertTrue(normalMaster.cancel().ok());
+        Assertions.assertNull(db.getTableNullable(restoredTblId));
+        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+
+        restoredNewTbl.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(restoredNewTbl));
+        normalFollower.replayCancel();
+        Assertions.assertNull(db.getTableNullable(restoredTblId));
+        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+    }
+
+    @Test
+    public void testCancelOfNewPartitionAfterDownloadKeepsReplacedTableAndPartitionOnMasterAndReplay()
+            throws Exception {
+        mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
+        Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
+
+        // Case 1: restoredPartitions adds p2 to tbl2; after DOWNLOAD, tbl2 is DROP TABLE FORCE + replaced by
+        // foreign (new table id) which also has a partition named p2. Both master cancel and follower replay
+        // must keep foreign and its p2.
+        Partition restoredP2 = p2();
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+        Partition foreignP2 = foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
+        Assertions.assertNotNull(foreignP2);
+
+        RestoreJob master = newJob(selfBackupJobInfo(V2), null, false);
+        master.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, restoredP2));
+        fixRestoredOlapTable(master, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(master, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob followerExisting = writeAndRead(master);
+        followerExisting.setEnv(env);
+
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(foreign));
+
+        Assertions.assertTrue(master.cancel().ok());
+        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+        Assertions.assertSame(foreignP2, foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        followerExisting.replayCancel();
+        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+        Assertions.assertSame(foreignP2, foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        // Case 2 (synthetic defensive regression): tbl2 still exists, but p2 was dropped and replaced by another
+        // partition named p2 (different id). Both master cancel and follower replay must keep the replacement.
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        tbl2.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(tbl2));
+        RestoreJob master2 = newJob(selfBackupJobInfo(V2), null, false);
+        master2.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, restoredP2));
+        fixRestoredOlapTable(master2, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(master2, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob followerExisting2 = writeAndRead(master2);
+        followerExisting2.setEnv(env);
+
+        Partition replacedP2 = new Partition(restoredP2.getId() + 1000, restoredP2.getName(),
+                restoredP2.getBaseIndex(), restoredP2.getDistributionInfo());
+        Map<Long, Partition> idToPartition = Deencapsulation.getField(tbl2, "idToPartition");
+        Map<String, Partition> nameToPartition = Deencapsulation.getField(tbl2, "nameToPartition");
+        idToPartition.remove(restoredP2.getId());
+        nameToPartition.remove(restoredP2.getName());
+        tbl2.addPartition(replacedP2);
+
+        Assertions.assertTrue(master2.cancel().ok());
+        Assertions.assertSame(replacedP2, tbl2.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        followerExisting2.replayCancel();
+        Assertions.assertSame(replacedP2, tbl2.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        // Case 3 (normal cancel): tbl2 and p2 were NOT replaced; both master cancel and follower replay must
+        // actually drop p2 by id via rot while keeping tbl2 and p1 intact.
+        idToPartition.remove(replacedP2.getId());
+        nameToPartition.remove(replacedP2.getName());
+        tbl2.addPartition(restoredP2);
+        RestoreJob normalMaster = newJob(selfBackupJobInfo(V2), null, false);
+        normalMaster.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, restoredP2));
+        fixRestoredOlapTable(normalMaster, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(normalMaster, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob normalFollower = writeAndRead(normalMaster);
+        normalFollower.setEnv(env);
+
+        Assertions.assertTrue(normalMaster.cancel().ok());
+        Assertions.assertSame(tbl2, db.getTableNullable(tbl2.getId()));
+        Assertions.assertNull(tbl2.getPartition(restoredP2.getId()));
+        Assertions.assertNotNull(tbl2.getPartition(CatalogMocker.TEST_PARTITION1_NAME));
+
+        tbl2.addPartition(restoredP2);
+        normalFollower.replayCancel();
+        Assertions.assertSame(tbl2, db.getTableNullable(tbl2.getId()));
+        Assertions.assertNull(tbl2.getPartition(restoredP2.getId()));
+        Assertions.assertNotNull(tbl2.getPartition(CatalogMocker.TEST_PARTITION1_NAME));
     }
 
     @Test

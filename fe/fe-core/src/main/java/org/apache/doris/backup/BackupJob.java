@@ -973,6 +973,10 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
 
     private void waitingAllSnapshotsFinished() {
         if (unfinishedTaskIds.isEmpty()) {
+            // Invalidate state tokens in backupMeta for partitions tainted or affected by inverted index jobs
+            // during snapshot before logging UPLOAD_SNAPSHOT, so a checkpoint + restart during upload (which drops
+            // in-memory indexChangeJobs history) will not resurrect a stale state token in saveMetaInfo().
+            omitStateTokenInBackupMeta();
             if (env.getEditLog().exceedMaxJournalSize(this)) {
                 status = new Status(ErrCode.COMMON_ERROR, "backupJob is too large ");
                 return;
@@ -1125,6 +1129,74 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
         // Add repo_id to isolate jobs from different repos.
         return Paths.get(BackupHandler.BACKUP_ROOT_DIR.toString(),
                          "repo__" + repoId, label + "__" + createTimeStr).normalize();
+    }
+
+    /**
+     * Strip state tokens from the copied partitions in {@link #backupMeta} for any partition that was tainted or
+     * overlapped with an inverted index job (unfinished, or finished/cancelled at or after {@link #createTime}) before
+     * the {@code UPLOAD_SNAPSHOT} journal is logged.
+     *
+     * <p>Why here in addition to {@link #omitStateTokenOfTaintedPartitions()}: {@code indexChangeJobs} lives only in
+     * FE memory and is not persisted in the image. If an inverted index job finishes normally during SNAPSHOTING
+     * (removing its pending id from the live partition's token and invalidating the token without leaving a taint),
+     * and the FE later takes a checkpoint and restarts while the backup is in UPLOAD_SNAPSHOT/UPLOADING, the restarted
+     * FE would have an empty {@code indexChangeJobs} history and no taint/pending mark on the live partition, so
+     * {@link #saveMetaInfo(boolean)} would otherwise read the stale token copied into {@code backupMeta}. Invalidating
+     * the token in {@code backupMeta} before logging {@code UPLOAD_SNAPSHOT} persists the exclusion in the journal and
+     * image without adding any new serialized field.
+     */
+    @VisibleForTesting
+    public void omitStateTokenInBackupMeta() {
+        if (backupMeta == null || getContent() != BackupContent.ALL) {
+            return;
+        }
+        Map<Long, Set<Long>> partitionIdsOfJobs = null;
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
+        for (Table tbl : backupMeta.getTables().values()) {
+            if (!(tbl instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable copiedTbl = (OlapTable) tbl;
+            boolean hasAnyToken = false;
+            for (Partition copiedPart : copiedTbl.getPartitions()) {
+                if (PartitionStateToken.effective(copiedPart) != null) {
+                    hasAnyToken = true;
+                    break;
+                }
+            }
+            if (!hasAnyToken) {
+                continue;
+            }
+            if (partitionIdsOfJobs == null) {
+                partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
+            }
+            Set<Long> affectedPartIds = partitionIdsOfJobs.getOrDefault(copiedTbl.getId(), Collections.emptySet());
+            Table liveTbl = db == null ? null : db.getTableNullable(copiedTbl.getId());
+            OlapTable liveOlapTbl = liveTbl instanceof OlapTable ? (OlapTable) liveTbl : null;
+            if (liveOlapTbl != null) {
+                liveOlapTbl.readLock();
+            }
+            try {
+                for (Partition copiedPart : copiedTbl.getPartitions()) {
+                    if (PartitionStateToken.effective(copiedPart) == null) {
+                        continue;
+                    }
+                    boolean hasIndexJob = affectedPartIds.contains(copiedPart.getId());
+                    Partition livePart = liveOlapTbl == null ? null : liveOlapTbl.getPartition(copiedPart.getId());
+                    boolean taintedOrPending = livePart != null
+                            && PartitionStateToken.isTaintedOrHasPendingIndexJob(livePart);
+                    if (hasIndexJob || taintedOrPending) {
+                        LOG.info("partition {} is tainted or overlapped with an inverted index job during snapshot, "
+                                + "invalidate its state token in backupMeta. {}", copiedPart.getId(), this);
+                        PartitionStateToken.invalidate(copiedPart);
+                    }
+                }
+            } finally {
+                if (liveOlapTbl != null) {
+                    liveOlapTbl.readUnlock();
+                }
+            }
+        }
     }
 
     /**

@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.Alter;
 import org.apache.doris.analysis.BackupStmt;
 import org.apache.doris.analysis.ShowBackupStmt;
 import org.apache.doris.analysis.StorageBackend;
@@ -213,6 +214,7 @@ public class BackupJobTest {
 
         // Thread is unmockable after Jmockit version 1.48, so use reflection to set field instead.
         Deencapsulation.setField(env, "backupHandler", backupHandler);
+        Deencapsulation.setField(env, "alter", new Alter());
 
         db = UnitTestUtil.createDb(dbId, tblId, partId, idxId, tabletId, backendId, version);
 

@@ -19,6 +19,7 @@ package org.apache.doris.alter;
 
 import org.apache.doris.analysis.AlterClause;
 import org.apache.doris.analysis.Analyzer;
+import org.apache.doris.analysis.BackupStmt;
 import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.BuildIndexClause;
 import org.apache.doris.analysis.CancelAlterTableStmt;
@@ -28,6 +29,7 @@ import org.apache.doris.analysis.IndexDef;
 import org.apache.doris.analysis.ShowAlterStmt;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.backup.BackupJob;
+import org.apache.doris.backup.BackupJob.BackupJobState;
 import org.apache.doris.backup.BackupJobInfo;
 import org.apache.doris.backup.BackupMeta;
 import org.apache.doris.backup.RestoreReuseJudge;
@@ -51,6 +53,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.io.DataOutputBuffer;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -74,6 +77,8 @@ import org.junit.Test;
 import org.junit.rules.ExpectedException;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -1597,6 +1602,184 @@ public class IndexChangeJobTest {
         Assert.assertNull(stateTokenRecordedByABackupCreatedAt(finishedTime - 1));
         Assert.assertNull(stateTokenRecordedByABackupCreatedAt(finishedTime));
         Assert.assertEquals("aaaa", stateTokenRecordedByABackupCreatedAt(finishedTime + 1));
+    }
+
+    @Test
+    // Index job finishes normally during SNAPSHOTING (removing pij and invalidating the live partition token without
+    // leaving a taint), then the FE checkpoints and restarts during UPLOAD_SNAPSHOT/UPLOADING (losing in-memory
+    // indexChangeJobs history). Because waitingAllSnapshotsFinished() invalidates the affected partition's token in
+    // backupMeta before logging UPLOAD_SNAPSHOT, the restarted FE must still omit the stale token in SAVE_META.
+    public void testBackupOmitsTokenAfterIndexJobFinishesAndFeRestartsDuringUpload() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        boolean origTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+            Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+            OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
+            Partition livePart = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
+            givePartitionStateToken(masterEnv);
+            Assert.assertEquals("aaaa", PartitionStateToken.effective(livePart));
+
+            // 1. Backup copies table metadata into backupMeta (carrying token "aaaa") and enters SNAPSHOTING.
+            long backupCreateTime = System.currentTimeMillis();
+            OlapTable copiedTbl = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta backupMeta = new BackupMeta(Lists.newArrayList(copiedTbl), Lists.newArrayList());
+            Assert.assertEquals("aaaa",
+                    PartitionStateToken.effective(copiedTbl.getPartition(CatalogTestUtil.testPartitionId1)));
+
+            BackupJob job = new BackupJob();
+            Deencapsulation.setField(job, "env", masterEnv);
+            Deencapsulation.setField(job, "dbId", db.getId());
+            Deencapsulation.setField(job, "dbName", db.getFullName());
+            Deencapsulation.setField(job, "label", "backup_restart_test");
+            Deencapsulation.setField(job, "createTime", backupCreateTime);
+            Deencapsulation.setField(job, "state", BackupJobState.SNAPSHOTING);
+            Deencapsulation.setField(job, "backupMeta", backupMeta);
+
+            // 2. BUILD INDEX overlaps with SNAPSHOTING and finishes normally: pij is removed, no taint is left.
+            IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+            schemaChangeHandler.runAfterCatalogReady();
+            for (AgentTask agentTask : AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX)) {
+                agentTask.setFinished(true);
+            }
+            schemaChangeHandler.runAfterCatalogReady();
+            Assert.assertEquals(IndexChangeJob.JobState.FINISHED, indexChangeJob.getJobState());
+            Assert.assertFalse(PartitionStateToken.isTaintedOrHasPendingIndexJob(livePart));
+
+            // 3. Snapshots finish -> waitingAllSnapshotsFinished() invalidates the token in backupMeta before
+            // logging UPLOAD_SNAPSHOT.
+            new MockUp<EditLog>() {
+                @Mock
+                public boolean exceedMaxJournalSize(BackupJob backupJob) {
+                    return false;
+                }
+
+                @Mock
+                public void logBackupJob(BackupJob backupJob) {
+                }
+            };
+            Deencapsulation.invoke(job, "waitingAllSnapshotsFinished");
+            Assert.assertEquals(BackupJobState.UPLOAD_SNAPSHOT, job.getState());
+
+            // 4. Simulate checkpoint + FE restart during upload: serialize/deserialize BackupJob and clear
+            // in-memory indexChangeJobs history (not persisted in FE image).
+            DataOutputBuffer out = new DataOutputBuffer();
+            job.write(out);
+            BackupJob restartedJob;
+            try (DataInputStream in = new DataInputStream(
+                    new ByteArrayInputStream(out.getData(), 0, out.getLength()))) {
+                restartedJob = BackupJob.read(in);
+            }
+            restartedJob.setEnv(masterEnv);
+            schemaChangeHandler.getIndexChangeJobs().clear();
+            Assert.assertTrue(schemaChangeHandler.getPartitionIdsOfIndexChangeJobsSince(0L).isEmpty());
+
+            // 5. SAVE_META builds BackupJobInfo from persisted backupMeta and runs omitStateTokenOfTaintedPartitions:
+            // final jobInfo must NOT carry the stale token "aaaa".
+            BackupMeta persistedMeta = Deencapsulation.getField(restartedJob, "backupMeta");
+            Map<Long, SnapshotInfo> snapshots = Maps.newHashMap();
+            for (MaterializedIndex index : livePart.getMaterializedIndices(
+                    MaterializedIndex.IndexExtState.VISIBLE)) {
+                for (Tablet tablet : index.getTablets()) {
+                    snapshots.put(tablet.getId(), new SnapshotInfo(db.getId(), olapTable.getId(),
+                            livePart.getId(), index.getId(), tablet.getId(), 1L, 0, "/p", Lists.newArrayList()));
+                }
+            }
+            BackupJobInfo jobInfo = BackupJobInfo.fromCatalog(backupCreateTime, "backup_restart_test",
+                    db.getFullName(), db.getId(), BackupContent.ALL, persistedMeta, snapshots, Maps.newHashMap());
+            Deencapsulation.setField(restartedJob, "jobInfo", jobInfo);
+            restartedJob.omitStateTokenOfTaintedPartitions();
+
+            Assert.assertNull(jobInfo.getOlapTableInfo(olapTable.getName())
+                    .getPartInfo(livePart.getName()).stateToken);
+        } finally {
+            Config.restore_state_token_track = origTrack;
+        }
+    }
+
+    @Test
+    // Verify omitStateTokenInBackupMeta() also covers:
+    // 1. PARTITION_INIT_VERSION (effective EMPTY token) overlapped with a finished index job -> invalidated so
+    //    checkpoint + restart yields null instead of resurrecting EMPTY.
+    // 2. Partition tainted during SNAPSHOTING (taintedOrPending branch) -> invalidated in backupMeta.
+    // 3. BackupContent.METADATA_ONLY -> skipped without modifying backupMeta.
+    public void testOmitStateTokenInBackupMetaCoversInitVersionTaintAndMetadataOnly() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        boolean origTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+            Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+            OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
+            Partition livePart = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
+
+            // 1. PARTITION_INIT_VERSION with no explicit token -> effective token is EMPTY.
+            livePart.updateVersionForRestore(Partition.PARTITION_INIT_VERSION);
+            livePart.setStateToken(null);
+            Assert.assertEquals(PartitionStateToken.EMPTY, PartitionStateToken.effective(livePart));
+
+            long createTime = System.currentTimeMillis();
+            OlapTable copiedInit = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta initMeta = new BackupMeta(Lists.newArrayList(copiedInit), Lists.newArrayList());
+            BackupJob initJob = new BackupJob();
+            Deencapsulation.setField(initJob, "env", masterEnv);
+            Deencapsulation.setField(initJob, "dbId", db.getId());
+            Deencapsulation.setField(initJob, "createTime", createTime);
+            Deencapsulation.setField(initJob, "backupMeta", initMeta);
+
+            // An index job finishes after createTime; omitStateTokenInBackupMeta() must invalidate the EMPTY copy.
+            IndexChangeJob indexChangeJob = createBuildIndexJob(schemaChangeHandler);
+            schemaChangeHandler.runAfterCatalogReady();
+            for (AgentTask agentTask : AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX)) {
+                agentTask.setFinished(true);
+            }
+            schemaChangeHandler.runAfterCatalogReady();
+            Assert.assertEquals(IndexChangeJob.JobState.FINISHED, indexChangeJob.getJobState());
+
+            initJob.omitStateTokenInBackupMeta();
+            Assert.assertNull(PartitionStateToken.effective(
+                    copiedInit.getPartition(CatalogTestUtil.testPartitionId1)));
+
+            // 2. Partition tainted during SNAPSHOTING (no index job history) -> taintedOrPending invalidates copy.
+            schemaChangeHandler.getIndexChangeJobs().clear();
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedTaint = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta taintMeta = new BackupMeta(Lists.newArrayList(copiedTaint), Lists.newArrayList());
+            PartitionStateToken.taint(livePart);
+            BackupJob taintJob = new BackupJob();
+            Deencapsulation.setField(taintJob, "env", masterEnv);
+            Deencapsulation.setField(taintJob, "dbId", db.getId());
+            Deencapsulation.setField(taintJob, "createTime", System.currentTimeMillis());
+            Deencapsulation.setField(taintJob, "backupMeta", taintMeta);
+
+            taintJob.omitStateTokenInBackupMeta();
+            Assert.assertNull(PartitionStateToken.effective(
+                    copiedTaint.getPartition(CatalogTestUtil.testPartitionId1)));
+
+            // 3. METADATA_ONLY skips backupMeta mutation.
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedMetaOnly = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta metaOnly = new BackupMeta(Lists.newArrayList(copiedMetaOnly), Lists.newArrayList());
+            PartitionStateToken.taint(livePart);
+            BackupJob metaOnlyJob = new BackupJob();
+            Deencapsulation.setField(metaOnlyJob, "env", masterEnv);
+            Deencapsulation.setField(metaOnlyJob, "dbId", db.getId());
+            Deencapsulation.setField(metaOnlyJob, "createTime", System.currentTimeMillis());
+            Deencapsulation.setField(metaOnlyJob, "backupMeta", metaOnly);
+            Map<String, String> props = Deencapsulation.getField(metaOnlyJob, "properties");
+            props.put(BackupStmt.PROP_CONTENT, BackupContent.METADATA_ONLY.name());
+
+            metaOnlyJob.omitStateTokenInBackupMeta();
+            Assert.assertEquals("aaaa", PartitionStateToken.effective(
+                    copiedMetaOnly.getPartition(CatalogTestUtil.testPartitionId1)));
+        } finally {
+            Config.restore_state_token_track = origTrack;
+        }
     }
 
     @Test

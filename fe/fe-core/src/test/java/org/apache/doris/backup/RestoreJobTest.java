@@ -1448,9 +1448,10 @@ public class RestoreJobTest {
         prepareDownloadOfRestoredTable();
         logCancelledJob();
 
-        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal. The FEs remove the
-        // table by name, as older FEs do when they replay the cancel. This removes the new table, which is a bug of
-        // older FEs that is kept so that the FEs of different versions do not differ during an upgrade.
+        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal on a legacy job
+        // prepared without restoredOlapTables (rot == null). Followers upgraded before the master still remove
+        // by name for such legacy jobs so they stay consistent with the older master. Jobs with rot remove by id
+        // (see RestoreLineageTest#testCancelOfNewTableAfterDownloadKeepsReplacedTableOnMasterAndReplay).
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(expectedRestoreTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL2_ID);
@@ -1488,7 +1489,7 @@ public class RestoreJobTest {
         OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
         logCancelledJob();
 
-        // as older FEs do when they replay the cancel
+        // Legacy job prepared without restoredOlapTables (rot == null): removes partition by name to match older FEs.
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(localTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL_ID);

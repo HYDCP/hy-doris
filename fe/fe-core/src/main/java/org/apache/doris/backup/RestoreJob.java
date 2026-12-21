@@ -5032,6 +5032,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return byId;
     }
 
+    // Reverse index from a fixed restored partition id to its fixed table id, null if this job has no record.
+    private Map<Long, Long> buildTableIdByRestoredPartitionId() {
+        if (restoredOlapTables == null) {
+            return null;
+        }
+        Map<Long, Long> byPartId = Maps.newHashMap();
+        for (RestoredOlapTable restored : restoredOlapTables.values()) {
+            for (Long partId : restored.getPartitionIds().values()) {
+                byPartId.put(partId, restored.getTableId());
+            }
+        }
+        return byPartId;
+    }
+
     // The partition that this job restored for the partition of the backup, in the table that
     // findRestoredOlapTable found, null if it is not there (any more). The caller holds the lock of the table.
     private Partition findRestoredPartition(OlapTable olapTbl, String backupTableName, String backupPartitionName) {
@@ -5437,13 +5451,17 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             setTableStateToNormalAndUpdateProperties(db, false, isReplay);
 
             // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
-            // been logged, every FE removes them as older FEs do when they replay the cancel, or the FEs of different
-            // versions would differ during an upgrade: by name, and only OLAP tables and views. Before that, the
-            // master is the only FE that has them, and removes all of them by id or by the object, not by name: a
-            // restored object may have been dropped, and its name may belong to another object by now, which this job
-            // must not touch.
+            // been logged, a legacy job prepared without restoredOlapTables removes them as older FEs do when they
+            // replay the cancel (by name, and only OLAP tables and views), so followers upgraded before the master
+            // stay consistent with the older master. A job that fixed its restored objects in restoredOlapTables
+            // (persisted in DOWNLOAD and COMMIT journals), or any job before DOWNLOAD is logged, removes restored
+            // tables and partitions by id so a concurrent DROP TABLE FORCE + RENAME replacement is never touched on
+            // either master or follower replay. Note: during a downgrade window with a new master and an old follower
+            // that ignores rot, a concurrent DROP TABLE FORCE + RENAME replacement would still be dropped by name on
+            // the old follower while kept on the new master; avoid concurrent force-drop+rename during FE downgrade.
             boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
                     && !isDownloadJournalSkipped;
+            boolean cleanByNameForLegacyJob = isRestoredObjectsLogged && restoredOlapTables == null;
 
             // remove restored tbls
             for (Table restoreTbl : restoredTbls) {
@@ -5470,7 +5488,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                     }
                                 }
                             }
-                            if (isRestoredObjectsLogged) {
+                            if (cleanByNameForLegacyJob) {
                                 db.unregisterTable(restoreTbl.getName());
                             } else {
                                 db.unregisterTable(restoreTbl.getId());
@@ -5486,8 +5504,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             }
 
             // remove restored partitions
+            Map<Long, Long> tableIdByRestoredPartId = (!cleanByNameForLegacyJob && !restoredPartitions.isEmpty())
+                    ? buildTableIdByRestoredPartitionId() : null;
             for (Pair<String, Partition> entry : restoredPartitions) {
-                Table tbl = db.getTableNullable(entry.first);
+                Table tbl;
+                if (tableIdByRestoredPartId != null) {
+                    Long fixedTblId = tableIdByRestoredPartId.get(entry.second.getId());
+                    tbl = fixedTblId == null ? null : db.getTableNullable(fixedTblId);
+                } else {
+                    tbl = db.getTableNullable(entry.first);
+                }
                 if (tbl == null || tbl.getType() != TableType.OLAP) {
                     continue;
                 }
@@ -5498,8 +5524,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    if (isRestoredObjectsLogged || restoreTbl.getPartition(entry.second.getId()) != null) {
+                    if (cleanByNameForLegacyJob) {
                         restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
+                    } else {
+                        Partition currentPart = restoreTbl.getPartition(entry.second.getId());
+                        if (currentPart != null) {
+                            restoreTbl.dropPartitionAndReserveTablet(currentPart.getName());
+                        }
                     }
                     for (MaterializedIndex index : entry.second.getMaterializedIndices(IndexExtState.ALL)) {
                         for (Tablet tablet : index.getTablets()) {
