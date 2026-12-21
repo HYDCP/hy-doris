@@ -750,8 +750,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         if (isLateTaskOfDoneJob(task, request)) {
             return true;
         }
-        if ((task.getIncrementalRange() != null || task.isLocalSourceKept()) && task.isLocalSourceLoaded()
-                && task.getJobId() == jobId
+        boolean convergeLocalSource = (task.getIncrementalRange() != null || task.isLocalSourceKept())
+                && task.isLocalSourceLoaded();
+        boolean notRetryableNonAtomicIncremental = task.getIncrementalRange() != null
+                && isNotRetryable(request.getTaskStatus());
+        if (task.getJobId() == jobId && (convergeLocalSource || notRetryableNonAtomicIncremental)
                 && cancelOnLocalSourceTaskFailure(task, request, RestoreJobState.COMMITTING)) {
             return false;
         }
@@ -1080,6 +1083,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (db == null) {
             status = new Status(ErrCode.NOT_FOUND, "database " + dbId + " has been dropped");
+            return;
+        }
+
+        // Also check tables/partitions fixed in restoredOlapTables: a non-atomic table whose partitions were all kept
+        // by reuse (removed from fileMapping in finishVerifying) or a table with no partitions is not in fileMapping,
+        // so without this check a concurrent DROP TABLE FORCE + replacement would go unnoticed until after DOWNLOAD is
+        // logged.
+        Status restoredStatus = checkRestoredOlapTables(db);
+        if (!restoredStatus.ok()) {
+            status = restoredStatus;
             return;
         }
 
@@ -1734,7 +1747,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         Map<Long, String> backupTableNameById = restoredPartitions.isEmpty()
                 ? null : buildBackupTableNameByRestoredTableId();
         for (Pair<String, Partition> entry : restoredPartitions) {
-            OlapTable localTbl = (OlapTable) db.getTableNullable(entry.first);
+            OlapTable localTbl = asOlapTable(db.getTableNullable(entry.first));
             if (backupTableNameById != null) {
                 String backupTableName = localTbl == null ? null : backupTableNameById.get(localTbl.getId());
                 RestoredOlapTable restored = backupTableName == null ? null : restoredOlapTables.get(backupTableName);
@@ -1746,6 +1759,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                             + " was dropped or replaced by another table while the restore job was running");
                     return;
                 }
+            } else if (localTbl == null) {
+                status = new Status(ErrCode.NOT_FOUND, "table " + entry.first + " does not exist");
+                return;
             }
             localTbl.writeLock();
             try {
@@ -2324,12 +2340,16 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
 
         // replay set all existing tables's state to RESTORE
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
-            Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
-            if (tbl == null) {
+            // For a non-atomic restore with restoredOlapTables fixed, find the table and partitions by id so a
+            // concurrent DROP TABLE FORCE + replacement (e.g. a View or another OlapTable) is never touched or cast
+            // unsafely. For an atomic restore, restoredOlapTables records staging tables rather than origin tables,
+            // so look up the origin table by name with an OLAP type guard.
+            OlapTable olapTbl = isAtomicRestore ? findOlapTableByName(db, tableName)
+                    : findRestoredOlapTable(db, tableName);
+            if (olapTbl == null) {
                 continue;
             }
-            OlapTable olapTbl = (OlapTable) tbl;
-            tbl.writeLock();
+            olapTbl.writeLock();
             try {
                 if (isAtomicRestore) {
                     // Atomic restore will creates new replica of the OlapTable.
@@ -2342,20 +2362,33 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
                 for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
                     String partitionName = partitionEntry.getKey();
-                    Partition partition = olapTbl.getPartition(partitionName);
+                    Partition partition = findRestoredPartition(olapTbl, tableName, partitionName);
                     if (partition == null) {
                         continue;
                     }
                     partition.setState(PartitionState.RESTORE);
                 }
             } finally {
-                tbl.writeUnlock();
+                olapTbl.writeUnlock();
             }
         }
 
         // restored partitions
+        Map<Long, Long> tableIdByRestoredPartId = restoredPartitions.isEmpty()
+                ? null : buildTableIdByRestoredPartitionId();
         for (Pair<String, Partition> entry : restoredPartitions) {
-            OlapTable localTbl = (OlapTable) db.getTableNullable(entry.first);
+            OlapTable localTbl;
+            if (tableIdByRestoredPartId != null) {
+                Long fixedTblId = tableIdByRestoredPartId.get(entry.second.getId());
+                localTbl = fixedTblId == null ? null : asOlapTable(db.getTableNullable(fixedTblId));
+            } else {
+                localTbl = asOlapTable(db.getTableNullable(entry.first));
+            }
+            if (localTbl == null) {
+                LOG.warn("[INCONSISTENT META] table {} for restored partition {} is not found on replay. {}",
+                        entry.first, entry.second.getName(), this);
+                continue;
+            }
             Partition restorePart = entry.second;
             OlapTable remoteTbl = (OlapTable) backupMeta.getTable(entry.first);
             PartitionInfo localPartitionInfo = localTbl.getPartitionInfo();
@@ -2590,6 +2623,17 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 // A dropped table is told by checkIfNeedCancel().
                 if (tbl != null) {
                     tablesToLock.put(tbl.getId(), tbl);
+                }
+            }
+        }
+        if (restoredOlapTables != null) {
+            for (RestoredOlapTable restored : restoredOlapTables.values()) {
+                if (!tablesToLock.containsKey(restored.getTableId())) {
+                    Table tbl = db.getTableNullable(restored.getTableId());
+                    // A dropped table is told by checkIfNeedCancel() -> checkRestoredOlapTables().
+                    if (tbl != null) {
+                        tablesToLock.put(tbl.getId(), tbl);
+                    }
                 }
             }
         }
@@ -3234,9 +3278,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             }
         }
 
-        // set all restored partition version and version hash
-        // set all tables' state to NORMAL
-        setTableStateToNormalAndUpdateProperties(db, true, isReplay);
+        // Update restored partition/replica versions, stamp lineage/state tokens, and clean non-restored objects
+        // while non-atomic restored tables are still in RESTORE state, before logging FINISHED and releasing them to
+        // NORMAL. Otherwise a concurrent load or DDL could commit between NORMAL and FINISHED, get logged ahead of
+        // FINISHED, and cause follower FINISHED replay to roll visibleVersion backwards via updateVersionForRestore
+        // or overwrite post-restore state tokens.
         for (long tblId : restoredVersionInfo.rowKeySet()) {
             Table tbl = db.getTableNullable(tblId);
             if (tbl == null) {
@@ -3313,14 +3359,22 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             submittedBatchTasks.clear();
 
             finishedTime = commitTime;
-            state = RestoreJobState.FINISHED;
             clearLocalSourceStagingPartitions();
             env.getEditLog().logRestoreJob(finishedJobForEditLog());
+
+            // Release restored tables/partitions to NORMAL only after FINISHED is durable in the edit log, so any
+            // subsequent load or DDL is strictly ordered after FINISHED on every follower. Advance this job's
+            // in-memory state to FINISHED only after tables are released, so callers polling isDone() (e.g.
+            // BackupHandler accepting the next job or dropping a repository) never observe a finished job while its
+            // tables are still in RESTORE state.
+            setTableStateToNormalAndUpdateProperties(db, true, false);
+            state = RestoreJobState.FINISHED;
 
             // Only send release snapshot tasks after the job is finished.
             releaseSnapshots(savedSnapshotInfos, true);
         }
         if (isReplay) {
+            setTableStateToNormalAndUpdateProperties(db, true, true);
             clearLocalSourceStagingPartitions();
         }
 
@@ -3329,26 +3383,29 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     }
 
     /**
-     * Returns the job snapshot to persist for the FINISHED edit log. When clean_tables or clean_partitions was
-     * enabled, the master has already logged independent OP_DROP_TABLE / OP_DROP_PARTITION journals for every
-     * dropped object; clearing both clean flags in the FINISHED journal copy prevents old and new followers from
-     * re-scanning the catalog during FINISHED replay (avoiding extra drops on mixed-version clusters or concurrent
-     * DDLs), while keeping this in-memory job's properties intact for display and intermediate-state/legacy replays.
+     * Returns the job snapshot to persist for the FINISHED edit log. Always clones the job with state set to FINISHED
+     * so this in-memory job can stay non-done until both the FINISHED journal is durable and
+     * {@link #setTableStateToNormalAndUpdateProperties} has released restored tables to NORMAL. When clean_tables or
+     * clean_partitions was enabled, the master has already logged independent OP_DROP_TABLE / OP_DROP_PARTITION
+     * journals for every dropped object; clearing both clean flags in the FINISHED journal copy prevents old and new
+     * followers from re-scanning the catalog during FINISHED replay (avoiding extra drops on mixed-version clusters or
+     * concurrent DDLs), while keeping this in-memory job's properties intact for display and intermediate-state/legacy
+     * replays.
      */
     @VisibleForTesting
     RestoreJob finishedJobForEditLog() {
-        boolean cleanTablesProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_TABLES));
-        boolean cleanPartitionsProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_PARTITIONS));
-        if (!isCleanTables && !isCleanPartitions && !cleanTablesProp && !cleanPartitionsProp) {
-            return this;
-        }
         try {
             RestoreJob copy = (RestoreJob) super.clone();
-            copy.properties = Maps.newHashMap(properties);
-            copy.properties.put(PROP_CLEAN_TABLES, String.valueOf(false));
-            copy.properties.put(PROP_CLEAN_PARTITIONS, String.valueOf(false));
-            copy.isCleanTables = false;
-            copy.isCleanPartitions = false;
+            copy.state = RestoreJobState.FINISHED;
+            boolean cleanTablesProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_TABLES));
+            boolean cleanPartitionsProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_PARTITIONS));
+            if (isCleanTables || isCleanPartitions || cleanTablesProp || cleanPartitionsProp) {
+                copy.properties = Maps.newHashMap(properties);
+                copy.properties.put(PROP_CLEAN_TABLES, String.valueOf(false));
+                copy.properties.put(PROP_CLEAN_PARTITIONS, String.valueOf(false));
+                copy.isCleanTables = false;
+                copy.isCleanPartitions = false;
+            }
             copy.taskErrMsg = Maps.newHashMap(taskErrMsg);
             return copy;
         } catch (CloneNotSupportedException e) {
@@ -6000,13 +6057,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     }
 
     protected void setTableStateToNormalAndUpdateProperties(Database db, boolean committed, boolean isReplay) {
+        // A committed job, and a non-atomic job being rolled back, find the tables and partitions by the ids fixed
+        // in restoredOlapTables (falling back to name when rot is null, e.g. legacy jobs or early checkAndPrepareMeta
+        // failures), so an unrelated replacement table under the same name is never touched. An atomic rollback clears
+        // inAtomicRestore on the origin table by name because rot holds the staging table ids.
+        boolean findById = committed || !isAtomicRestore;
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
-            // A committed job finds the tables and the partitions that it restored by the ids that the master fixed
-            // where it prepared the job (see restoredOlapTables), as its replay runs after the journals of the DDLs
-            // that ran since the master released the tables, and a name may stand for another table by then. A job
-            // that is rolled back finds the tables that it set to RESTORE, or that it is going to replace, by name:
-            // the fixed ones of an atomic restore are the staging tables.
-            OlapTable olapTbl = committed ? findRestoredOlapTable(db, tableName) : findOlapTableByName(db, tableName);
+            OlapTable olapTbl = findById ? findRestoredOlapTable(db, tableName) : findOlapTableByName(db, tableName);
             if (olapTbl == null) {
                 LOG.warn("table {} is not found and skip set state to normal", tableName);
                 continue;
@@ -6029,7 +6086,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
                 for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
                     String partitionName = partitionEntry.getKey();
-                    Partition partition = committed ? findRestoredPartition(olapTbl, tableName, partitionName)
+                    Partition partition = findById ? findRestoredPartition(olapTbl, tableName, partitionName)
                             : olapTbl.getPartition(partitionName);
                     if (partition == null) {
                         LOG.warn("table {} partition {} is not found and skip set state to normal",

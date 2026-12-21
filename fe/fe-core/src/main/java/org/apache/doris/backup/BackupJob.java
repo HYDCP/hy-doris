@@ -1178,16 +1178,23 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
             }
             try {
                 for (Partition copiedPart : copiedTbl.getPartitions()) {
-                    if (PartitionStateToken.effective(copiedPart) == null) {
+                    String copiedToken = PartitionStateToken.effective(copiedPart);
+                    if (copiedToken == null) {
                         continue;
                     }
                     boolean hasIndexJob = affectedPartIds.contains(copiedPart.getId());
                     Partition livePart = liveOlapTbl == null ? null : liveOlapTbl.getPartition(copiedPart.getId());
                     boolean taintedOrPending = livePart != null
                             && PartitionStateToken.isTaintedOrHasPendingIndexJob(livePart);
-                    if (hasIndexJob || taintedOrPending) {
-                        LOG.info("partition {} is tainted or overlapped with an inverted index job during snapshot, "
-                                + "invalidate its state token in backupMeta. {}", copiedPart.getId(), this);
+                    // Defense in depth: also strip if the live partition's token was invalidated in place at the same
+                    // visible version (e.g., an index job finished and expired from history_job_keep_max_second).
+                    boolean invalidatedAtSameVersion = livePart != null
+                            && livePart.getVisibleVersion() == copiedPart.getVisibleVersion()
+                            && !copiedToken.equals(PartitionStateToken.effective(livePart));
+                    if (hasIndexJob || taintedOrPending || invalidatedAtSameVersion) {
+                        LOG.info("partition {} is tainted, invalidated at the same version, or overlapped with an "
+                                + "inverted index job during snapshot, invalidate its state token in backupMeta. {}",
+                                copiedPart.getId(), this);
                         PartitionStateToken.invalidate(copiedPart);
                     }
                 }

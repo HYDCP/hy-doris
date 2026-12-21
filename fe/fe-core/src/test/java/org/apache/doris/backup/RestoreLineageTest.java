@@ -34,6 +34,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionStateToken;
@@ -390,10 +391,14 @@ public class RestoreLineageTest {
         Assertions.assertEquals(SRC_P1_VERSION, p1().getVisibleVersion());
         Assertions.assertEquals(expectedLineage(SRC_P1_ID, SRC_P1_VERSION, restoreTime), p1().getRestoreLineage());
         Assertions.assertEquals(expectedLineage(SRC_P2_ID, SRC_P2_VERSION, restoreTime), p2().getRestoreLineage());
-        Mockito.verify(editLog).logRestoreJob(job);
+        ArgumentCaptor<RestoreJob> loggedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(loggedCaptor.capture());
+        RestoreJob logged = loggedCaptor.getValue();
+        Assertions.assertEquals(RestoreJobState.FINISHED, logged.getState());
+        Assertions.assertEquals(RestoreJobState.FINISHED, job.getState());
 
         // The follower replays the FINISHED job from the edit log written above, and writes the same lineage.
-        RestoreJob replayed = writeAndRead(job);
+        RestoreJob replayed = writeAndRead(logged);
         replayed.setEnv(env);
         p1().setRestoreLineage(STALE);
         p2().setRestoreLineage(null);
@@ -2141,5 +2146,143 @@ public class RestoreLineageTest {
         Assertions.assertSame(tbl2, db.getTableNullable("orders_new"));
         Assertions.assertSame(lateTable, db.getTableNullable("late_tbl"));
         Assertions.assertTrue(tbl2.getRestoreSource().isSameSource(SRC_DB_ID, SRC_TBL_ID));
+    }
+
+    @Test
+    public void testNonAtomicKeptTableReplacedByViewOrTableIsCaughtBeforeDownloadAndSafeOnReplay() {
+        // Non-atomic restore where all partitions of tbl2 were kept by reuse (so fileMapping has no entries for tbl2),
+        // and tbl2 is force-dropped and replaced by a View or another OlapTable before DOWNLOAD is logged.
+        RestoreJob keptJob = newJob(jobInfo, null, false);
+        fixRestoredOlapTable(keptJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(keptJob, "state", RestoreJobState.SNAPSHOTING);
+        // Empty fileMapping simulates finishVerifying() having removed all kept partitions of tbl2.
+        Assertions.assertTrue(keptJob.fileMapping.getMapping().isEmpty());
+
+        // Case 1: replaced by a View with the same name -> checkIfNeedCancel catches it via rot, and
+        // replayCheckAndPrepareMeta must not throw ClassCastException.
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        View replacementView = new View(tbl2.getId() + 500, CatalogMocker.TEST_TBL2_NAME, Lists.newArrayList());
+        Assertions.assertTrue(db.registerTable(replacementView));
+
+        keptJob.checkIfNeedCancel();
+        Assertions.assertEquals(Status.ErrCode.NOT_FOUND, keptJob.getStatus().getErrCode());
+
+        // Also verify replayCheckAndPrepareMeta does not crash on View (both non-atomic with rot and atomic).
+        Deencapsulation.invoke(keptJob, "replayCheckAndPrepareMeta");
+        RestoreJob atomicJob = newJob(jobInfo, null, true);
+        Deencapsulation.invoke(atomicJob, "replayCheckAndPrepareMeta");
+
+        // Case 2: replaced by another OlapTable (ID 200) -> checkIfNeedCancel rejects it, replayCheckAndPrepareMeta
+        // does not set the replacement table to RESTORE, and non-atomic rollback does not touch it.
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        OlapTable replacementTbl = newForeignTbl2(tbl2.getId() + 600);
+        Assertions.assertEquals(OlapTableState.NORMAL, replacementTbl.getState());
+        Assertions.assertTrue(db.registerTable(replacementTbl));
+
+        RestoreJob keptJob2 = newJob(jobInfo, null, false);
+        fixRestoredOlapTable(keptJob2, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(keptJob2, "state", RestoreJobState.DOWNLOAD);
+        keptJob2.logDownloadJournal(false);
+        Assertions.assertEquals(Status.ErrCode.NOT_FOUND, keptJob2.getStatus().getErrCode());
+        Mockito.verify(editLog, Mockito.never()).logRestoreJob(Mockito.any(), Mockito.any());
+
+        Deencapsulation.invoke(keptJob2, "replayCheckAndPrepareMeta");
+        Assertions.assertEquals(OlapTableState.NORMAL, replacementTbl.getState());
+
+        // Non-atomic rollback resets only the fixed table id, leaving a replacement table in RESTORE untouched.
+        replacementTbl.setState(OlapTableState.RESTORE);
+        keptJob2.setTableStateToNormalAndUpdateProperties(db, false /* rollback */, false);
+        Assertions.assertEquals(OlapTableState.RESTORE, replacementTbl.getState());
+    }
+
+    @Test
+    public void testNonAtomicCommitKeepsTableInRestoreUntilAfterFinishedEditLog() throws Exception {
+        // Non-atomic allTabletCommitted must update versions, stamp lineage/state tokens, clean extra partitions, and
+        // persist the FINISHED edit log BEFORE releasing the table/partitions to NORMAL, preventing concurrent loads
+        // from committing ahead of FINISHED and being rolled backwards on follower replay.
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            backupHasStateTokens();
+            backupHasP1Only();
+            tbl2.setState(OlapTableState.RESTORE);
+            p1().setState(Partition.PartitionState.RESTORE);
+            p1().updateVersionForRestore(1L);
+
+            RestoreJob commitJob = newCleanJob(jobInfo, false, true, false);
+            fixRestoredOlapTable(commitJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+            com.google.common.collect.Table<Long, Long, Long> versionInfo =
+                    Deencapsulation.getField(commitJob, "restoredVersionInfo");
+            versionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+
+            boolean[] checkedAtLogTime = new boolean[1];
+            Mockito.clearInvocations(catalog, editLog);
+            Mockito.doAnswer(invocation -> {
+                // At the moment FINISHED is logged: the logged copy is FINISHED, while the in-memory job is not yet
+                // done and table/partition are still RESTORE; versions/lineage/token and cleanup are already done.
+                RestoreJob logged = invocation.getArgument(0);
+                Assertions.assertEquals(RestoreJobState.FINISHED, logged.getState());
+                Assertions.assertFalse(commitJob.isDone());
+                Assertions.assertEquals(OlapTableState.RESTORE, tbl2.getState());
+                Assertions.assertEquals(Partition.PartitionState.RESTORE, p1().getState());
+                Assertions.assertEquals(SRC_P1_VERSION, p1().getVisibleVersion());
+                Assertions.assertEquals(SRC_P1_VERSION + 1, p1().getNextVersion());
+                Assertions.assertNotNull(p1().getRestoreLineage());
+                Assertions.assertEquals(TOKEN_P1, PartitionStateToken.effective(p1()));
+                verifyCleanedP2Of(tbl2, 1);
+                checkedAtLogTime[0] = true;
+                return null;
+            }).when(editLog).logRestoreJob(Mockito.any(RestoreJob.class));
+
+            Status st = commitJob.allTabletCommitted(false /* not replay */);
+            Assertions.assertTrue(st.ok(), st.toString());
+            Assertions.assertTrue(checkedAtLogTime[0]);
+            // Released to NORMAL and marked FINISHED only after FINISHED is logged.
+            Assertions.assertTrue(commitJob.isDone());
+            Assertions.assertEquals(RestoreJobState.FINISHED, commitJob.getState());
+            Assertions.assertEquals(OlapTableState.NORMAL, tbl2.getState());
+            Assertions.assertEquals(Partition.PartitionState.NORMAL, p1().getState());
+
+            // Replay also restores version, lineage, token, and NORMAL state cleanly.
+            tbl2.setState(OlapTableState.RESTORE);
+            p1().setState(Partition.PartitionState.RESTORE);
+            p1().updateVersionForRestore(1L);
+            forgetStamps(tbl2);
+            RestoreJob replayed = persistedFinishedJobOf(commitJob, true);
+            com.google.common.collect.Table<Long, Long, Long> replayVersionInfo =
+                    Deencapsulation.getField(replayed, "restoredVersionInfo");
+            replayVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            replayed.replayRun();
+            Assertions.assertEquals(OlapTableState.NORMAL, tbl2.getState());
+            Assertions.assertEquals(Partition.PartitionState.NORMAL, p1().getState());
+            Assertions.assertEquals(SRC_P1_VERSION, p1().getVisibleVersion());
+            Assertions.assertEquals(TOKEN_P1, PartitionStateToken.effective(p1()));
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testAllReplicasCreatedRejectsTableReplacedByViewWithoutClassCastException() {
+        // During CREATING, if a table with a newly restored partition is force-dropped and replaced by a View of the
+        // same name, allReplicasCreated() must fail with NOT_FOUND rather than throwing ClassCastException.
+        Partition newPart = new Partition(p2().getId() + 9000, "p_new", p2().getBaseIndex(),
+                p2().getDistributionInfo());
+        RestoreJob creatingJob = newJob(jobInfo, null, false);
+        Map<String, RestoreJob.RestoredOlapTable> recorded = Maps.newHashMap();
+        RestoreJob.RestoredOlapTable rot = new RestoreJob.RestoredOlapTable(tbl2.getId());
+        rot.getPartitionIds().put(newPart.getName(), newPart.getId());
+        recorded.put(CatalogMocker.TEST_TBL2_NAME, rot);
+        Deencapsulation.setField(creatingJob, "restoredOlapTables", recorded);
+        creatingJob.restoredPartitions.add(Pair.of(tbl2.getName(), newPart));
+        Deencapsulation.setField(creatingJob, "state", RestoreJobState.CREATING);
+
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        View replacementView = new View(tbl2.getId() + 700, CatalogMocker.TEST_TBL2_NAME, Lists.newArrayList());
+        Assertions.assertTrue(db.registerTable(replacementView));
+
+        creatingJob.allReplicasCreated();
+        Assertions.assertEquals(Status.ErrCode.NOT_FOUND, creatingJob.getStatus().getErrCode());
+        Assertions.assertEquals(RestoreJobState.CREATING, creatingJob.getState());
     }
 }

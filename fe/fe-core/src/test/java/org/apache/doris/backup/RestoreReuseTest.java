@@ -4644,22 +4644,29 @@ public class RestoreReuseTest {
     }
 
     @Test
-    public void testTheFailureOfANonAtomicIncrementalAppendIsNotConverged() {
+    public void testTheFailureOfANonAtomicIncrementalAppendConvergesOnNotRetryableOnly() {
         newHandler();
         int origMax = Config.restore_local_source_task_max_retry;
         Config.restore_local_source_task_max_retry = 1;
         try {
             RestoreJob job = atomicIncrementalJob(Maps.newHashMap());
             toCommitting(job);
-            // an incremental append of a tablet which was not loaded from a local source (the non atomic restore)
+            // An incremental append of a tablet which was not loaded from a local source (non-atomic restore):
+            // transient failures still retry without converging on max_retry, while an explicit
+            // RESTORE_NOT_RETRYABLE from the backend cancels the job immediately instead of waiting until timeout.
             DirMoveTask append = new DirMoveTask(null, CatalogMocker.BACKEND1_ID, 777002L, job.getJobId(), db.getId(),
                     tbl2.getId(), p1().getId(), p1().getBaseIndex().getId(), tabletOf(p1()), "/path/snapshot", 1, true);
             append.setIncrementalRange(V1, V2);
             Assertions.assertFalse(append.isLocalSourceLoaded());
             failed(append, 100);
-            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR,
-                    RestoreJob.RESTORE_NOT_RETRYABLE + " not for this task")));
+            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR, "transient")));
             Assertions.assertEquals(RestoreJobState.COMMITTING, job.getState());
+
+            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR,
+                    RestoreJob.RESTORE_NOT_RETRYABLE + " tablet version mismatch")));
+            Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains("tablet version mismatch"),
+                    job.getStatus().getErrMsg());
         } finally {
             Config.restore_local_source_task_max_retry = origMax;
         }

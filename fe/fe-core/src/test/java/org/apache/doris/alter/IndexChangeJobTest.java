@@ -1777,6 +1777,37 @@ public class IndexChangeJobTest {
             metaOnlyJob.omitStateTokenInBackupMeta();
             Assert.assertEquals("aaaa", PartitionStateToken.effective(
                     copiedMetaOnly.getPartition(CatalogTestUtil.testPartitionId1)));
+
+            // 4. Live partition token invalidated in place at the same visible version (e.g. finished index job
+            // already expired from history) -> backupMeta copy is invalidated; normal write advancing version keeps it.
+            schemaChangeHandler.getIndexChangeJobs().clear();
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedSameVer = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta sameVerMeta = new BackupMeta(Lists.newArrayList(copiedSameVer), Lists.newArrayList());
+            PartitionStateToken.invalidate(livePart);
+            BackupJob sameVerJob = new BackupJob();
+            Deencapsulation.setField(sameVerJob, "env", masterEnv);
+            Deencapsulation.setField(sameVerJob, "dbId", db.getId());
+            Deencapsulation.setField(sameVerJob, "createTime", System.currentTimeMillis());
+            Deencapsulation.setField(sameVerJob, "backupMeta", sameVerMeta);
+            sameVerJob.omitStateTokenInBackupMeta();
+            Assert.assertNull(PartitionStateToken.effective(
+                    copiedSameVer.getPartition(CatalogTestUtil.testPartitionId1)));
+
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedNextVer = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta nextVerMeta = new BackupMeta(Lists.newArrayList(copiedNextVer), Lists.newArrayList());
+            livePart.updateVisibleVersionAndTime(livePart.getVisibleVersion() + 1, System.currentTimeMillis());
+            livePart.setStateToken(new PartitionStateToken("bbbb", livePart.getVisibleVersion(),
+                    livePart.getVisibleVersionTime()));
+            BackupJob nextVerJob = new BackupJob();
+            Deencapsulation.setField(nextVerJob, "env", masterEnv);
+            Deencapsulation.setField(nextVerJob, "dbId", db.getId());
+            Deencapsulation.setField(nextVerJob, "createTime", System.currentTimeMillis());
+            Deencapsulation.setField(nextVerJob, "backupMeta", nextVerMeta);
+            nextVerJob.omitStateTokenInBackupMeta();
+            Assert.assertEquals("aaaa", PartitionStateToken.effective(
+                    copiedNextVer.getPartition(CatalogTestUtil.testPartitionId1)));
         } finally {
             Config.restore_state_token_track = origTrack;
         }
