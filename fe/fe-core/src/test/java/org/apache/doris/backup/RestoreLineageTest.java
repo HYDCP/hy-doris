@@ -18,6 +18,7 @@
 package org.apache.doris.backup;
 
 import org.apache.doris.alter.SchemaChangeHandler;
+import org.apache.doris.analysis.RestoreStmt;
 import org.apache.doris.analysis.ShowRestoreStmt;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
@@ -67,6 +68,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -1965,5 +1967,179 @@ public class RestoreLineageTest {
         } finally {
             Config.restore_state_token_track = oldTrack;
         }
+    }
+
+    private RestoreJob newCleanJob(BackupJobInfo info, boolean isCleanTables, boolean isCleanPartitions,
+            boolean isAtomicRestore) {
+        return new RestoreJob("restore_label", "2024-01-01 00:00:00", db.getId(), db.getFullName(), info, false,
+                new ReplicaAllocation((short) 3), 100000, -1, false, false, false, isCleanTables, isCleanPartitions,
+                isAtomicRestore, false, env, 20000, null);
+    }
+
+    @Test
+    public void testFinishedJournalClearsCleanFlagsSoOldAndNewFollowersKeepAliasedTable() throws Exception {
+        // P1-1: New master restores test_tbl2 AS orders_new with clean_tables=true, clean_partitions=false.
+        // Intermediate journals must preserve clean flags, master's in-memory job must retain its properties for
+        // display, and the persisted FINISHED journal copy must serialize both clean flags as false so neither old
+        // followers (ignoring rot) nor new followers re-run cleanup on replay.
+        OlapTable unrelated = restoredAsAliasWithAnUnrelatedTable();
+        RestoreJob masterJob = newCleanJob(jobInfo, true, false, false);
+        fixRestoredOlapTable(masterJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+
+        // Intermediate state (COMMIT) keeps the original clean_tables=true property in its serialized form.
+        Deencapsulation.setField(masterJob, "state", RestoreJobState.COMMIT);
+        RestoreJob commitRoundTrip = writeAndRead(masterJob);
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(commitRoundTrip, "isCleanTables"));
+        Assertions.assertEquals("true", commitRoundTrip.properties.get(RestoreStmt.PROP_CLEAN_TABLES));
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(commitRoundTrip, "isCleanPartitions"));
+        Assertions.assertEquals("false", commitRoundTrip.properties.get(RestoreStmt.PROP_CLEAN_PARTITIONS));
+
+        // Master commits: drops unrelated once, keeps orders_new, and retains original properties in memory.
+        Mockito.clearInvocations(catalog, editLog);
+        Status st = masterJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        verifyTableDropped(unrelated, 1);
+        verifyTableDropped(tbl2, 0);
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(masterJob, "isCleanTables"));
+        Assertions.assertEquals("true", masterJob.properties.get(RestoreStmt.PROP_CLEAN_TABLES));
+        Assertions.assertFalse(masterJob.getFullInfo().isEmpty());
+
+        ArgumentCaptor<RestoreJob> loggedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(loggedCaptor.capture());
+        RestoreJob logged = loggedCaptor.getValue();
+        Assertions.assertNotSame(masterJob, logged);
+
+        // Exact EditLog wire round-trip of the FINISHED journal.
+        RestoreJob newFollower = writeAndRead(logged);
+        newFollower.setEnv(env);
+        Assertions.assertEquals(RestoreJobState.FINISHED, newFollower.getState());
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(newFollower, "isCleanTables"));
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(newFollower, "isCleanPartitions"));
+        Assertions.assertEquals("false", newFollower.properties.get(RestoreStmt.PROP_CLEAN_TABLES));
+        Assertions.assertEquals("false", newFollower.properties.get(RestoreStmt.PROP_CLEAN_PARTITIONS));
+        Assertions.assertNotNull(Deencapsulation.getField(newFollower, "restoredOlapTables"));
+
+        // Simulate follower after replaying master's independent OP_DROP_TABLE for unrelated.
+        db.unregisterTable(unrelated.getName());
+
+        // Old follower ignores rot (null): replay must not drop orders_new.
+        RestoreJob oldFollower = writeAndRead(logged);
+        oldFollower.setEnv(env);
+        Deencapsulation.setField(oldFollower, "restoredOlapTables", null);
+        Mockito.clearInvocations(catalog);
+        oldFollower.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertSame(tbl2, db.getTableNullable("orders_new"));
+        Assertions.assertEquals(tbl2.getId(), db.getTableNullable("orders_new").getId());
+
+        // New follower replay also performs no extra drop and preserves orders_new with the same id.
+        Mockito.clearInvocations(catalog);
+        newFollower.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertSame(tbl2, db.getTableNullable("orders_new"));
+        Assertions.assertEquals(tbl2.getId(), db.getTableNullable("orders_new").getId());
+    }
+
+    @Test
+    public void testFinishedJournalPreventsFollowerFromDroppingConcurrentLateAddedPartition() throws Exception {
+        // P1-2: Non-atomic aliased restore with clean_partitions=true. After master drops p2 and releases the table
+        // lock, a concurrent DDL adds p_late and logs OP_ADD_PARTITION before FINISHED is logged. Follower replays
+        // OP_DROP_PARTITION(p2), then OP_ADD_PARTITION(p_late), then FINISHED: p_late must survive and p2 must only
+        // have been dropped once.
+        backupHasP1Only();
+        restoredAsAliasWithAnUnrelatedTable();
+        RestoreJob masterJob = newCleanJob(jobInfo, false, true, false);
+        fixRestoredOlapTable(masterJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        overwriteBothPartitions(masterJob);
+
+        Mockito.clearInvocations(catalog, editLog);
+        Status st = masterJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        verifyCleanedP2Of(tbl2, 1);
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(masterJob, "isCleanPartitions"));
+        Assertions.assertEquals("true", masterJob.properties.get(RestoreStmt.PROP_CLEAN_PARTITIONS));
+
+        ArgumentCaptor<RestoreJob> loggedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(loggedCaptor.capture());
+        RestoreJob replayed = writeAndRead(loggedCaptor.getValue());
+        replayed.setEnv(env);
+
+        // Follower state before FINISHED replay: p2 dropped by independent OP_DROP_PARTITION, p_late added by
+        // concurrent OP_ADD_PARTITION.
+        Partition oldP2 = p2();
+        Map<Long, Partition> idToPartition = Deencapsulation.getField(tbl2, "idToPartition");
+        Map<String, Partition> nameToPartition = Deencapsulation.getField(tbl2, "nameToPartition");
+        idToPartition.remove(oldP2.getId());
+        nameToPartition.remove(oldP2.getName());
+        Partition latePartition = new Partition(oldP2.getId() + 5000, "p_late", oldP2.getBaseIndex(),
+                oldP2.getDistributionInfo());
+        tbl2.addPartition(latePartition);
+        forgetStamps(tbl2);
+
+        Mockito.clearInvocations(catalog);
+        replayed.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.same(tbl2),
+                Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertSame(latePartition, tbl2.getPartition("p_late"));
+        Assertions.assertEquals(expectedLineage(SRC_P1_ID, SRC_P1_VERSION, masterJob.getFinishedTime()),
+                p1().getRestoreLineage());
+    }
+
+    @Test
+    public void testAtomicFinishedJournalClearsCleanFlagsAndPreservesMasterProperties() throws Exception {
+        // Atomic restore with clean_tables=true and clean_partitions=true: master replaces staging table, drops
+        // unrelated table, retains its in-memory properties, and logs FINISHED with both clean flags false so
+        // follower replay replaces the table and stamps lineage without re-scanning catalog for drops.
+        OlapTable unrelated = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+        Assertions.assertNotNull(unrelated);
+        jobInfo.setAlias(CatalogMocker.TEST_TBL2_NAME, "orders_new");
+        String atomicTempName = RestoreJob.tableAliasWithAtomicRestore("orders_new");
+
+        RestoreJob atomicJob = newCleanJob(jobInfo, true, true, true);
+        fixRestoredOlapTable(atomicJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        tbl2.setName(atomicTempName);
+        Assertions.assertTrue(db.registerTable(tbl2));
+
+        Mockito.clearInvocations(catalog, editLog);
+        Status st = atomicJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertSame(tbl2, db.getTableNullable("orders_new"));
+        verifyTableDropped(unrelated, 1);
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(atomicJob, "isCleanTables"));
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(atomicJob, "isCleanPartitions"));
+        Assertions.assertEquals("true", atomicJob.properties.get(RestoreStmt.PROP_CLEAN_TABLES));
+        Assertions.assertEquals("true", atomicJob.properties.get(RestoreStmt.PROP_CLEAN_PARTITIONS));
+
+        ArgumentCaptor<RestoreJob> loggedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(loggedCaptor.capture());
+        RestoreJob replayed = writeAndRead(loggedCaptor.getValue());
+        replayed.setEnv(env);
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(replayed, "isCleanTables"));
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(replayed, "isCleanPartitions"));
+        Assertions.assertEquals("false", replayed.properties.get(RestoreStmt.PROP_CLEAN_TABLES));
+        Assertions.assertEquals("false", replayed.properties.get(RestoreStmt.PROP_CLEAN_PARTITIONS));
+
+        // Reset to pre-FINISHED follower state with a concurrent newly-created table late_tbl already present.
+        db.unregisterTable("orders_new");
+        db.unregisterTable(unrelated.getName());
+        tbl2.setName(atomicTempName);
+        Assertions.assertTrue(db.registerTable(tbl2));
+        OlapTable lateTable = newForeignTbl2(tbl2.getId() + 300);
+        lateTable.setName("late_tbl");
+        Assertions.assertTrue(db.registerTable(lateTable));
+        forgetStamps(tbl2);
+
+        Mockito.clearInvocations(catalog);
+        replayed.replayRun();
+        Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db), Mockito.any(),
+                Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Assertions.assertSame(tbl2, db.getTableNullable("orders_new"));
+        Assertions.assertSame(lateTable, db.getTableNullable("late_tbl"));
+        Assertions.assertTrue(tbl2.getRestoreSource().isSameSource(SRC_DB_ID, SRC_TBL_ID));
     }
 }

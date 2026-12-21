@@ -140,7 +140,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
-public class RestoreJob extends AbstractJob implements GsonPostProcessable {
+public class RestoreJob extends AbstractJob implements GsonPostProcessable, Cloneable {
     private static final String PROP_RESERVE_REPLICA = RestoreStmt.PROP_RESERVE_REPLICA;
     private static final String PROP_RESERVE_DYNAMIC_PARTITION_ENABLE =
             RestoreStmt.PROP_RESERVE_DYNAMIC_PARTITION_ENABLE;
@@ -3315,7 +3315,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             finishedTime = commitTime;
             state = RestoreJobState.FINISHED;
             clearLocalSourceStagingPartitions();
-            env.getEditLog().logRestoreJob(this);
+            env.getEditLog().logRestoreJob(finishedJobForEditLog());
 
             // Only send release snapshot tasks after the job is finished.
             releaseSnapshots(savedSnapshotInfos, true);
@@ -3326,6 +3326,34 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
         LOG.info("job is finished. is replay: {}. {}", isReplay, this);
         return Status.OK;
+    }
+
+    /**
+     * Returns the job snapshot to persist for the FINISHED edit log. When clean_tables or clean_partitions was
+     * enabled, the master has already logged independent OP_DROP_TABLE / OP_DROP_PARTITION journals for every
+     * dropped object; clearing both clean flags in the FINISHED journal copy prevents old and new followers from
+     * re-scanning the catalog during FINISHED replay (avoiding extra drops on mixed-version clusters or concurrent
+     * DDLs), while keeping this in-memory job's properties intact for display and intermediate-state/legacy replays.
+     */
+    @VisibleForTesting
+    RestoreJob finishedJobForEditLog() {
+        boolean cleanTablesProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_TABLES));
+        boolean cleanPartitionsProp = Boolean.parseBoolean(properties.get(PROP_CLEAN_PARTITIONS));
+        if (!isCleanTables && !isCleanPartitions && !cleanTablesProp && !cleanPartitionsProp) {
+            return this;
+        }
+        try {
+            RestoreJob copy = (RestoreJob) super.clone();
+            copy.properties = Maps.newHashMap(properties);
+            copy.properties.put(PROP_CLEAN_TABLES, String.valueOf(false));
+            copy.properties.put(PROP_CLEAN_PARTITIONS, String.valueOf(false));
+            copy.isCleanTables = false;
+            copy.isCleanPartitions = false;
+            copy.taskErrMsg = Maps.newHashMap(taskErrMsg);
+            return copy;
+        } catch (CloneNotSupportedException e) {
+            throw new IllegalStateException("RestoreJob must be Cloneable", e);
+        }
     }
 
     /**
