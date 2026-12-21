@@ -27,6 +27,7 @@ import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
+import org.apache.doris.backup.Status.ErrCode;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.CatalogRecycleBin;
 import org.apache.doris.catalog.Column;
@@ -1452,6 +1453,41 @@ public class RestoreTokenReuseTest {
         PartitionStateToken.taint(p1());
         Deencapsulation.invoke(job, "allReplicasCreated");
         assertOnlyP1IsDownloaded(job);
+    }
+
+    @Test
+    public void testPrepareSnapshotFailsCleanlyWhenReplicaIsMissingAfterDecisionsFixed() {
+        // Reuse path (finishVerifying -> prepareAndSendSnapshotTaskForOlapTable): p1 falls back to download and one
+        // of its replicas in fileMapping was deleted before snapshot tasks are built. Must fail with NOT_FOUND
+        // instead of throwing NPE or transitioning to SNAPSHOTING with empty tasks.
+        RestoreJob job = prepare(newJob(tokenBackupJobInfo()));
+        PartitionStateToken.taint(p1());
+        Tablet firstTablet = p1().getBaseIndex().getTablets().get(0);
+        Replica removed = firstTablet.getReplicas().get(0);
+        firstTablet.deleteReplica(removed);
+
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertFalse(job.getStatus().ok());
+        Assertions.assertEquals(ErrCode.NOT_FOUND, job.getStatus().getErrCode());
+        Assertions.assertTrue(job.getStatus().getErrMsg().contains("replica"), job.getStatus().getErrMsg());
+        Assertions.assertNotEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(snapshotTasks(submitted).isEmpty());
+
+        // Restore the deleted replica and table state, then test the direct non-reuse path (allReplicasCreated ->
+        // prepareAndSendSnapshotTaskForOlapTable) when a replica disappears before snapshot tasks are built.
+        firstTablet.addReplica(removed);
+        tbl2.setState(OlapTableState.NORMAL);
+        Config.enable_restore_partition_reuse = false;
+        RestoreJob directJob = prepare(newJob(tokenBackupJobInfo()));
+        firstTablet.deleteReplica(removed);
+
+        Deencapsulation.invoke(directJob, "allReplicasCreated");
+        Assertions.assertFalse(directJob.getStatus().ok());
+        Assertions.assertEquals(ErrCode.NOT_FOUND, directJob.getStatus().getErrCode());
+        Assertions.assertTrue(directJob.getStatus().getErrMsg().contains("replica"),
+                directJob.getStatus().getErrMsg());
+        Assertions.assertNotEquals(RestoreJobState.SNAPSHOTING, directJob.getState());
+        Assertions.assertTrue(snapshotTasks(submitted).isEmpty());
     }
 
     @Test

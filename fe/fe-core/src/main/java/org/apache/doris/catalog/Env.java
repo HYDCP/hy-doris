@@ -6746,9 +6746,21 @@ public class Env {
      * logged with the tracking off. It reads this one, and its replay leaves the replica as it is.
      */
     public void taintPartitionOfLostReplica(Partition partition, long tabletId, long backendId, Replica replica) {
-        // the name that an inverted index job that is not done keeps from being given out is lost as well
+        if (PartitionStateToken.isTainted(partition)) {
+            return;
+        }
+        // the name that an inverted index job that is not done keeps from being given out is lost as well.
+        // While state token tracking is on, any non-empty partition (even if its token was invalidated or has a
+        // pending index job) must be tainted on replica loss so subsequent backups/writes cannot name it as clean;
+        // with tracking off, also taint a partition with a pending index job whose earlier token is still present.
         String name = PartitionStateToken.effectiveIgnoringPendingIndexJobs(partition);
-        if (name == null || PartitionStateToken.EMPTY.equals(name)) {
+        boolean hasEffectiveName = name != null && !PartitionStateToken.EMPTY.equals(name);
+        boolean trackOrPendingNamed = partition.getVisibleVersion() > Partition.PARTITION_INIT_VERSION
+                && (Config.restore_state_token_track
+                        || (PartitionStateToken.hasPendingIndexJob(partition)
+                                && partition.getStateToken() != null
+                                && partition.getStateToken().getToken() != null));
+        if (!hasEffectiveName && !trackOrPendingNamed) {
             return;
         }
         // the status the replica has: the replay leaves it as it is, the recovery sets it good when the empty

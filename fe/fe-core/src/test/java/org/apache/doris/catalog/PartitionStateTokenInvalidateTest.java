@@ -756,6 +756,67 @@ public class PartitionStateTokenInvalidateTest {
     }
 
     @Test
+    public void testALostReplicaTaintsAPartitionWithPendingIndexJobAfterWriteInvalidatedToken() throws Exception {
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            long backendId = CatalogTestUtil.testBackendId1;
+            long tabletId = CatalogTestUtil.testTabletId1;
+            Replica replica = Env.getCurrentInvertedIndex().getReplica(tabletId, backendId);
+            name("aaaa");
+            PartitionStateToken.addPendingIndexJob(partition, 1L);
+            // A normal write advances visibleVersion while the index job is pending: effectiveIgnoringPendingIndexJobs
+            // becomes null because boundVersion no longer matches visibleVersion, yet the partition still has data
+            // and a pending index job.
+            partition.updateVisibleVersionAndTime(partition.getVisibleVersion() + 1, 2000L);
+            Assertions.assertNull(PartitionStateToken.effectiveIgnoringPendingIndexJobs(partition));
+
+            env.taintPartitionOfLostReplica(partition, tabletId, backendId, replica);
+            Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+            Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+            ArgumentCaptor<SetReplicaStatusOperationLog> logs = ArgumentCaptor.forClass(
+                    SetReplicaStatusOperationLog.class);
+            Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetReplicaStatus(logs.capture());
+
+            // Calling again while already tainted must not emit a duplicate edit log.
+            env.taintPartitionOfLostReplica(partition, tabletId, backendId, replica);
+            Mockito.verify(env.getEditLog(), Mockito.times(1)).logSetReplicaStatus(Mockito.any());
+
+            // Follower replay unconditionally taints the partition even if tracking is off on the follower.
+            Config.restore_state_token_track = false;
+            partition.setStateToken(new PartitionStateToken("aaaa", partition.getVisibleVersion() - 1, 1000L));
+            PartitionStateToken.addPendingIndexJob(partition, 1L);
+            env.replaySetReplicaStatus(logs.getValue());
+            Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+            Assertions.assertEquals(Sets.newHashSet(1L), PartitionStateToken.getPendingIndexJobIds(partition));
+
+            // With tracking off, a pending index job whose earlier token is still present also taints on master.
+            partition.setStateToken(new PartitionStateToken("aaaa", partition.getVisibleVersion() - 1, 1000L));
+            PartitionStateToken.addPendingIndexJob(partition, 1L);
+            env.taintPartitionOfLostReplica(partition, tabletId, backendId, replica);
+            Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+            Mockito.verify(env.getEditLog(), Mockito.times(2)).logSetReplicaStatus(Mockito.any());
+
+            // Once the index job finishes, the taint must remain so the partition cannot be named as clean.
+            PartitionStateToken.invalidateAfterIndexJob(partition, 1L);
+            Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+            Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(partition));
+            Assertions.assertNull(backupJobInfoOfTheTestTable().getOlapTableInfo(table.getName())
+                    .getPartInfo(partition.getName()).stateToken);
+
+            // With tracking on, a non-empty partition without pij whose token was invalidated (e.g. rollup) is
+            // also tainted on replica loss so subsequent backups cannot name it as clean.
+            Config.restore_state_token_track = true;
+            partition.setStateToken(PartitionStateToken.invalid());
+            env.taintPartitionOfLostReplica(partition, tabletId, backendId, replica);
+            Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+            Mockito.verify(env.getEditLog(), Mockito.times(3)).logSetReplicaStatus(Mockito.any());
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
     public void testBackupRecordsNoTokenOfAPartitionWithAnIndexChangeJobThatIsNotDone() {
         Config.restore_state_token_track = true;
         name("gggg");

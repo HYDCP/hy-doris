@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.Alter;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
@@ -202,6 +203,7 @@ public class RestoreJobTest {
         repoMgr = new MockRepositoryMgr();
 
         Deencapsulation.setField(env, "backupHandler", backupHandler);
+        Deencapsulation.setField(env, "alter", new Alter());
 
         // partial on env, as in BackupJobTest: what is not recorded (getBackupHandler()) runs the real code, so that
         // the nudge of a job reaches the handler above (Thread is unmockable, it can not be cascaded)

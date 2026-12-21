@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.IndexChangeJob;
 import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -238,5 +239,40 @@ public class RestoreJobTaintClearTest {
         replayed.replayClearTaintOfDownloadedPartitions(db);
         Assertions.assertTrue(PartitionStateToken.isTainted(part1));
         Assertions.assertTrue(PartitionStateToken.isTainted(part2));
+    }
+
+    @Test
+    public void testTheDownloadDoesNotClearPendingIndexJobWhileIndexChangeJobIsUnfinished() throws Exception {
+        // part1 has a live unfinished IndexChangeJob in SchemaChangeHandler; part2 has an orphaned pij left over
+        // from an earlier FE restart (no live job). Downloading both must preserve part1's pij and clear part2's.
+        IndexChangeJob liveJob = new IndexChangeJob();
+        Deencapsulation.setField(liveJob, "jobId", 31L);
+        Deencapsulation.setField(liveJob, "dbId", db.getId());
+        Deencapsulation.setField(liveJob, "tableId", table1.getId());
+        Deencapsulation.setField(liveJob, "tableName", table1.getName());
+        liveJob.setPartitionId(part1.getId());
+        env.getSchemaChangeHandler().getIndexChangeJobs().put(liveJob.getJobId(), liveJob);
+        try {
+            PartitionStateToken.addPendingIndexJob(part1, 31L);
+            PartitionStateToken.addPendingIndexJob(part2, 41L);
+
+            RestoreJob job = newJob();
+            job.waitingAllSnapshotsFinished();
+
+            Assertions.assertEquals(Lists.newArrayList("table2"), lockedWhileLogging);
+            Assertions.assertEquals(Sets.newHashSet(31L), PartitionStateToken.getPendingIndexJobIds(part1));
+            Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part2));
+            Assertions.assertEquals(Sets.newHashSet(part2.getId()), taintCleared(job));
+            Assertions.assertEquals(Sets.newHashSet(part2.getId()), taintCleared(readDownloadJournal()));
+
+            // Follower replay clears only part2 and preserves part1's pending index job id.
+            RestoreJob replayed = readDownloadJournal();
+            PartitionStateToken.addPendingIndexJob(part2, 41L);
+            replayed.replayClearTaintOfDownloadedPartitions(db);
+            Assertions.assertEquals(Sets.newHashSet(31L), PartitionStateToken.getPendingIndexJobIds(part1));
+            Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part2));
+        } finally {
+            env.getSchemaChangeHandler().getIndexChangeJobs().remove(liveJob.getJobId());
+        }
     }
 }

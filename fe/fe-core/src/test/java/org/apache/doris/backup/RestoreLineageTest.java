@@ -23,6 +23,7 @@ import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
+import org.apache.doris.backup.BackupJobInfo.BackupViewInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
 import org.apache.doris.backup.RestoreReuseShadowStats.L0Verdict;
 import org.apache.doris.backup.Status.ErrCode;
@@ -44,6 +45,7 @@ import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.View;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -1576,17 +1578,57 @@ public class RestoreLineageTest {
     }
 
     @Test
-    public void testCleanTablesKeepsTheAliasOfAJobWithoutTheRecord() throws Exception {
-        // a job that a frontend without the record prepared finds the restored table by the name of the alias
+    public void testLegacyFinishedReplayMatchesOldMasterDropsWithoutExtraTableOrViewDrop() throws Exception {
+        // Rolling upgrade: an old master without restoredOlapTables matched both OLAP tables and views by exact
+        // backup name (not alias). A follower replaying that legacy FINISHED journal must apply the exact same rule:
+        // keep original-named objects and drop alias-named/unrelated objects, matching the old master's catalog state.
         OlapTable unrelated = restoredAsAliasWithAnUnrelatedTable();
+        // Original-named table that still existed in db (kept by old master because its name is in backupOlapTableObjects)
+        OlapTable origNamedTable = newForeignTbl2(tbl2.getId() + 200);
+        origNamedTable.setName(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(origNamedTable));
+
+        // Backup also contains a view restored under an alias, while both original and alias views exist in db.
+        BackupViewInfo backupViewInfo = new BackupViewInfo();
+        backupViewInfo.id = 90001L;
+        backupViewInfo.name = "v_orig";
+        jobInfo.newBackupObjects.views.add(backupViewInfo);
+        jobInfo.setAlias("v_orig", "v_alias");
+        View origNamedView = new View(90001L, "v_orig", Lists.newArrayList());
+        View aliasNamedView = new View(90002L, "v_alias", Lists.newArrayList());
+        Assertions.assertTrue(db.registerTable(origNamedView));
+        Assertions.assertTrue(db.registerTable(aliasNamedView));
+
+        // Legacy FINISHED replay (restoredOlapTables == null): matches exact backup names only.
         Deencapsulation.setField(job, "isCleanTables", true);
         Assertions.assertNull(Deencapsulation.getField(job, "restoredOlapTables"));
+        RestoreJob legacyReplayed = persistedFinishedJobOf(job, false);
+        Deencapsulation.setField(legacyReplayed, "isCleanTables", true);
+        Assertions.assertNull(Deencapsulation.getField(legacyReplayed, "restoredOlapTables"));
 
-        Status st = job.allTabletCommitted(false /* not replay */);
-
-        Assertions.assertTrue(st.ok(), st.toString());
+        legacyReplayed.replayRun();
+        verifyTableDropped(origNamedTable, 0);
+        Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db), Mockito.same(origNamedView),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        verifyTableDropped(tbl2, 1);
+        Mockito.verify(catalog, Mockito.times(1)).dropTableWithoutCheck(Mockito.eq(db), Mockito.same(aliasNamedView),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
         verifyTableDropped(unrelated, 1);
+
+        // New job (restoredOlapTables != null): keeps restored table by id and restored view by alias.
+        Mockito.clearInvocations(catalog);
+        RestoreJob newMasterJob = newJob(jobInfo, null, false);
+        Deencapsulation.setField(newMasterJob, "isCleanTables", true);
+        fixRestoredOlapTable(newMasterJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Status st2 = newMasterJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st2.ok(), st2.toString());
         verifyTableDropped(tbl2, 0);
+        Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db), Mockito.same(aliasNamedView),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        verifyTableDropped(origNamedTable, 1);
+        Mockito.verify(catalog, Mockito.times(1)).dropTableWithoutCheck(Mockito.eq(db), Mockito.same(origNamedView),
+                Mockito.anyBoolean(), Mockito.anyBoolean());
+        verifyTableDropped(unrelated, 1);
     }
 
     @Test
@@ -1778,7 +1820,9 @@ public class RestoreLineageTest {
             Assertions.assertEquals(1, unpartTbl.getPartitions().size());
             Assertions.assertNotNull(unpartTbl.getPartition(solePartId));
 
-            // Both FINISHED replay with rot and legacy replay without rot must keep the table and its sole partition.
+            // FINISHED replay with rot keeps the table and its sole partition under case-insensitive matching;
+            // legacy replay without rot uses exact backup name matching (so old master's clean_tables=true drops
+            // the lowercase table "test_tbl" when backup key is "Test_Tbl", and replay must match old master).
             for (boolean withRecord : new boolean[] {true, false}) {
                 Mockito.clearInvocations(catalog);
                 RestoreJob replayed = persistedFinishedJobOf(unpartJob, withRecord);
@@ -1787,7 +1831,7 @@ public class RestoreLineageTest {
                 replayed.replayRun();
                 Mockito.verify(catalog, Mockito.never()).dropPartitionWithoutCheck(Mockito.eq(db),
                         Mockito.same(unpartTbl), Mockito.anyString(), Mockito.anyBoolean(), Mockito.anyBoolean());
-                Mockito.verify(catalog, Mockito.never()).dropTableWithoutCheck(Mockito.eq(db),
+                Mockito.verify(catalog, Mockito.times(withRecord ? 0 : 1)).dropTableWithoutCheck(Mockito.eq(db),
                         Mockito.same(unpartTbl), Mockito.anyBoolean(), Mockito.anyBoolean());
                 Assertions.assertEquals(1, unpartTbl.getPartitions().size());
                 Assertions.assertNotNull(unpartTbl.getPartition(solePartId));

@@ -2682,11 +2682,13 @@ public class RestoreReuseTest {
         Assertions.assertTrue(job.getReuseResult() == null || job.getReuseResult().getDecisions().isEmpty());
         Assertions.assertEquals(2, versionInfo(job).size());
         // reuse is off too: also nothing
+        tbl2.setState(OlapTableState.NORMAL);
         Config.enable_restore_incremental_append = true;
         Config.enable_restore_partition_reuse = false;
         submitted.clear();
         job = newJob(incrementalJobInfo(), "full");
         Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
         Deencapsulation.invoke(job, "allReplicasCreated");
         Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
         Assertions.assertTrue(digestTasks(submitted).isEmpty());

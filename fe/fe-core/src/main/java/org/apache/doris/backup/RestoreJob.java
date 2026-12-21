@@ -1807,6 +1807,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // nothing to verify, no digest is needed any more
             releaseDigestsOfJobInfo();
             prepareAndSendSnapshotTaskForOlapTable(db);
+            if (!status.ok()) {
+                return;
+            }
         }
 
         metaPreparedTime = System.currentTimeMillis();
@@ -1911,13 +1914,43 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         try {
             for (Map.Entry<IdChain, IdChain> entry : fileMapping.getMapping().entrySet()) {
                 IdChain idChain = entry.getKey();
-                OlapTable tbl = (OlapTable) db.getTableNullable(idChain.getTblId());
+                Table rawTbl = db.getTableNullable(idChain.getTblId());
+                if (!(rawTbl instanceof OlapTable)) {
+                    unfinishedSignatureToId.clear();
+                    status = new Status(ErrCode.NOT_FOUND, "table " + idChain.getTblId() + " does not exist");
+                    return;
+                }
+                OlapTable tbl = (OlapTable) rawTbl;
                 tbl.readLock();
                 try {
                     Partition part = tbl.getPartition(idChain.getPartId());
+                    if (part == null) {
+                        unfinishedSignatureToId.clear();
+                        status = new Status(ErrCode.NOT_FOUND, "partition " + idChain.getPartId()
+                                + " of table " + tbl.getName() + " does not exist");
+                        return;
+                    }
                     MaterializedIndex index = part.getIndex(idChain.getIdxId());
+                    if (index == null) {
+                        unfinishedSignatureToId.clear();
+                        status = new Status(ErrCode.NOT_FOUND, "index " + idChain.getIdxId()
+                                + " of partition " + part.getName() + " does not exist");
+                        return;
+                    }
                     Tablet tablet = index.getTablet(idChain.getTabletId());
+                    if (tablet == null) {
+                        unfinishedSignatureToId.clear();
+                        status = new Status(ErrCode.NOT_FOUND, "tablet " + idChain.getTabletId()
+                                + " of index " + index.getId() + " does not exist");
+                        return;
+                    }
                     Replica replica = tablet.getReplicaById(idChain.getReplicaId());
+                    if (replica == null) {
+                        unfinishedSignatureToId.clear();
+                        status = new Status(ErrCode.NOT_FOUND, "replica " + idChain.getReplicaId()
+                                + " of tablet " + tablet.getId() + " does not exist");
+                        return;
+                    }
                     long signature = env.getNextId();
                     boolean isRestoreTask = true;
                     // We don't care the visible version in restore job, the end version is used.
@@ -1927,6 +1960,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     RestoreReuseResult.Decision atomicDecision = getAtomicLocalDecision(tbl.getId(), part.getId());
                     if (atomicDecision != null) {
                         if (!entry.getValue().hasRefTabletId()) {
+                            unfinishedSignatureToId.clear();
                             status = new Status(ErrCode.COMMON_ERROR, "the tablet " + tablet.getId()
                                     + " of the partition " + atomicDecision.tableName + "."
                                     + atomicDecision.partitionName + " is not bound to a local tablet");
@@ -1967,6 +2001,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         // check disk capacity
         org.apache.doris.common.Status st = Env.getCurrentSystemInfo().checkExceedDiskCapacityLimit(bePathsMap, true);
         if (!st.ok()) {
+            unfinishedSignatureToId.clear();
             status = new Status(ErrCode.COMMON_ERROR, st.getErrorMsg());
             return;
         }
@@ -3349,32 +3384,38 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     private Status dropAllNonRestoredTableAndPartitions(Database db) {
-        // by the name that the views have once restored, which is the alias if there is one
+        Map<Long, String> backupTableNameByRestoredId = buildBackupTableNameByRestoredTableId();
+        boolean legacyMatching = backupTableNameByRestoredId == null;
+        // A job prepared by a frontend without restoredOlapTables matched both views and OLAP tables by exact
+        // backup name (without alias or case-folding); replay must do the same so master and follower drop the
+        // same objects during a rolling upgrade.
         Set<String> restoredViews = jobInfo.newBackupObjects.views.stream()
-                .map(view -> tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(view.name)))
+                .map(view -> legacyMatching ? view.name
+                        : tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(view.name)))
                 .collect(Collectors.toSet());
         Map<String, String> backupTableNameByRestoredName = Maps.newHashMapWithExpectedSize(
                 jobInfo.backupOlapTableObjects.size());
         for (String backupTableName : jobInfo.backupOlapTableObjects.keySet()) {
-            backupTableNameByRestoredName.put(
-                    tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(backupTableName)), backupTableName);
+            String key = legacyMatching ? backupTableName
+                    : tableNameMatchKey(jobInfo.getAliasByOriginNameIfSet(backupTableName));
+            backupTableNameByRestoredName.put(key, backupTableName);
         }
-        Map<Long, String> backupTableNameByRestoredId = buildBackupTableNameByRestoredTableId();
 
         try {
             for (Table table : db.getTables()) {
                 long tableId = table.getId();
                 String tableName = table.getName();
-                String tableNameKey = tableNameMatchKey(tableName);
+                String tableNameKey = legacyMatching ? tableName : tableNameMatchKey(tableName);
                 TableType tableType = table.getType();
                 if (tableType == TableType.OLAP) {
                     // The table that this job restored is found by its id, not by its name: it is not under the name
                     // of the table in the backup if the table is restored as an alias. A job prepared by a frontend
-                    // without restoredOlapTables falls back to the restored name.
-                    String backupTableName = backupTableNameByRestoredId != null
-                            ? backupTableNameByRestoredId.get(tableId)
-                            : backupTableNameByRestoredName.get(tableNameKey);
-                    if (backupTableName == null && backupTableNameByRestoredName.containsKey(tableNameKey)) {
+                    // without restoredOlapTables falls back to exact backup table name matching.
+                    String backupTableName = legacyMatching
+                            ? backupTableNameByRestoredName.get(tableName)
+                            : backupTableNameByRestoredId.get(tableId);
+                    if (!legacyMatching && backupTableName == null
+                            && backupTableNameByRestoredName.containsKey(tableNameKey)) {
                         // The tables are released before this step, and a DDL has put another table under the name of
                         // a table that this job restored since the job fixed the tables (a follower replays the
                         // journal of that DDL before the job). That table is neither one that this job restored nor
@@ -4384,6 +4425,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 result.getDownloadedPartitions(), jobId);
 
         prepareAndSendSnapshotTaskForOlapTable(db);
+        if (!status.ok()) {
+            return;
+        }
         state = RestoreJobState.SNAPSHOTING;
     }
 
@@ -4509,7 +4553,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
         if (candidate.atomic) {
             OlapTable stagingTbl = (OlapTable) db.getTableNullable(candidate.stagingTableId);
-            Preconditions.checkNotNull(stagingTbl, "the staging table %s of the candidate", candidate.stagingTableId);
+            if (stagingTbl == null) {
+                return "the staging table is dropped";
+            }
             String notBound = checkAtomicBinding(tbl, part, stagingTbl, atomicTabletBases);
             if (notBound != null) {
                 return "it is not bound to the staging partition any more: " + notBound;
@@ -5177,15 +5223,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
      */
     @VisibleForTesting
     void clearTaintOfDownloadedPartitions(List<Table> writeLockedTables) {
+        Map<Long, Set<Long>> unfinishedIndexJobs = null;
         for (Table tbl : writeLockedTables) {
             Preconditions.checkState(tbl.isWriteLockHeldByCurrentThread(), tbl.getName());
             for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = ((OlapTable) tbl).getPartition(partId);
-                if (part != null && PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
-                        && !isIncrementalPartition(tbl.getId(), partId)) {
-                    part.setStateToken(PartitionStateToken.invalid());
-                    taintClearedPartitionIds.add(partId);
+                if (part == null || !PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
+                        || isIncrementalPartition(tbl.getId(), partId)) {
+                    continue;
                 }
+                if (unfinishedIndexJobs == null) {
+                    unfinishedIndexJobs = env.getSchemaChangeHandler().getPartitionIdsOfUnfinishedIndexChangeJobs();
+                }
+                if (RestoreReuseJudge.hasUnfinishedIndexChangeJob(unfinishedIndexJobs, tbl.getId(), partId)) {
+                    continue;
+                }
+                part.setStateToken(PartitionStateToken.invalid());
+                taintClearedPartitionIds.add(partId);
             }
         }
         if (!taintClearedPartitionIds.isEmpty()) {
@@ -5204,26 +5258,35 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             // nothing is downloaded: the replicas are not made from the backup
             return tables;
         }
+        List<Map<Long, Set<Long>>> unfinishedIndexJobs = Lists.newArrayListWithCapacity(1);
         for (long tblId : Sets.newTreeSet(restoredVersionInfo.rowKeySet())) {
             Table tbl = db.getTableNullable(tblId);
-            if (tbl instanceof OlapTable && hasTaintedPartitionToDownload((OlapTable) tbl)) {
+            if (tbl instanceof OlapTable && hasTaintedPartitionToDownload((OlapTable) tbl, unfinishedIndexJobs)) {
                 tables.add(tbl);
             }
         }
         return tables;
     }
 
-    // whether a partition of the table in restoredVersionInfo is tainted, or has an inverted index job pending in its
-    // state token, which a download clears (clearTaintOfDownloadedPartitions), under the read lock of the table
-    private boolean hasTaintedPartitionToDownload(OlapTable tbl) {
+    // whether a partition of the table in restoredVersionInfo is tainted, or has an orphaned inverted index job
+    // pending in its state token (no live unfinished job in SchemaChangeHandler), which a download clears
+    // (clearTaintOfDownloadedPartitions), under the read lock of the table
+    private boolean hasTaintedPartitionToDownload(OlapTable tbl, List<Map<Long, Set<Long>>> unfinishedIndexJobs) {
         if (!tbl.readLockIfExist()) {
             return false;
         }
         try {
             for (long partId : restoredVersionInfo.row(tbl.getId()).keySet()) {
                 Partition part = tbl.getPartition(partId);
-                if (part != null && PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
-                        && !isIncrementalPartition(tbl.getId(), partId)) {
+                if (part == null || !PartitionStateToken.isTaintedOrHasPendingIndexJob(part)
+                        || isIncrementalPartition(tbl.getId(), partId)) {
+                    continue;
+                }
+                if (unfinishedIndexJobs.isEmpty()) {
+                    unfinishedIndexJobs.add(
+                            env.getSchemaChangeHandler().getPartitionIdsOfUnfinishedIndexChangeJobs());
+                }
+                if (!RestoreReuseJudge.hasUnfinishedIndexChangeJob(unfinishedIndexJobs.get(0), tbl.getId(), partId)) {
                     return true;
                 }
             }
