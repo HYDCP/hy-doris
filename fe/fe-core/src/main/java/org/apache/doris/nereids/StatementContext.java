@@ -239,6 +239,7 @@ public class StatementContext implements Closeable {
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     private final Map<PreloadedRowCountKey, Long> preloadedRowCounts = new HashMap<>();
+    private final Set<PreloadedRowCountKey> presetPreloadedRowCounts = new HashSet<>();
     private final Set<PreloadedRowCountKey> asyncPreloadedRowCounts = new HashSet<>();
     private Map<UnboundRelation, LogicalPlan> preloadViewPlans;
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
@@ -728,9 +729,13 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
+        presetPreloadedRowCounts.clear();
         asyncPreloadedRowCounts.clear();
         preloadViewPlans = null;
         fetchHiveRowCountSyncHintCount = 0;
+        externalMetadataPreloadDisabledByHint = false;
+        paimonSnapshotPreloadDisabledByHint = false;
+        hasDistributePlannerHint = false;
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
@@ -969,12 +974,21 @@ public class StatementContext implements Closeable {
 
     /** Pin a row count resolved before table locks so optimization does not synchronously reload inside locks. */
     public void putPreloadedRowCount(ExternalTable table, long rowCount) {
+        putPreloadedRowCount(table, rowCount, false);
+    }
+
+    /** Pin a row count resolved before table locks, tracking whether it came from a statement-local preset snapshot. */
+    public void putPreloadedRowCount(ExternalTable table, long rowCount, boolean presetSnapshot) {
         if (table == null || table.getCatalog() == null) {
             return;
         }
-        PreloadedRowCountKey key =
-                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId());
+        PreloadedRowCountKey key = preloadedRowCountKey(table);
         preloadedRowCounts.put(key, rowCount);
+        if (presetSnapshot) {
+            presetPreloadedRowCounts.add(key);
+        } else {
+            presetPreloadedRowCounts.remove(key);
+        }
         asyncPreloadedRowCounts.remove(key);
     }
 
@@ -983,8 +997,7 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null || preloadedRowCounts.isEmpty()) {
             return OptionalLong.empty();
         }
-        Long rowCount = preloadedRowCounts.get(
-                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
+        Long rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
         return rowCount == null ? OptionalLong.empty() : OptionalLong.of(rowCount);
     }
 
@@ -993,8 +1006,7 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null) {
             return;
         }
-        asyncPreloadedRowCounts.add(
-                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
+        asyncPreloadedRowCounts.add(preloadedRowCountKey(table));
     }
 
     /** Return whether this table's row count was submitted asynchronously before table locks. */
@@ -1002,8 +1014,25 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null || asyncPreloadedRowCounts.isEmpty()) {
             return false;
         }
-        return asyncPreloadedRowCounts.contains(
-                new PreloadedRowCountKey(table.getCatalog().getId(), table.getDbId(), table.getId()));
+        return asyncPreloadedRowCounts.contains(preloadedRowCountKey(table));
+    }
+
+    /** Reuse non-preset pre-lock row counts when building nested MTMV plan caches under already-held locks. */
+    public void inheritPreloadedRowCounts(StatementContext parent) {
+        if (parent == null) {
+            return;
+        }
+        for (Map.Entry<PreloadedRowCountKey, Long> entry : parent.preloadedRowCounts.entrySet()) {
+            if (!parent.presetPreloadedRowCounts.contains(entry.getKey())) {
+                preloadedRowCounts.put(entry.getKey(), entry.getValue());
+            }
+        }
+        asyncPreloadedRowCounts.addAll(parent.asyncPreloadedRowCounts);
+    }
+
+    private static PreloadedRowCountKey preloadedRowCountKey(ExternalTable table) {
+        long resolvedDbId = table.getDatabase() != null ? table.getDatabase().getId() : table.getDbId();
+        return new PreloadedRowCountKey(table.getCatalog().getId(), resolvedDbId, table.getId());
     }
 
     /** Only follow references bound to views by the collector. A CTE can shadow a view of the same name. */

@@ -21,11 +21,14 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountCacheLoader;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountKey;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.mtmv.MTMVCache;
+import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -40,6 +43,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
+import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
@@ -66,6 +70,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -822,6 +827,203 @@ public class PaimonRowCountPreloadTest {
                 previous.setThreadLocalInfo();
             }
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testInitFailureBeforeLockAndRecoveryInsideLockPreservesPinnedUnknown() throws Exception {
+        PaimonExternalCatalog catalog = Mockito.spy(new PaimonExternalCatalog(100L, "catalog", null,
+                ImmutableMap.of("type", "paimon", "paimon.catalog.type", "filesystem",
+                        "warehouse", tempDir.toUri().toString()), ""));
+        Mockito.doNothing().when(catalog).initLocalObjectsImpl();
+        Mockito.doReturn(Collections.singletonList("db")).when(catalog).listDatabaseNames();
+        Mockito.doReturn(Mockito.mock(FileStoreTable.class)).when(catalog)
+                .getPaimonTable(Mockito.any(NameMapping.class));
+        catalog.setInitializedForTest(true);
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+
+        // Do not stub makeSureInitialized(): table starts uninitialized with dbId == 0 while db.getId() != 0.
+        PaimonExternalTable external = Mockito.spy(new PaimonExternalTable(300L, "t", "t", catalog, db));
+        Mockito.doReturn(LogicalFileScan.SelectedPartitions.NOT_PRUNED)
+                .when(external).initSelectedPartitions(Mockito.any());
+        Assertions.assertEquals(0L, external.getDbId());
+        Assertions.assertNotEquals(0L, db.getId());
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        ExternalRowCountCache cache = newRowCountCache(pool, new AtomicReference<>(external));
+        Mockito.doReturn(cache).when(external).getRowCountCache();
+
+        AtomicBoolean failInit = new AtomicBoolean(true);
+        Mockito.doAnswer(inv -> {
+            if (failInit.get()) {
+                throw new AnalysisException("transient metadata failure before lock");
+            }
+            return inv.callRealMethod();
+        }).when(catalog).getDbOrAnalysisException("db");
+
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(MIXED_QUERY)) {
+            SessionVariable sv = stmt.getConnectContext().getSessionVariable();
+            sv.setEnablePreloadExternalMetadata(true);
+            sv.fetchHiveRowCountSync = true;
+
+            external.preloadRowCount(stmt, true, false, false);
+            Assertions.assertEquals(0L, external.getDbId());
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, stmt.getPreloadedRowCount(external).orElse(0L));
+
+            stmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), newOlapTable());
+            stmt.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            stmt.lock();
+            Assertions.assertTrue(stmt.hasAcquiredPlanLocks());
+
+            // Simulate transient failure recovering while holding OLAP locks (e.g. during BindRelation).
+            failInit.set(false);
+            external.makeSureInitialized();
+            Assertions.assertEquals(db.getId(), external.getDbId());
+
+            // Key lookup must remain stable across dbId 0 -> db.getId() and never trigger in-lock fetchRowCount.
+            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, stmt.getPreloadedRowCount(external).orElse(0L));
+            assertPendingRowCount(stmt, external);
+            Mockito.verify(external, Mockito.never()).fetchRowCount();
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testEmptyTableSnapshotReuseDoesNotPoisonGlobalCacheAfterInsert() throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        Path path = new Path(tempDir.resolve("empty_then_insert").toUri());
+        new SchemaManager(io, path).createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        FileStoreTable table = FileStoreTableFactory.create(io, path);
+
+        PaimonMvccSnapshot emptyPinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY,
+                new PaimonSnapshot(PaimonSnapshot.INVALID_SNAPSHOT_ID, 0L, table, null)));
+
+        ExecutorService loaderPool = Executors.newSingleThreadExecutor();
+        AtomicReference<TableIf> tableRef = new AtomicReference<>();
+        ExternalRowCountCache rowCountCache = newRowCountCache(loaderPool, tableRef);
+        AtomicInteger fetchCalls = new AtomicInteger(0);
+
+        OlapTable olapTable = newOlapTable();
+        PaimonExternalTable external = createSpyPaimonTable(table, emptyPinned, rowCountCache);
+        tableRef.set(external);
+        Mockito.doAnswer(inv -> {
+            fetchCalls.incrementAndGet();
+            return inv.callRealMethod();
+        }).when(external).fetchRowCount();
+
+        try {
+            PhysicalPlan emptyPlan = (PhysicalPlan) planMixedQuery(MIXED_QUERY, olapTable, external,
+                    true, false, true, ExplainLevel.NONE);
+            Assertions.assertEquals(0, fetchCalls.get());
+            Assertions.assertEquals(1.0, findPaimonScan(emptyPlan).getStats().getRowCount(), 0.01);
+            Assertions.assertFalse(rowCountCache.getCompletedCachedRowCount(100L, 200L, 300L).isPresent(),
+                    "Empty-table -1 must stay statement-local and not poison the global row count cache");
+
+            // Write 777 rows and verify the next query immediately reuses the positive snapshot count.
+            writeSnapshot(table, 1L, 777L, 1000L);
+            Snapshot latest = table.latestSnapshot().orElseThrow(AssertionError::new);
+            PaimonMvccSnapshot populatedPinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                    PaimonPartitionInfo.EMPTY,
+                    new PaimonSnapshot(1L, 0L, table.copy(Collections.singletonMap("scan.snapshot-id", "1")), latest)));
+            Mockito.doReturn(populatedPinned).when(external).loadSnapshot(Optional.empty(), Optional.empty());
+
+            PhysicalPlan populatedPlan = (PhysicalPlan) planMixedQuery(MIXED_QUERY, olapTable, external,
+                    true, false, true, ExplainLevel.NONE);
+            Assertions.assertEquals(0, fetchCalls.get());
+            Assertions.assertEquals(777.0, findPaimonScan(populatedPlan).getStats().getRowCount(), 0.01);
+            Assertions.assertEquals(777L, rowCountCache.getCachedRowCountIfPresent(100L, 200L, 300L));
+        } finally {
+            loaderPool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testColdMtmvCacheInheritsOuterPreloadedRowCountsWithoutPresetLeak() throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        FileStoreTable table = createTableWithSnapshot(io, "mtmv_cold", 1L, 900L);
+        PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.EMPTY,
+                new PaimonSnapshot(1L, 0L, table.copy(Collections.singletonMap("scan.snapshot-id", "1")))));
+
+        ExecutorService loaderPool = Executors.newFixedThreadPool(2);
+        AtomicReference<TableIf> tableRef = new AtomicReference<>();
+        ExternalRowCountCache rowCountCache = newRowCountCache(loaderPool, tableRef);
+        CountDownLatch loadStarted = new CountDownLatch(1);
+        CountDownLatch releaseLoad = new CountDownLatch(1);
+        AtomicInteger fetchCalls = new AtomicInteger(0);
+
+        OlapTable olapTable = newOlapTable();
+        PaimonExternalTable external = createSpyPaimonTable(table, pinned, rowCountCache);
+        Mockito.when(external.supportInternalPartitionPruned()).thenReturn(true);
+        tableRef.set(external);
+        Mockito.doAnswer(inv -> {
+            fetchCalls.incrementAndGet();
+            loadStarted.countDown();
+            if (!releaseLoad.await(15, TimeUnit.SECONDS)) {
+                throw new RuntimeException("Timed out waiting for releaseLoad");
+            }
+            return inv.callRealMethod();
+        }).when(external).fetchRowCount();
+
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext outerStmt = MemoTestUtils.createStatementContext(MIXED_QUERY);
+                MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
+            ConnectContext outerCtx = outerStmt.getConnectContext();
+            outerCtx.getSessionVariable().setEnablePreloadExternalMetadata(true);
+            outerCtx.getSessionVariable().fetchHiveRowCountSync = false;
+            relations.when(() -> RelationUtil.getQualifierName(Mockito.any(), Mockito.anyList()))
+                    .thenCallRealMethod();
+            relations.when(() -> RelationUtil.getTable(Mockito.eq(Arrays.asList("internal", "db", "keys_tbl")),
+                    Mockito.any())).thenReturn(olapTable);
+            relations.when(() -> RelationUtil.getTable(Mockito.eq(Arrays.asList("catalog", "db", "t")),
+                    Mockito.any())).thenReturn(external);
+
+            // 1. Pre-lock async preload: cold MTMVCache under outer locks must inherit async state and not block.
+            external.preloadRowCount(outerStmt, false, false, false);
+            Assertions.assertTrue(loadStarted.await(10, TimeUnit.SECONDS));
+            Assertions.assertTrue(outerStmt.isAsyncPreloadedRowCount(external));
+
+            outerStmt.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
+            outerStmt.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            outerStmt.lock();
+            Assertions.assertTrue(outerStmt.hasAcquiredPlanLocks());
+
+            ConnectContext asyncMvCtx = MTMVPlanUtil.createBasicMvContext(outerCtx);
+            asyncMvCtx.getSessionVariable().setEnablePreloadExternalMetadata(true);
+            MTMVCache inFlightCache = MTMVCache.from(MIXED_QUERY, asyncMvCtx, true, false, outerCtx);
+            Assertions.assertNotNull(inFlightCache);
+            Assertions.assertEquals(1, fetchCalls.get());
+
+            // 2. Sync preloaded row count is inherited directly by cold MTMVCache without extra fetchRowCount.
+            releaseLoad.countDown();
+            Assertions.assertEquals(900L, rowCountCache.getCachedRowCount(100L, 200L, 300L, true));
+            outerStmt.putPreloadedRowCount(external, 900L, false);
+            MTMVCache inheritedCache = MTMVCache.from(MIXED_QUERY,
+                    MTMVPlanUtil.createBasicMvContext(outerCtx), true, false, outerCtx);
+            Assertions.assertNotNull(inheritedCache);
+            Assertions.assertEquals(1, fetchCalls.get());
+            Assertions.assertEquals(900.0, inheritedCache.getStatistics().getRowCount(), 0.01);
+
+            // 3. Preset-snapshot count remains statement-local and is NOT leaked into MTMVCache.
+            outerStmt.putPreloadedRowCount(external, 10L, true);
+            MTMVCache presetExcludedCache = MTMVCache.from(MIXED_QUERY,
+                    MTMVPlanUtil.createBasicMvContext(outerCtx), true, false, outerCtx);
+            Assertions.assertNotNull(presetExcludedCache);
+            Assertions.assertEquals(900.0, presetExcludedCache.getStatistics().getRowCount(), 0.01);
+        } finally {
+            releaseLoad.countDown();
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+            loaderPool.shutdownNow();
         }
     }
 

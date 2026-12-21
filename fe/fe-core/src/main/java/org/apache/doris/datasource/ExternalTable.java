@@ -241,7 +241,11 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
      * before acquiring plan locks. Reinitializing here could fetch remote metadata after a catalog refresh.
      */
     public long getCachedRowCountIfPresent() {
-        return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), dbId, id);
+        if (catalog == null) {
+            return TableIf.UNKNOWN_ROW_COUNT;
+        }
+        long resolvedDbId = db != null ? db.getId() : dbId;
+        return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), resolvedDbId, id);
     }
 
     @Override

@@ -262,8 +262,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         }
         ExternalRowCountCache rowCountCache = getRowCountCache();
         long catalogId = catalog.getId();
+        long resolvedDbId = db != null ? db.getId() : dbId;
         if (!presetSnapshot) {
-            OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, dbId, id);
+            OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, resolvedDbId, id);
             if (completed.isPresent()) {
                 statementContext.putPreloadedRowCount(this, completed.getAsLong());
                 return;
@@ -275,30 +276,30 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 PaimonMvccSnapshot paimonMvcc = (PaimonMvccSnapshot) mvccSnapshot.get();
                 if (paimonMvcc.hasValidationFailure()) {
                     // Keep deferred validation failure semantics and avoid extra remote I/O before or inside locks.
-                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT, presetSnapshot);
                     return;
                 }
                 try {
                     OptionalLong reused = tryReuseLatestSnapshotRowCount(paimonMvcc);
                     if (reused.isPresent()) {
                         long rowCount = reused.getAsLong();
-                        if (!presetSnapshot) {
-                            rowCountCache.putIfAbsent(catalogId, dbId, id, rowCount);
+                        if (!presetSnapshot && rowCount > 0) {
+                            rowCountCache.putIfAbsent(catalogId, resolvedDbId, id, rowCount);
                         }
-                        statementContext.putPreloadedRowCount(this, rowCount);
+                        statementContext.putPreloadedRowCount(this, rowCount, presetSnapshot);
                         return;
                     }
                 } catch (Exception e) {
                     LOG.warn("Failed to reuse Paimon snapshot row count for {}.{}.{}, reason: {}",
                             catalog.getName(), dbName, name, e.getMessage());
-                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT, presetSnapshot);
                     return;
                 }
             }
         }
-        long rowCount = rowCountCache.getCachedRowCount(catalogId, dbId, id, sync);
+        long rowCount = rowCountCache.getCachedRowCount(catalogId, resolvedDbId, id, sync);
         if (sync || rowCount != UNKNOWN_ROW_COUNT) {
-            statementContext.putPreloadedRowCount(this, rowCount);
+            statementContext.putPreloadedRowCount(this, rowCount, presetSnapshot);
         } else {
             statementContext.markAsyncPreloadedRowCount(this);
         }
@@ -424,7 +425,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         // For primary-key tables this is a physical record estimate, not an exact logical count.
         Long totalRecordCount = snapshot == null ? null : snapshot.totalRecordCount();
         if (totalRecordCount == null || totalRecordCount <= 0) {
-            LOG.info("Paimon table {} row count is {}, return -1", name, totalRecordCount);
+            LOG.debug("Paimon table {} row count is {}, return -1", name, totalRecordCount);
             return UNKNOWN_ROW_COUNT;
         }
         return totalRecordCount;

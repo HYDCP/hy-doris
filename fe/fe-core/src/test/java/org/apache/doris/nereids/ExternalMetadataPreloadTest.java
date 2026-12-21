@@ -201,6 +201,27 @@ public class ExternalMetadataPreloadTest {
     }
 
     @Test
+    public void testReleasePlannerResourcesResetsPreloadHintFlags() {
+        StatementContext stmt = createStatementContext(true);
+        stmt.collectPreloadHint(SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA, Optional.of("false"));
+        stmt.collectPreloadHint(SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD, Optional.of("false"));
+        stmt.collectPreloadHint(SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER, Optional.of("true"));
+        stmt.collectPreloadHint(SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC, Optional.of("false"));
+
+        Assertions.assertTrue(stmt.isExternalMetadataPreloadDisabledByHint());
+        Assertions.assertTrue(stmt.isPaimonSnapshotPreloadDisabledByHint());
+        Assertions.assertTrue(stmt.hasDistributePlannerHint());
+        Assertions.assertEquals(1, stmt.getFetchHiveRowCountSyncHintCount());
+
+        stmt.releasePlannerResources();
+
+        Assertions.assertFalse(stmt.isExternalMetadataPreloadDisabledByHint());
+        Assertions.assertFalse(stmt.isPaimonSnapshotPreloadDisabledByHint());
+        Assertions.assertFalse(stmt.hasDistributePlannerHint());
+        Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
+    }
+
+    @Test
     public void testSkipPlanTraversalWithoutRowCountHint() {
         StatementContext stmt = createStatementContext(true);
         addInternalTable(stmt, true);

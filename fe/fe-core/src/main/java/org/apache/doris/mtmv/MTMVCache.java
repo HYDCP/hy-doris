@@ -103,6 +103,9 @@ public class MTMVCache {
                 new OriginStatement(defSql, 0));
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
+            if (currentContext != null) {
+                mvSqlStatementContext.inheritPreloadedRowCounts(currentContext.getStatementContext());
+            }
         }
         if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
             mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
@@ -119,7 +122,12 @@ public class MTMVCache {
             // the out slot is wrong
             if (needCost) {
                 // Only in mv rewrite, we need plan with eliminated cost which is used for mv chosen
-                planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
+                if (!needLock) {
+                    mvSqlStatementContext.withoutRowCountPreload(
+                            () -> planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN));
+                } else {
+                    planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
+                }
             } else {
                 // No need cost for performance
                 planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.REWRITTEN_PLAN);
