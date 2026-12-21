@@ -240,24 +240,21 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
      * Read only the cache for a matching asynchronous preload. The preload resolved the table IDs
      * before acquiring plan locks. Reinitializing here could fetch remote metadata after a catalog refresh.
      */
-    public long getCachedRowCountIfPresent() {
+    public OptionalLong peekCachedRowCount() {
         if (catalog == null) {
-            return TableIf.UNKNOWN_ROW_COUNT;
+            return OptionalLong.empty();
         }
         long resolvedDbId = db != null ? db.getId() : dbId;
-        return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), resolvedDbId, id);
+        return getRowCountCache().getCompletedCachedRowCount(catalog.getId(), resolvedDbId, id, false);
     }
 
     @Override
     public long getRowCount() {
         ConnectContext context = ConnectContext.get();
         if (context != null && context.getStatementContext() != null) {
-            OptionalLong preloaded = context.getStatementContext().getPreloadedRowCount(this);
+            OptionalLong preloaded = context.getStatementContext().resolvePreloadedRowCount(this);
             if (preloaded.isPresent()) {
                 return preloaded.getAsLong();
-            }
-            if (context.getStatementContext().isAsyncPreloadedRowCount(this)) {
-                return getCachedRowCountIfPresent();
             }
         }
         // Return -1 if makeSureInitialized throw exception.

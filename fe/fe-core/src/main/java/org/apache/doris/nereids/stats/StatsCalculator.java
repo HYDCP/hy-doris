@@ -473,12 +473,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                 && table instanceof ExternalTable) {
             ExternalTable externalTable = (ExternalTable) table;
             StatementContext statementContext = cascadesContext.getStatementContext();
-            OptionalLong preloaded = statementContext.getPreloadedRowCount(externalTable);
+            OptionalLong preloaded = statementContext.resolvePreloadedRowCount(externalTable);
             if (preloaded.isPresent()) {
                 return preloaded.getAsLong();
-            }
-            if (statementContext.isAsyncPreloadedRowCount(externalTable)) {
-                return externalTable.getCachedRowCountIfPresent();
             }
         }
         return table.getRowCount();

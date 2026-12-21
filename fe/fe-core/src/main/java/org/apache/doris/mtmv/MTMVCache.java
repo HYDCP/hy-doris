@@ -57,14 +57,25 @@ public class MTMVCache {
     private final Plan analyzedPlan;
     private final Statistics statistics;
     private final StructInfo structInfo;
+    private final boolean statementOnly;
 
     public MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
             Statistics statistics, StructInfo structInfo) {
+        this(logicalPlan, originalPlan, analyzedPlan, statistics, structInfo, false);
+    }
+
+    private MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
+            Statistics statistics, StructInfo structInfo, boolean statementOnly) {
         this.logicalPlan = logicalPlan;
         this.originalPlan = originalPlan;
         this.analyzedPlan = analyzedPlan;
         this.statistics = statistics;
         this.structInfo = structInfo;
+        this.statementOnly = statementOnly;
+    }
+
+    public boolean isStatementOnly() {
+        return statementOnly;
     }
 
     public Plan getLogicalPlan() {
@@ -162,6 +173,6 @@ public class MTMVCache {
         }
         return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), needCost
                 ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null,
-                structInfoOptional.orElse(null));
+                structInfoOptional.orElse(null), mvSqlStatementContext.hasUsedIncompleteRowCount());
     }
 }

@@ -110,9 +110,6 @@ public class ExternalRowCountCache {
                 // so we can't try to load the row count until the cache expire.
                 // Throw an exception here will cause too much stack log in fe.out.
                 // So we return null when exception happen.
-                // Null may raise NPE in caller, but that is expected.
-                // We catch that NPE and return a default value -1 without keep the value in cache,
-                // so we can trigger the load function to fetch row count again next time in this exception case.
                 return null;
             }
         }
@@ -134,21 +131,24 @@ public class ExternalRowCountCache {
      * @return Cached row count or -1 if not exist or still loading asynchronously
      */
     public long getCachedRowCount(long catalogId, long dbId, long tableId, boolean sync) {
+        return getOrLoadRowCount(catalogId, dbId, tableId, sync).orElse(TableIf.UNKNOWN_ROW_COUNT);
+    }
+
+    /** Empty means pending or failed. A completed load can legitimately return UNKNOWN_ROW_COUNT. */
+    public OptionalLong getOrLoadRowCount(long catalogId, long dbId, long tableId, boolean sync) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
         try {
             CompletableFuture<Optional<Long>> f = rowCountCache.get(key);
-            if (sync) {
-                return f.get().orElse(TableIf.UNKNOWN_ROW_COUNT);
-            } else {
-                if (f.isDone()) {
-                    return f.get().orElse(TableIf.UNKNOWN_ROW_COUNT);
-                }
+            if (!sync && !f.isDone()) {
                 LOG.info("Row count for table {}.{}.{} is still processing.", catalogId, dbId, tableId);
+                return OptionalLong.empty();
             }
+            Optional<Long> value = f.get();
+            return value == null ? OptionalLong.empty() : OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
         } catch (Exception e) {
             LOG.warn("Unexpected exception while returning row count", e);
         }
-        return TableIf.UNKNOWN_ROW_COUNT;
+        return OptionalLong.empty();
     }
 
     /**
@@ -156,6 +156,10 @@ public class ExternalRowCountCache {
      * Still triggers Caffeine's refreshAfterWrite asynchronously when an entry is already completed.
      */
     public OptionalLong getCompletedCachedRowCount(long catalogId, long dbId, long tableId) {
+        return getCompletedCachedRowCount(catalogId, dbId, tableId, true);
+    }
+
+    OptionalLong getCompletedCachedRowCount(long catalogId, long dbId, long tableId, boolean refresh) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
         try {
             CompletableFuture<Optional<Long>> existing = rowCountCache.getIfPresent(key);
@@ -167,7 +171,9 @@ public class ExternalRowCountCache {
                 return OptionalLong.empty();
             }
             // Preserve Caffeine's refreshAfterWrite trigger without blocking on any reload.
-            rowCountCache.get(key);
+            if (refresh) {
+                rowCountCache.get(key);
+            }
             return OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
         } catch (Exception e) {
             LOG.warn("Unexpected exception while reading completed row count", e);
@@ -189,18 +195,7 @@ public class ExternalRowCountCache {
      * @return Cached row count or -1 if not exist
      */
     public long getCachedRowCountIfPresent(long catalogId, long dbId, long tableId) {
-        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
-        try {
-            CompletableFuture<Optional<Long>> f = rowCountCache.getIfPresent(key);
-            if (f == null) {
-                return -1;
-            } else if (f.isDone()) {
-                return f.get().orElse(-1L);
-            }
-        } catch (Exception e) {
-            LOG.warn("Unexpected exception while returning row count if present", e);
-        }
-        return -1;
+        return getCompletedCachedRowCount(catalogId, dbId, tableId, false).orElse(TableIf.UNKNOWN_ROW_COUNT);
     }
 
 }

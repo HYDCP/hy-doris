@@ -36,6 +36,7 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -238,7 +239,12 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
-    private final Map<PreloadedRowCountKey, Long> preloadedRowCounts = new HashMap<>();
+    // A missing key permits normal lookup. An empty value pins a failed load without retrying under locks.
+    private final Map<PreloadedRowCountKey, OptionalLong> preloadedRowCounts = new HashMap<>();
+    // MTMVCache.from examines this after planWithLock releases planner resources. Keep it for the
+    // lifetime of the child statement, even if a later lookup already sees a completed load.
+    private boolean usedIncompleteRowCount;
+    private Map<MTMV, MTMVCache> statementOnlyMvCaches;
     private final Set<PreloadedRowCountKey> presetPreloadedRowCounts = new HashSet<>();
     private final Set<PreloadedRowCountKey> asyncPreloadedRowCounts = new HashSet<>();
     private Map<UnboundRelation, LogicalPlan> preloadViewPlans;
@@ -729,6 +735,7 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
+        statementOnlyMvCaches = null;
         presetPreloadedRowCounts.clear();
         asyncPreloadedRowCounts.clear();
         preloadViewPlans = null;
@@ -979,6 +986,11 @@ public class StatementContext implements Closeable {
 
     /** Pin a row count resolved before table locks, tracking whether it came from a statement-local preset snapshot. */
     public void putPreloadedRowCount(ExternalTable table, long rowCount, boolean presetSnapshot) {
+        putPreloadedRowCount(table, OptionalLong.of(rowCount), presetSnapshot);
+    }
+
+    /** Pin the result of a synchronous load, including failures. */
+    public void putPreloadedRowCount(ExternalTable table, OptionalLong rowCount, boolean presetSnapshot) {
         if (table == null || table.getCatalog() == null) {
             return;
         }
@@ -997,8 +1009,45 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null || preloadedRowCounts.isEmpty()) {
             return OptionalLong.empty();
         }
-        Long rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
-        return rowCount == null ? OptionalLong.empty() : OptionalLong.of(rowCount);
+        OptionalLong rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
+        return rowCount == null ? OptionalLong.empty() : OptionalLong.of(rowCount.orElse(TableIf.UNKNOWN_ROW_COUNT));
+    }
+
+    /** Record the value actually used by the plan, even if an async load completes later during planning. */
+    public OptionalLong resolvePreloadedRowCount(ExternalTable table) {
+        if ((preloadedRowCounts.isEmpty() && asyncPreloadedRowCounts.isEmpty())
+                || table == null || table.getCatalog() == null) {
+            return OptionalLong.empty();
+        }
+        PreloadedRowCountKey key = preloadedRowCountKey(table);
+        OptionalLong rowCount = preloadedRowCounts.get(key);
+        if (rowCount == null) {
+            if (!asyncPreloadedRowCounts.contains(key)) {
+                return OptionalLong.empty();
+            }
+            rowCount = table.peekCachedRowCount();
+        }
+        if (rowCount.isPresent()) {
+            return rowCount;
+        }
+        usedIncompleteRowCount = true;
+        return OptionalLong.of(TableIf.UNKNOWN_ROW_COUNT);
+    }
+
+    public boolean hasUsedIncompleteRowCount() {
+        return usedIncompleteRowCount;
+    }
+
+    public MTMVCache getStatementOnlyMvCache(MTMV mv) {
+        return statementOnlyMvCaches == null ? null : statementOnlyMvCaches.get(mv);
+    }
+
+    /** Reuse a provisional plan for repeated lookups of the same MV during this statement only. */
+    public void putStatementOnlyMvCache(MTMV mv, MTMVCache cache) {
+        if (statementOnlyMvCaches == null) {
+            statementOnlyMvCaches = Maps.newIdentityHashMap();
+        }
+        statementOnlyMvCaches.put(mv, cache);
     }
 
     /** Mark an external table whose row count load was submitted asynchronously before locks. */
@@ -1022,7 +1071,7 @@ public class StatementContext implements Closeable {
         if (parent == null) {
             return;
         }
-        for (Map.Entry<PreloadedRowCountKey, Long> entry : parent.preloadedRowCounts.entrySet()) {
+        for (Map.Entry<PreloadedRowCountKey, OptionalLong> entry : parent.preloadedRowCounts.entrySet()) {
             if (!parent.presetPreloadedRowCounts.contains(entry.getKey())) {
                 preloadedRowCounts.put(entry.getKey(), entry.getValue());
             }

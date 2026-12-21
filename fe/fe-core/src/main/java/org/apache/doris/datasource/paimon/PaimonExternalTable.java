@@ -257,7 +257,8 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         } catch (Exception e) {
             LOG.warn("Failed to initialize table {}.{}.{} during row count preload",
                     catalog.getName(), dbName, name, e);
-            statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT);
+            // Initialization failed before consulting any snapshot. Nested plans must not retry under locks.
+            statementContext.putPreloadedRowCount(this, OptionalLong.empty(), false);
             return;
         }
         ExternalRowCountCache rowCountCache = getRowCountCache();
@@ -276,7 +277,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 PaimonMvccSnapshot paimonMvcc = (PaimonMvccSnapshot) mvccSnapshot.get();
                 if (paimonMvcc.hasValidationFailure()) {
                     // Keep deferred validation failure semantics and avoid extra remote I/O before or inside locks.
-                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT, presetSnapshot);
+                    statementContext.putPreloadedRowCount(this, OptionalLong.empty(), presetSnapshot);
                     return;
                 }
                 try {
@@ -292,13 +293,13 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 } catch (Exception e) {
                     LOG.warn("Failed to reuse Paimon snapshot row count for {}.{}.{}, reason: {}",
                             catalog.getName(), dbName, name, e.getMessage());
-                    statementContext.putPreloadedRowCount(this, UNKNOWN_ROW_COUNT, presetSnapshot);
+                    statementContext.putPreloadedRowCount(this, OptionalLong.empty(), presetSnapshot);
                     return;
                 }
             }
         }
-        long rowCount = rowCountCache.getCachedRowCount(catalogId, resolvedDbId, id, sync);
-        if (sync || rowCount != UNKNOWN_ROW_COUNT) {
+        OptionalLong rowCount = rowCountCache.getOrLoadRowCount(catalogId, resolvedDbId, id, sync);
+        if (sync || rowCount.isPresent()) {
             statementContext.putPreloadedRowCount(this, rowCount, presetSnapshot);
         } else {
             statementContext.markAsyncPreloadedRowCount(this);

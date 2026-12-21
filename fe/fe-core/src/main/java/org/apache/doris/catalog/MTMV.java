@@ -44,6 +44,7 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRefreshSnapshot;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVStatus;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.persist.gson.GsonUtils134;
 import org.apache.doris.qe.ConnectContext;
@@ -169,7 +170,7 @@ public class MTMV extends OlapTable {
     }
 
     public void setCache(MTMVCache cache) {
-        this.cache = cache;
+        this.cache = cache != null && cache.isStatementOnly() ? null : cache;
     }
 
     public MTMVRefreshInfo alterRefreshInfo(MTMVRefreshInfo newRefreshInfo) {
@@ -219,7 +220,7 @@ public class MTMV extends OlapTable {
                 this.status.setRefreshState(MTMVRefreshState.SUCCESS);
                 this.relation = relation;
                 if (needUpdateCache) {
-                    this.cache = mtmvCache;
+                    setCache(mtmvCache);
                 }
             } else {
                 this.status.setRefreshState(MTMVRefreshState.FAIL);
@@ -318,6 +319,11 @@ public class MTMV extends OlapTable {
      */
     public MTMVCache getOrGenerateCache(ConnectContext connectionContext) throws
             org.apache.doris.nereids.exceptions.AnalysisException {
+        StatementContext statement = connectionContext == null ? null : connectionContext.getStatementContext();
+        MTMVCache local = statement == null ? null : statement.getStatementOnlyMvCache(this);
+        if (local != null) {
+            return local;
+        }
         readMvLock();
         try {
             if (cache != null) {
@@ -330,6 +336,13 @@ public class MTMV extends OlapTable {
         // but we tolerate this in order to prevent nested use of readLock and write MvLock for the table
         MTMVCache mtmvCache = MTMVCache.from(this.getQuerySql(), MTMVPlanUtil.createMTMVContext(this), true,
                 false, connectionContext);
+        // An estimate from an unfinished or failed preload must not outlive the outer statement.
+        if (mtmvCache.isStatementOnly()) {
+            if (statement != null) {
+                statement.putStatementOnlyMvCache(this, mtmvCache);
+            }
+            return mtmvCache;
+        }
         writeMvLock();
         try {
             this.cache = mtmvCache;
