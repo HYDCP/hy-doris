@@ -4726,6 +4726,17 @@ public class Env {
         return this.replayedJournalId.get();
     }
 
+    /**
+     * Returns an in-memory monotonic upper bound of all journal ids written or replayed on this FE.
+     * Unlike {@link #getMaxJournalId()}, this never performs BDBJE/disk IO, never returns -1 on BDBJE
+     * errors or lag, never falls back to a previous database id, and works with LocalJournal.
+     */
+    public long getLastKnownJournalId() {
+        long replayed = this.replayedJournalId.get();
+        long written = this.editLog == null ? 0L : this.editLog.getLastWrittenJournalId();
+        return Math.max(replayed, written);
+    }
+
     public HAProtocol getHaProtocol() {
         return this.haProtocol;
     }
@@ -6849,8 +6860,12 @@ public class Env {
     }
 
     public void replaySetPartitionVersion(SetPartitionVersionOperationLog log) throws DdlException {
+        replaySetPartitionVersion(log, getReplayedJournalId());
+    }
+
+    public void replaySetPartitionVersion(SetPartitionVersionOperationLog log, long logId) throws DdlException {
         int setSuccess = setPartitionVersionInternal(log.getDatabase(), log.getTable(),
-                log.getPartitionId(), log.getVisibleVersion(), true);
+                log.getPartitionId(), log.getVisibleVersion(), true, logId);
         if (setSuccess == -1) {
             LOG.warn("Failed to set partition visible version to {}. "
                     + "Database {}, Table {}, Partition {} not exists.", log.getDatabase(), log.getTable(),
@@ -6860,6 +6875,13 @@ public class Env {
 
     public int setPartitionVersionInternal(String database, String table, long partitionId,
                                            long visibleVersion, boolean isReplay) throws DdlException {
+        return setPartitionVersionInternal(database, table, partitionId, visibleVersion, isReplay,
+                isReplay ? getReplayedJournalId() : -1L);
+    }
+
+    private int setPartitionVersionInternal(String database, String table, long partitionId,
+                                            long visibleVersion, boolean isReplay, long replayLogId)
+            throws DdlException {
         int result = -1;
         Database db = getInternalCatalog().getDbOrDdlException(database);
         OlapTable olapTable = db.getOlapTableOrDdlException(table);
@@ -6872,20 +6894,21 @@ public class Env {
                 partition.setNextVersion(visibleVersion + 1);
                 // the version no longer names the data of the partition: no state token until the next write
                 PartitionStateToken.invalidate(partition);
-                // The binlogs written before the reset carry the versions of the sequence before it, see
-                // Partition#getVersionResetCommitSeq. The master takes the largest journal id under the table lock:
-                // it is not smaller than the journal id of any earlier binlog of the table, and the binlogs written
-                // after the reset get a larger one, as the master holds the table lock until it has logged the
-                // reset. The replay takes the last journal replayed, the one before the journal of this reset, which
-                // is not smaller than the master's and still smaller than the journal ids of the later binlogs.
-                partition.setVersionResetCommitSeq(
-                        isReplay ? getReplayedJournalId() : getEditLog().getMaxJournalId());
                 result = 0;
+                // The binlogs written before the reset carry the versions of the sequence before it, see
+                // Partition#getVersionResetCommitSeq. The master uses the exact logId returned by writing
+                // OP_SET_PARTITION_VERSION while holding the table write lock, and replay uses the same logId
+                // from the journal: every earlier UPSERT binlog of this table has a smaller logId and every
+                // later one gets a larger logId.
+                long versionResetCommitSeq;
                 if (!isReplay) {
                     SetPartitionVersionOperationLog log = new SetPartitionVersionOperationLog(
                             database, table, partitionId, visibleVersion);
-                    getEditLog().logSetPartitionVersion(log);
+                    versionResetCommitSeq = getEditLog().logSetPartitionVersion(log);
+                } else {
+                    versionResetCommitSeq = replayLogId;
                 }
+                partition.setVersionResetCommitSeq(versionResetCommitSeq);
                 LOG.info("set partition {} visible version from {} to {}. Database {}, Table {}, is replay:"
                         + " {}.", partitionId, oldVersion, visibleVersion, database, table, isReplay);
             }

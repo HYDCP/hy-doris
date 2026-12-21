@@ -283,8 +283,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     public static final String RESTORE_NOT_RETRYABLE = "[RESTORE_NOT_RETRYABLE]";
     // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend and the
     // backend. A node of an old version reports none (0), a node which keeps a partition by its state token only (the
-    // local source snapshot and the load of a kept partition by the snapshot task) reports 1, this build reports 3.
-    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 3;
+    // local source snapshot and the load of a kept partition by the snapshot task) reports 1, version 3 adds digest
+    // and incremental append, this build reports 4 (adds BE restore_epoch validation for binlog GC).
+    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 4;
     // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
     // enough to keep a partition by its state token.
     public static final int RESTORE_REUSE_CAPABILITY_MIN_REQUIRED = 1;
@@ -292,6 +293,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     // algorithm version 2 for a unique merge-on-write table) and the incremental download and append. A node of
     // version 1 does not understand them: while one is in the cluster, partitions are kept by their state token only.
     public static final int RESTORE_REUSE_CAPABILITY_DIGEST = 3;
+    // What a non-atomic overwrite restore of a binlog-enabled partition needs of each target BE: 4, persisting
+    // restore_epoch in TabletMetaPB on MOVE/full-clone and checking it in Tablet::gc_binlogs so stale in-flight
+    // GC_BINLOG tasks built before the restore cannot delete retained post-restore binlogs.
+    public static final int RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH = 4;
     // The reason of downloading all the data when a node does not have the capability.
     public static final String MIXED_VERSIONS = "MIXED_VERSIONS";
     // The reason of downloading all the data when the backup has more tablets than restore_reuse_max_tablets.
@@ -2890,11 +2895,70 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         LOG.info("waiting {} tasks to finish downloading from repo. {}", unfinishedSignatureToId.size(), this);
     }
 
+    /**
+     * Non-atomic overwrite restore of an existing binlog-enabled partition relies on BE recording
+     * {@code restore_epoch} in the tablet meta to reject stale in-flight GC_BINLOG tasks built before the
+     * restore. Fail before moving any tablet if a target BE does not report
+     * {@link #RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH} (e.g. mixed-version rolling upgrade where FE was
+     * upgraded before BE).
+     */
+    @VisibleForTesting
+    Status checkBinlogGcRestoreEpochCapability() {
+        if (!Config.enable_feature_binlog || Config.isCloudMode() || isAtomicRestore
+                || restoredVersionInfo.isEmpty() || !Config.restore_reuse_require_capability) {
+            return Status.OK;
+        }
+        Database db = env.getInternalCatalog().getDbNullable(dbId);
+        if (db == null) {
+            return Status.OK;
+        }
+        boolean dbBinlogEnable = db.getBinlogConfig().isEnable();
+        Map<Long, Boolean> tableBinlogEnabled = Maps.newHashMap();
+        for (Cell<Long, Long, SnapshotInfo> cell : snapshotInfos.cellSet()) {
+            SnapshotInfo info = cell.getValue();
+            long tblId = info.getTblId();
+            long partId = info.getPartitionId();
+            if (!restoredVersionInfo.contains(tblId, partId) || isIncrementalPartition(tblId, partId)) {
+                continue;
+            }
+            boolean enabled = tableBinlogEnabled.computeIfAbsent(tblId, id -> {
+                if (dbBinlogEnable) {
+                    return true;
+                }
+                Table tbl = db.getTableNullable(id);
+                return tbl instanceof OlapTable && ((OlapTable) tbl).getBinlogConfig().isEnable();
+            });
+            if (!enabled) {
+                continue;
+            }
+            long beId = cell.getColumnKey();
+            Backend be = Env.getCurrentSystemInfo().getBackend(beId);
+            if (be == null) {
+                continue;
+            }
+            int capability = be.getRestoreReuseCapability();
+            if (capability < RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH) {
+                return new Status(ErrCode.COMMON_ERROR,
+                        "cannot commit non-atomic overwrite restore for binlog-enabled table " + tblId
+                                + " partition " + partId + " because backend " + be.getHost() + " (id=" + beId
+                                + ", capability=" + capability + ") does not support binlog GC restore_epoch "
+                                + "(required " + RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH
+                                + "); upgrade BE before FE, use atomic_restore = true, or disable binlog");
+            }
+        }
+        return Status.OK;
+    }
+
     protected void commit() {
         // Fail before any tablet is moved if a partition that keeps its data was written.
         Status keptStatus = checkKeptPartitions();
         if (!keptStatus.ok()) {
             status = keptStatus;
+            return;
+        }
+        Status capabilityStatus = checkBinlogGcRestoreEpochCapability();
+        if (!capabilityStatus.ok()) {
+            status = capabilityStatus;
             return;
         }
 
@@ -3031,13 +3095,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             try {
                 Map<Long, Long> map = restoredVersionInfo.rowMap().get(tblId);
                 // The binlogs written before the versions are reset carry the versions of the sequence before it,
-                // see Partition#getVersionResetCommitSeq. The master takes the largest journal id under the table
-                // lock: it is not smaller than the journal id of any earlier binlog of the table, and the binlogs
-                // written after the reset get a larger one. The replay takes the last journal replayed, which is not
-                // smaller than the master's: the binlogs written after the reset and before the journal of this job
-                // are taken as written before it: they are never deleted by mistake, their BE files are recycled
-                // with a later UPSERT binlog of the partition.
-                long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getEditLog().getMaxJournalId();
+                // see Partition#getVersionResetCommitSeq. The master takes the monotonic in-memory last known
+                // journal id under the table write lock (avoiding BDBJE IO and getMaxJournalId() fallbacks): it is
+                // not smaller than the journal id of any earlier binlog of the table, and any binlog written after
+                // the reset gets a larger one. The replay takes the last journal replayed, which is not smaller
+                // than the master's: binlogs written between the table unlock and the job journal are taken as
+                // written before it (never deleted by mistake; recycled with a later UPSERT binlog).
+                long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getLastKnownJournalId();
                 for (Map.Entry<Long, Long> entry : map.entrySet()) {
                     long partId = entry.getKey();
                     Partition part = olapTbl.getPartition(partId);
@@ -4809,6 +4873,53 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 jobId, restoredVersionInfo.cellSet().size());
     }
 
+    /**
+     * Non-atomic restore cancelled in COMMIT or COMMITTING: some replicas of the overwritten non-incremental
+     * partitions may have already finished DirMoveTask and recorded {@code restore_epoch = jobId} on BE while
+     * others did not (COMMITTING is not logged, so followers observe COMMIT on replayCancel, and a failover
+     * during COMMITTING also resumes in COMMIT). Advance BOTH {@code versionResetCommitSeq} and
+     * {@code restoreEpoch = jobId} before returning the table to NORMAL so:
+     * 1. Pre-restore UPSERT binlogs (commitSeq <= vrcs) are skipped by BinlogGcer and never sent with the new
+     *    restoreEpoch to already-moved replicas.
+     * 2. Post-cancel writes (commitSeq > vrcs) carry restoreEpoch = jobId, so already-moved replicas do not
+     *    permanently skip subsequent normal GC (and unmoved replicas with lower epoch accept it too).
+     * 3. In-flight GC_BINLOG tasks built before the cancel still carry the older epoch and are rejected by
+     *    already-moved replicas.
+     */
+    @VisibleForTesting
+    void advanceRestoreBoundaryOnCancel(Database db, boolean isReplay) {
+        int updatedPartitions = 0;
+        for (long tblId : restoredVersionInfo.rowKeySet()) {
+            Table tbl = db.getTableNullable(tblId);
+            if (!(tbl instanceof OlapTable) || !tbl.writeLockIfExist()) {
+                continue;
+            }
+            try {
+                OlapTable olapTbl = (OlapTable) tbl;
+                long versionResetCommitSeq = isReplay ? env.getReplayedJournalId() : env.getLastKnownJournalId();
+                for (long partId : restoredVersionInfo.row(tblId).keySet()) {
+                    if (isIncrementalPartition(tblId, partId)) {
+                        continue;
+                    }
+                    Partition part = olapTbl.getPartition(partId);
+                    if (part == null) {
+                        continue;
+                    }
+                    part.setVersionResetCommitSeq(versionResetCommitSeq);
+                    part.setRestoreEpoch(jobId);
+                    updatedPartitions++;
+                }
+            } finally {
+                tbl.writeUnlock();
+            }
+        }
+        if (updatedPartitions > 0) {
+            LOG.info("restore job {} cancelled in state {}, advanced versionResetCommitSeq and restoreEpoch ({}) "
+                    + "for {} overwritten partitions (isReplay={})",
+                    jobId, state, jobId, updatedPartitions, isReplay);
+        }
+    }
+
     // A DOWNLOAD journal that logDownloadJournal() has skipped has not been logged: nothing has been downloaded, and
     // the followers have the job in an earlier state.
     private boolean isAfterDownloadLogged() {
@@ -4907,6 +5018,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             Database db = env.getInternalCatalog().getDbNullable(dbId);
             if (db != null) {
                 taintOverwrittenPartitions(db);
+                if (!isAtomicRestore && (state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING)) {
+                    advanceRestoreBoundaryOnCancel(db, isReplay);
+                }
             }
         }
 

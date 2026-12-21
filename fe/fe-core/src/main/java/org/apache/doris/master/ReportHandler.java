@@ -18,6 +18,9 @@
 package org.apache.doris.master;
 
 
+import org.apache.doris.backup.AbstractJob;
+import org.apache.doris.backup.BackupHandler;
+import org.apache.doris.backup.RestoreJob;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
@@ -29,7 +32,9 @@ import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexState;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.Partition.PartitionState;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
@@ -93,6 +98,7 @@ import org.apache.doris.thrift.TTabletInfo;
 import org.apache.doris.thrift.TTabletMetaInfo;
 import org.apache.doris.thrift.TTaskType;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.LinkedListMultimap;
@@ -614,6 +620,8 @@ public class ReportHandler extends Daemon {
 
         List<CooldownConf> cooldownConfToPush = new LinkedList<>();
         List<CooldownConf> cooldownConfToUpdate = new LinkedList<>();
+        // dbId -> (tableId -> (partitionId -> max non-zero BE restore_epoch))
+        Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs = Maps.newHashMap();
 
         // 1. do the diff. find out (intersection) / (be - meta) / (meta - be)
         Env.getCurrentInvertedIndex().tabletReport(backendId, backendTablets, backendPartitionsVersion,
@@ -628,7 +636,8 @@ public class ReportHandler extends Daemon {
                 tabletRecoveryMap,
                 tabletToUpdate,
                 cooldownConfToPush,
-                cooldownConfToUpdate);
+                cooldownConfToUpdate,
+                partitionRestoreEpochs);
 
         // 2. sync
         if (!tabletSyncMap.isEmpty()) {
@@ -681,6 +690,9 @@ public class ReportHandler extends Daemon {
         if (!partitionVersionSyncMap.isEmpty()) {
             handleUpdatePartitionVersion(partitionVersionSyncMap, backendId);
         }
+        if (!partitionRestoreEpochs.isEmpty()) {
+            calibratePartitionRestoreEpochs(backendId, partitionRestoreEpochs);
+        }
 
         final SystemInfoService currentSystemInfo = Env.getCurrentSystemInfo();
         Backend reportBackend = currentSystemInfo.getBackend(backendId);
@@ -691,6 +703,104 @@ public class ReportHandler extends Daemon {
 
         long end = System.currentTimeMillis();
         LOG.info("finished to handle tablet report from backend[{}] cost: {} ms", backendId, (end - start));
+    }
+
+    /**
+     * Calibrates {@link Partition#getRestoreEpoch()} from non-zero {@code restore_epoch} values reported by BE.
+     * If FE was downgraded to an older version that wrote an image without {@code Partition.rse} and then upgraded
+     * back, BE tablets still carry the pre-downgrade {@code restore_epoch} while FE loads {@code rse == null};
+     * calibrating here prevents BE from permanently skipping subsequent normal binlog GC.
+     *
+     * Strictly refuses calibration while a {@link RestoreJob} is active on the db or the table/partition is not
+     * NORMAL, so an in-progress COMMITTING restore never advances {@code Partition.restoreEpoch} before its
+     * {@code versionResetCommitSeq} is recorded.
+     */
+    @VisibleForTesting
+    static void calibratePartitionRestoreEpochs(long backendId,
+            Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs) {
+        BackupHandler backupHandler = Env.getCurrentEnv().getBackupHandler();
+        for (Map.Entry<Long, Map<Long, Map<Long, Long>>> dbEntry : partitionRestoreEpochs.entrySet()) {
+            long dbId = dbEntry.getKey();
+            Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
+            if (db == null) {
+                continue;
+            }
+            if (hasActiveRestoreJob(backupHandler, dbId)) {
+                continue;
+            }
+            for (Map.Entry<Long, Map<Long, Long>> tblEntry : dbEntry.getValue().entrySet()) {
+                Table tbl = db.getTableNullable(tblEntry.getKey());
+                if (!(tbl instanceof OlapTable)) {
+                    continue;
+                }
+                OlapTable olapTable = (OlapTable) tbl;
+                Map<Long, Long> partEpochs = tblEntry.getValue();
+                // Fast path under read lock: in steady state FE already matches BE, avoiding write lock contention.
+                if (!needsRestoreEpochCalibration(olapTable, partEpochs)) {
+                    continue;
+                }
+                if (!olapTable.writeLockIfExist()) {
+                    continue;
+                }
+                try {
+                    if (hasActiveRestoreJob(backupHandler, dbId)
+                            || olapTable.getState() != OlapTableState.NORMAL) {
+                        continue;
+                    }
+                    for (Map.Entry<Long, Long> partEntry : partEpochs.entrySet()) {
+                        long partitionId = partEntry.getKey();
+                        long beEpoch = partEntry.getValue();
+                        Partition partition = olapTable.getPartition(partitionId);
+                        if (partition == null || partition.getState() != PartitionState.NORMAL) {
+                            continue;
+                        }
+                        Long feEpoch = partition.getRestoreEpoch();
+                        long current = feEpoch == null ? 0L : feEpoch;
+                        if (beEpoch > current) {
+                            partition.setRestoreEpoch(beEpoch);
+                            LOG.info("calibrated partition restoreEpoch from BE tablet report. dbId: {}, table: {}, "
+                                    + "partitionId: {}, oldEpoch: {}, newEpoch: {}, backendId: {}",
+                                    dbId, olapTable.getName(), partitionId, current, beEpoch, backendId);
+                        }
+                    }
+                } finally {
+                    olapTable.writeUnlock();
+                }
+            }
+        }
+    }
+
+    private static boolean hasActiveRestoreJob(BackupHandler backupHandler, long dbId) {
+        if (backupHandler == null) {
+            return false;
+        }
+        AbstractJob job = backupHandler.getJob(dbId);
+        return job instanceof RestoreJob && !job.isDone();
+    }
+
+    private static boolean needsRestoreEpochCalibration(OlapTable olapTable, Map<Long, Long> partEpochs) {
+        if (!olapTable.readLockIfExist()) {
+            return false;
+        }
+        try {
+            if (olapTable.getState() != OlapTableState.NORMAL) {
+                return false;
+            }
+            for (Map.Entry<Long, Long> partEntry : partEpochs.entrySet()) {
+                Partition partition = olapTable.getPartition(partEntry.getKey());
+                if (partition == null || partition.getState() != PartitionState.NORMAL) {
+                    continue;
+                }
+                Long feEpoch = partition.getRestoreEpoch();
+                long current = feEpoch == null ? 0L : feEpoch;
+                if (partEntry.getValue() > current) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            olapTable.readUnlock();
+        }
     }
 
     private static void debugBlock() {

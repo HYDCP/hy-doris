@@ -1692,6 +1692,9 @@ void Tablet::build_tablet_report_info(TTabletInfo* tablet_info,
     tablet_info->__set_local_segment_size(_tablet_meta->tablet_local_segment_size());
     tablet_info->__set_remote_index_size(_tablet_meta->tablet_remote_index_size());
     tablet_info->__set_remote_segment_size(_tablet_meta->tablet_remote_segment_size());
+    if (_tablet_meta->restore_epoch() > 0) {
+        tablet_info->__set_restore_epoch(_tablet_meta->restore_epoch());
+    }
 }
 
 void Tablet::report_error(const Status& st) {
@@ -2622,20 +2625,25 @@ void Tablet::gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch) {
     const auto& tablet_uid = this->tablet_uid();
     const auto tablet_id = this->tablet_id();
 
+    int64_t current_restore_epoch = 0;
+    int64_t max_version = 0;
+    {
+        std::shared_lock rdlock(_meta_lock);
+        current_restore_epoch = _tablet_meta->restore_epoch();
+        max_version = max_version_unlocked();
+    }
+
     // A non-atomic overwrite restore records its job id as the tablet's restore_epoch when it
     // reloads the tablet. Any in-flight GC_BINLOG task built by FE before that restore carries an
     // older restore_epoch and must be skipped, even if post-restore writes have reached the same
     // or a higher version. Tasks from an older FE do not set restore_epoch (nullopt) and fall back
     // to the max_version check below.
-    if (restore_epoch.has_value()) {
-        const int64_t current_restore_epoch = this->tablet_meta()->restore_epoch();
-        if (current_restore_epoch > *restore_epoch) {
-            LOG(INFO) << fmt::format(
-                    "skip gc binlog, tablet {} restore epoch {} is newer than task restore epoch "
-                    "{} (version {})",
-                    tablet_id, current_restore_epoch, *restore_epoch, version);
-            return;
-        }
+    if (restore_epoch.has_value() && current_restore_epoch > *restore_epoch) {
+        LOG(INFO) << fmt::format(
+                "skip gc binlog, tablet {} restore epoch {} is newer than task restore epoch "
+                "{} (version {})",
+                tablet_id, current_restore_epoch, *restore_epoch, version);
+        return;
     }
 
     // FE tells a version not larger than the visible version of the partition, so a version larger
@@ -2643,7 +2651,6 @@ void Tablet::gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch) {
     // (e.g., an older FE before restore_epoch, or ADMIN SET PARTITION VERSION), or from a replica
     // that misses the latest versions. Skip it in both cases: the binlogs are recycled when a later
     // UPSERT binlog of the partition is recycled.
-    const int64_t max_version = this->max_version().second;
     if (version > max_version) {
         LOG(INFO) << fmt::format(
                 "skip gc binlog, version {} is larger than the max version {} of tablet {}",

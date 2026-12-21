@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/MasterService_types.h>
 #include <gtest/gtest.h>
 
 #include "olap/rowset/beta_rowset_writer.h"
@@ -385,6 +386,31 @@ TEST_F(IndexGcBinglogsTest, tablet_meta_restore_epoch_pb_roundtrip) {
 
     copied.set_restore_epoch(6000);
     EXPECT_NE(restored, copied);
+}
+
+TEST_F(IndexGcBinglogsTest, tablet_report_info_reports_nonzero_restore_epoch) {
+    _tablet_schema.reset(new TabletSchema);
+    _tablet_schema->init_from_pb(_schema_pb);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_tablet_uid(TabletUid(70, 70));
+    tablet_meta.get()->_tablet_id = 700;
+    _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
+    EXPECT_TRUE(_tablet->init().ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+
+    TTabletInfo info_zero;
+    _tablet->build_tablet_report_info(&info_zero, false, false);
+    EXPECT_FALSE(info_zero.__isset.restore_epoch);
+
+    {
+        std::lock_guard<std::shared_mutex> wrlock(_tablet->get_header_lock());
+        _tablet->tablet_meta()->set_restore_epoch(5000);
+    }
+    TTabletInfo info_set;
+    _tablet->build_tablet_report_info(&info_set, false, false);
+    EXPECT_TRUE(info_set.__isset.restore_epoch);
+    EXPECT_EQ(5000, info_set.restore_epoch);
 }
 
 } // namespace doris

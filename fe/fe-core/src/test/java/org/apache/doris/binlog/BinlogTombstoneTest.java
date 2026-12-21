@@ -18,6 +18,7 @@
 package org.apache.doris.binlog;
 
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -117,6 +118,21 @@ public class BinlogTombstoneTest {
         Assert.assertEquals(commitSeq, replayedTombstone.getCommitSeq());
         Assert.assertEquals(ImmutableMap.of(tableId, commitSeq), replayedTombstone.getTableCommitSeqMap());
         Assert.assertEquals(untouched.toJson(), replayedTombstone.toJson());
+    }
+
+    @Test
+    public void testGsonDeserializedTombstoneSafeOnTransientMap() {
+        BinlogTombstone original = new BinlogTombstone(tableId, commitSeq);
+        original.addTableRecord(tableId, BinlogTestUtils.newTableRecord(partitionA, 6),
+                BinlogTestUtils.partitionCommitSeqs(partitionA, 30003));
+        String json = original.toJson();
+
+        BinlogTombstone deserialized = GsonUtils.GSON.fromJson(json, BinlogTombstone.class);
+        Assert.assertNotNull(deserialized.getPartitionCommitSeqMap());
+        Assert.assertTrue(deserialized.getPartitionCommitSeqMap().isEmpty());
+        deserialized.clearTableVersionMap();
+        Assert.assertTrue(deserialized.getTableVersionMap().isEmpty());
+        Assert.assertTrue(deserialized.getPartitionCommitSeqMap().isEmpty());
     }
 
     private static byte[] write(BinlogGcInfo info) throws IOException {

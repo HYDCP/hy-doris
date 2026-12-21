@@ -89,7 +89,7 @@ public class DBBinlog {
     // Partition#versionResetCommitSeq (vrcs) existed. UPSERT binlogs with commitSeq <= this value are
     // recycled from FE memory as usual, but are not sent to BE to avoid deleting retained post-reset
     // binlogs. -1 means all binlogs in this db are covered by vrcs.
-    private long untrackedGcCommitSeq = -1L;
+    private volatile long untrackedGcCommitSeq = -1L;
 
     public DBBinlog(BinlogConfigCache binlogConfigCache, TBinlog binlog) {
         lock = new ReentrantReadWriteLock();

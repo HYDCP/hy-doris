@@ -28,6 +28,7 @@ import org.apache.doris.binlog.BinlogGcer;
 import org.apache.doris.binlog.BinlogTestUtils;
 import org.apache.doris.binlog.BinlogTombstone;
 import org.apache.doris.binlog.TableBinlog;
+import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
@@ -52,6 +53,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.task.BinlogGcTask;
 import org.apache.doris.task.DirMoveTask;
@@ -399,7 +401,7 @@ public class RestoreLineageTest {
                 .getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
         Assertions.assertNull(p1().getVersionResetCommitSeq());
         Assertions.assertNull(p1().getRestoreEpoch());
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(777L);
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(777L);
 
         Status st = job.allTabletCommitted(false /* not replay */);
         Assertions.assertTrue(st.ok(), st.toString());
@@ -411,6 +413,7 @@ public class RestoreLineageTest {
         Assertions.assertNull(untouched.getVersionResetCommitSeq());
         Assertions.assertNull(untouched.getRestoreEpoch());
         Mockito.verify(env, Mockito.never()).getReplayedJournalId();
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
 
         // The follower replays the FINISHED job written above, with the journal it replayed last. The edit log
         // is not read.
@@ -472,7 +475,7 @@ public class RestoreLineageTest {
         p1().updateVisibleVersion(5L);
         p1().setVersionResetCommitSeq(null);
         p1().setRestoreEpoch(null);
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(900L);
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(900L);
 
         Status st = job.allTabletCommitted(false /* not replay */);
         Assertions.assertTrue(st.ok(), st.toString());
@@ -481,6 +484,7 @@ public class RestoreLineageTest {
         Assertions.assertNull(p1().getRestoreEpoch());
         Assertions.assertEquals(Long.valueOf(900L), p2().getVersionResetCommitSeq());
         Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
 
         // Verify old binlog v5 (commitSeq 100) of p1 is still sent to BE when it expires with no new writes.
         TBinlog oldUpsert = BinlogTestUtils.newUpsertBinlog(db.getId(), tbl2.getId(), 100L, 100L, p1().getId(), 5L);
@@ -539,6 +543,211 @@ public class RestoreLineageTest {
         DirMoveTask plainTask = new DirMoveTask(null, 1L, 12L, 5000L, db.getId(), tbl2.getId(),
                 p1().getId(), 1L, 100L, "/path", 123, true);
         Assertions.assertFalse(plainTask.toThrift().isSetRestoreEpoch());
+    }
+
+    @Test
+    public void testCancelInCommittingAdvancesBoundaryAndRestoreEpochAndReplayMatches() throws Exception {
+        // p1 is incrementally appended (no restore_epoch sent on MOVE), p2 is non-atomic overwritten
+        // (MOVE carries restore_epoch = jobId). When cancelled in COMMITTING, p2 must advance BOTH vrcs
+        // and restoreEpoch = jobId so:
+        // 1. Pre-restore UPSERTs (commitSeq <= vrcs) are skipped by BinlogGcer (never sent with new epoch).
+        // 2. Post-cancel UPSERTs (commitSeq > vrcs) carry restoreEpoch = jobId so already-moved replicas
+        //    do not permanently skip GC.
+        // 3. p1 (incremental) is untouched.
+        RestoreReuseResult reuseResult = new RestoreReuseResult();
+        RestoreReuseResult.Decision incDecision = new RestoreReuseResult.Decision();
+        incDecision.tableId = tbl2.getId();
+        incDecision.partitionId = p1().getId();
+        incDecision.tableName = tbl2.getName();
+        incDecision.partitionName = p1().getName();
+        incDecision.version = 5L;
+        incDecision.targetVersion = 8L;
+        incDecision.incremental = true;
+        incDecision.atomic = false;
+        incDecision.reason = RestoreReuseResult.INCREMENTAL_VERIFIED;
+        reuseResult.addDecision(incDecision);
+        Deencapsulation.setField(job, "reuseResult", reuseResult);
+
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p1().getId(), 8L);
+        restoredVersionInfo.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+
+        p1().setVersionResetCommitSeq(null);
+        p1().setRestoreEpoch(null);
+        p2().setVersionResetCommitSeq(100L);
+        p2().setRestoreEpoch(50L);
+        p2().updateVisibleVersion(25L);
+
+        // Master cancels in COMMITTING.
+        Deencapsulation.setField(job, "state", RestoreJobState.COMMITTING);
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(900L);
+        Status cancelSt = job.cancel();
+        Assertions.assertTrue(cancelSt.ok(), cancelSt.toString());
+        Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+        Assertions.assertNull(p1().getVersionResetCommitSeq());
+        Assertions.assertNull(p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(900L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+
+        // Verify BinlogGcer skips pre-restore UPSERT (commitSeq=800 <= 900) and sends post-cancel UPSERT
+        // (commitSeq=950 > 900) with restore_epoch = jobId.
+        TBinlog preUpsert = BinlogTestUtils.newUpsertBinlog(db.getId(), tbl2.getId(), 800L, 800L, p2().getId(), 10L);
+        TBinlog postUpsert = BinlogTestUtils.newUpsertBinlog(db.getId(), tbl2.getId(), 950L, 950L, p2().getId(), 25L);
+        TableBinlog tb = new TableBinlog(
+                BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap()), preUpsert, db.getId(), tbl2.getId());
+        tb.addBinlog(new TBinlog(preUpsert));
+        tb.addBinlog(new TBinlog(postUpsert));
+
+        // Round 1: expire pre-restore UPSERT -> skipped by vrcs=900.
+        BinlogTombstone preTombstone = tb.commitSeqGc(800L);
+        Map<Long, BinlogGcTask> preTasks = Maps.newHashMap();
+        Deencapsulation.invoke(new BinlogGcer(), "sendTableGcInfoToBe",
+                preTasks, tbl2, preTombstone.getTableVersionMap().get(tbl2.getId()),
+                preTombstone.getPartitionCommitSeqMap());
+        Assertions.assertTrue(preTasks.isEmpty());
+
+        // Round 2: expire post-cancel UPSERT -> sent with restore_epoch = jobId.
+        BinlogTombstone postTombstone = tb.commitSeqGc(950L);
+        Map<Long, BinlogGcTask> postTasks = Maps.newHashMap();
+        Deencapsulation.invoke(new BinlogGcer(), "sendTableGcInfoToBe",
+                postTasks, tbl2, postTombstone.getTableVersionMap().get(tbl2.getId()),
+                postTombstone.getPartitionCommitSeqMap());
+        Assertions.assertFalse(postTasks.isEmpty());
+        for (BinlogGcTask task : postTasks.values()) {
+            for (TTabletGcBinlogInfo info : task.toThrift().getTabletGcBinlogInfos()) {
+                Assertions.assertEquals(25L, info.getVersion());
+                Assertions.assertEquals(job.getJobId(), info.getRestoreEpoch());
+            }
+        }
+
+        // Follower replayCancel from COMMIT state (since COMMITTING is not logged).
+        RestoreJob followerJob = newJob(jobInfo, null, false);
+        Deencapsulation.setField(followerJob, "jobId", job.getJobId());
+        Deencapsulation.setField(followerJob, "state", RestoreJobState.COMMIT);
+        Deencapsulation.setField(followerJob, "reuseResult", reuseResult);
+        com.google.common.collect.Table<Long, Long, Long> followerRvi =
+                Deencapsulation.getField(followerJob, "restoredVersionInfo");
+        followerRvi.put(tbl2.getId(), p1().getId(), 8L);
+        followerRvi.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+
+        p1().setVersionResetCommitSeq(null);
+        p1().setRestoreEpoch(null);
+        p2().setVersionResetCommitSeq(100L);
+        p2().setRestoreEpoch(50L);
+        Mockito.when(env.getReplayedJournalId()).thenReturn(920L);
+        followerJob.replayCancel();
+        Assertions.assertNull(p1().getVersionResetCommitSeq());
+        Assertions.assertNull(p1().getRestoreEpoch());
+        Assertions.assertEquals(Long.valueOf(920L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+    }
+
+    @Test
+    public void testAllTabletCommittedFailureCancelsAndAdvancesBoundary() throws Exception {
+        // When allTabletCommitted(false) fails (e.g. a kept partition was written), run() cancels the job
+        // while state is COMMITTING and advances both vrcs and restoreEpoch for overwritten partitions.
+        RestoreReuseResult reuseResult = new RestoreReuseResult();
+        RestoreReuseResult.Decision keptDecision = new RestoreReuseResult.Decision();
+        keptDecision.tableId = tbl2.getId();
+        keptDecision.partitionId = p1().getId();
+        keptDecision.tableName = tbl2.getName();
+        keptDecision.partitionName = p1().getName();
+        keptDecision.version = 5L;
+        keptDecision.kept = true;
+        keptDecision.atomic = false;
+        keptDecision.reason = RestoreReuseResult.KEPT_DIGEST_VERIFIED;
+        reuseResult.addDecision(keptDecision);
+        Deencapsulation.setField(job, "reuseResult", reuseResult);
+
+        // Simulate p1 changed version during COMMITTING so checkKeptPartitions fails inside allTabletCommitted.
+        p1().updateVisibleVersion(99L);
+        p2().setVersionResetCommitSeq(null);
+        p2().setRestoreEpoch(null);
+
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+        Deencapsulation.setField(job, "state", RestoreJobState.COMMITTING);
+        Deencapsulation.setField(job, "repo", Mockito.mock(Repository.class));
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(1100L);
+
+        job.run();
+        Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+        Assertions.assertEquals(Long.valueOf(1100L), p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(job.getJobId()), p2().getRestoreEpoch());
+    }
+
+    @Test
+    public void testCancelBeforeCommitDoesNotModifyBoundaryOrRestoreEpoch() {
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+
+        for (RestoreJobState earlyState : new RestoreJobState[] {
+                RestoreJobState.PENDING, RestoreJobState.SNAPSHOTING,
+                RestoreJobState.DOWNLOAD, RestoreJobState.DOWNLOADING}) {
+            RestoreJob earlyJob = newJob(jobInfo, null, false);
+            com.google.common.collect.Table<Long, Long, Long> rvi =
+                    Deencapsulation.getField(earlyJob, "restoredVersionInfo");
+            rvi.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            Deencapsulation.setField(earlyJob, "state", earlyState);
+
+            p1().setVersionResetCommitSeq(100L);
+            p1().setRestoreEpoch(50L);
+
+            Status st = earlyJob.cancel();
+            Assertions.assertTrue(st.ok(), st.toString());
+            Assertions.assertEquals(Long.valueOf(100L), p1().getVersionResetCommitSeq(), earlyState.name());
+            Assertions.assertEquals(Long.valueOf(50L), p1().getRestoreEpoch(), earlyState.name());
+        }
+    }
+
+    @Test
+    public void testMixedVersionBeCapabilityBlocksNonAtomicBinlogOverwriteCommit() {
+        boolean oldBinlog = Config.enable_feature_binlog;
+        boolean oldRequireCap = Config.restore_reuse_require_capability;
+        BinlogConfig oldTblBinlog = tbl2.getBinlogConfig();
+        try {
+            Config.enable_feature_binlog = true;
+            Config.restore_reuse_require_capability = true;
+
+            long beId = 9001L;
+            Backend be = new Backend(beId, "127.0.0.1", 9050);
+            be.setAlive(true);
+            be.setRestoreReuseCapability(3); // older BE without restore_epoch support
+            SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+            Mockito.when(systemInfo.getBackend(beId)).thenReturn(be);
+            mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+
+            com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                    Deencapsulation.getField(job, "restoredVersionInfo");
+            restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> snapInfos =
+                    Deencapsulation.getField(job, "snapshotInfos");
+            snapInfos.put(10001L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
+                    1L, 10001L, beId, 123, "/path", Lists.newArrayList()));
+
+            // 1. Binlog disabled on both db and table -> allowed even on older BE.
+            tbl2.setBinlogConfig(new BinlogConfig(false, 86400L, Long.MAX_VALUE, Long.MAX_VALUE));
+            Assertions.assertTrue(job.checkBinlogGcRestoreEpochCapability().ok());
+
+            // 2. Table binlog enabled + older BE (cap 3 < 4) -> blocked before moving any tablet.
+            tbl2.setBinlogConfig(new BinlogConfig(true, 86400L, Long.MAX_VALUE, Long.MAX_VALUE));
+            Deencapsulation.setField(job, "state", RestoreJobState.COMMIT);
+            job.commit();
+            Assertions.assertFalse(job.getStatus().ok());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains("restore_epoch"));
+            Assertions.assertEquals(RestoreJobState.COMMIT, job.getState());
+
+            // 3. Upgrade BE to capability 4 -> allowed.
+            be.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
+            Assertions.assertTrue(job.checkBinlogGcRestoreEpochCapability().ok());
+        } finally {
+            tbl2.setBinlogConfig(oldTblBinlog);
+            Config.enable_feature_binlog = oldBinlog;
+            Config.restore_reuse_require_capability = oldRequireCap;
+        }
     }
 
     @Test

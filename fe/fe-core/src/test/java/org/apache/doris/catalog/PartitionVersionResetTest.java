@@ -19,9 +19,15 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.journal.Journal;
+import org.apache.doris.journal.JournalBatch;
+import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.journal.local.LocalJournal;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.SetPartitionVersionOperationLog;
 import org.apache.doris.persist.gson.GsonUtils;
 
@@ -32,6 +38,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -127,29 +137,35 @@ public class PartitionVersionResetTest {
     @Test
     public void testSetPartitionVersionSetsBoundaryOnMaster() throws Exception {
         Assertions.assertNull(partition.getVersionResetCommitSeq());
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(5000L);
+        Mockito.when(editLog.logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class)))
+                .thenReturn(5000L);
 
         setPartitionVersion(5, false);
 
         Assertions.assertEquals(Long.valueOf(5000L), partition.getVersionResetCommitSeq());
         Mockito.verify(editLog).logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class));
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
     }
 
     // The next reset replaces the boundary, it is after the earlier one. A version that is not lower is a reset
     // too: the binlogs before it carry the versions of the data it replaces, which may not be the versions it has now.
     @Test
     public void testSetPartitionVersionMovesBoundary() throws Exception {
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(5000L);
+        Mockito.when(editLog.logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class)))
+                .thenReturn(5000L);
         setPartitionVersion(5, false);
         Assertions.assertEquals(Long.valueOf(5000L), partition.getVersionResetCommitSeq());
 
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(6000L);
+        Mockito.when(editLog.logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class)))
+                .thenReturn(6000L);
         setPartitionVersion(3, false);
         Assertions.assertEquals(Long.valueOf(6000L), partition.getVersionResetCommitSeq());
 
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(7000L);
+        Mockito.when(editLog.logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class)))
+                .thenReturn(7000L);
         setPartitionVersion(10, false);
         Assertions.assertEquals(Long.valueOf(7000L), partition.getVersionResetCommitSeq());
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
     }
 
     private Partition addPartition(long id) {
@@ -162,32 +178,140 @@ public class PartitionVersionResetTest {
     @Test
     public void testSetPartitionVersionKeepsOtherPartitions() throws Exception {
         Partition other = addPartition(80001L);
-        Mockito.when(editLog.getMaxJournalId()).thenReturn(5000L);
+        Mockito.when(editLog.logSetPartitionVersion(Mockito.any(SetPartitionVersionOperationLog.class)))
+                .thenReturn(5000L);
 
         setPartitionVersion(5, false);
 
         Assertions.assertEquals(Long.valueOf(5000L), partition.getVersionResetCommitSeq());
         Assertions.assertNull(other.getVersionResetCommitSeq());
+        Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
     }
 
-    // The replay takes the journal replayed last: the journal of this reset is being replayed, and the binlogs written
-    // before it have their journals before it. The edit log is not touched.
+    // The replay via EditLog.loadJournal passes the exact logId of OP_SET_PARTITION_VERSION so master and follower
+    // record the identical boundary. The 1-arg replay overload falls back to replayedJournalId. Neither reads
+    // EditLog.getMaxJournalId().
     @Test
     public void testReplaySetPartitionVersionSetsBoundary() throws Exception {
         AtomicLong replayedJournalId = Deencapsulation.getField(env, "replayedJournalId");
         replayedJournalId.set(4999L);
 
-        env.replaySetPartitionVersion(new SetPartitionVersionOperationLog(
-                db.getFullName(), table.getName(), partition.getId(), 5));
+        SetPartitionVersionOperationLog log = new SetPartitionVersionOperationLog(
+                db.getFullName(), table.getName(), partition.getId(), 5);
+        JournalEntity entity = new JournalEntity();
+        entity.setOpCode(OperationType.OP_SET_PARTITION_VERSION);
+        entity.setData(log);
+        EditLog.loadJournal(env, 5000L, entity);
 
         Assertions.assertEquals(5, partition.getVisibleVersion());
-        Assertions.assertEquals(Long.valueOf(4999L), partition.getVersionResetCommitSeq());
+        Assertions.assertEquals(Long.valueOf(5000L), partition.getVersionResetCommitSeq());
 
         replayedJournalId.set(5999L);
-        setPartitionVersion(3, true);
+        env.replaySetPartitionVersion(new SetPartitionVersionOperationLog(
+                db.getFullName(), table.getName(), partition.getId(), 3));
         Assertions.assertEquals(Long.valueOf(5999L), partition.getVersionResetCommitSeq());
+
+        replayedJournalId.set(6999L);
+        setPartitionVersion(2, true);
+        Assertions.assertEquals(Long.valueOf(6999L), partition.getVersionResetCommitSeq());
         Mockito.verify(editLog, Mockito.never()).getMaxJournalId();
         Mockito.verify(editLog, Mockito.never()).logSetPartitionVersion(Mockito.any());
+    }
+
+    // Verify EditLog tracks lastWrittenJournalId and ADMIN SET PARTITION VERSION gets the exact logId
+    // even when Journal.getMaxJournalId() returns -1 (BDBJE error), a lagged dbNumberName - 1 (50k behind),
+    // or 0 (LocalJournal).
+    @Test
+    public void testSetPartitionVersionAndLastKnownJournalIdIgnoreGetMaxJournalId() throws Exception {
+        boolean oldBatch = Config.enable_batch_editlog;
+        try {
+            Config.enable_batch_editlog = false;
+
+            // Case 1: Journal whose getMaxJournalId() returns -1 or lags 50,000 behind real logId.
+            AtomicLong nextId = new AtomicLong(100001L);
+            AtomicLong reportedMax = new AtomicLong(-1L);
+            Journal laggingJournal = Mockito.mock(Journal.class);
+            Mockito.when(laggingJournal.write(Mockito.anyShort(), Mockito.any(Writable.class)))
+                    .thenAnswer(inv -> nextId.getAndIncrement());
+            Mockito.when(laggingJournal.write(Mockito.any(JournalBatch.class)))
+                    .thenAnswer(inv -> {
+                        JournalBatch b = inv.getArgument(0);
+                        return nextId.getAndAdd(b.getJournalEntities().size());
+                    });
+            Mockito.when(laggingJournal.getMaxJournalId()).thenAnswer(inv -> reportedMax.get());
+
+            EditLog realEditLog = new EditLog("test-node");
+            Deencapsulation.setField(realEditLog, "journal", laggingJournal);
+            Deencapsulation.setField(realEditLog, "numTransactions", new AtomicLong(0L));
+            Deencapsulation.setField(realEditLog, "totalTimeTransactions", new AtomicLong(0L));
+            env.setEditLog(realEditLog);
+            AtomicLong replayedJournalId = Deencapsulation.getField(env, "replayedJournalId");
+            replayedJournalId.set(100000L);
+
+            // Before any write after failover, getLastKnownJournalId() reflects replayedJournalId.
+            Assertions.assertEquals(100000L, env.getLastKnownJournalId());
+
+            // Simulate a pre-reset journal write (logId 100001), while getMaxJournalId() returns -1.
+            realEditLog.logSaveTransactionId(1L);
+            Assertions.assertEquals(100001L, realEditLog.getLastWrittenJournalId());
+            Assertions.assertEquals(100001L, env.getLastKnownJournalId());
+
+            // Simulate BDBJE dbNumberName - 1 lag (50,000 behind).
+            reportedMax.set(50000L);
+            setPartitionVersion(5, false);
+            Assertions.assertEquals(Long.valueOf(100002L), partition.getVersionResetCommitSeq());
+            Assertions.assertEquals(100002L, env.getLastKnownJournalId());
+            Mockito.verify(laggingJournal, Mockito.never()).getMaxJournalId();
+
+            // Also verify batch editlog queue flush updates lastWrittenJournalId before waking callers.
+            Config.enable_batch_editlog = true;
+            BlockingQueue<Object> queue = new LinkedBlockingQueue<>();
+            Deencapsulation.setField(realEditLog, "logEditQueue", queue);
+            Thread flusher = new Thread(() -> {
+                while (realEditLog.getLastWrittenJournalId() < 100003L) {
+                    Deencapsulation.invoke(realEditLog, "flushEditLog");
+                }
+            });
+            flusher.start();
+            setPartitionVersion(6, false);
+            flusher.join(5000L);
+            Assertions.assertFalse(flusher.isAlive());
+            Assertions.assertEquals(Long.valueOf(100003L), partition.getVersionResetCommitSeq());
+            Assertions.assertEquals(100003L, realEditLog.getLastWrittenJournalId());
+            Assertions.assertEquals(100003L, env.getLastKnownJournalId());
+            Mockito.verify(laggingJournal, Mockito.never()).getMaxJournalId();
+            Config.enable_batch_editlog = false;
+
+            // Case 2: LocalJournal (whose getMaxJournalId() always returns 0).
+            Path tempDir = Files.createTempDirectory("doris-local-journal-vrcs-test");
+            try {
+                LocalJournal localJournal = new LocalJournal(tempDir.toString());
+                localJournal.open();
+                Assertions.assertEquals(0L, localJournal.getMaxJournalId());
+                EditLog localEditLog = new EditLog("test-local");
+                Deencapsulation.setField(localEditLog, "journal", localJournal);
+                Deencapsulation.setField(localEditLog, "numTransactions", new AtomicLong(0L));
+                Deencapsulation.setField(localEditLog, "totalTimeTransactions", new AtomicLong(0L));
+                env.setEditLog(localEditLog);
+                replayedJournalId.set(0L);
+
+                localEditLog.logSaveTransactionId(2L);
+                long preResetSeq = env.getLastKnownJournalId();
+                Assertions.assertTrue(preResetSeq > 0L);
+
+                setPartitionVersion(3, false);
+                Assertions.assertTrue(partition.getVersionResetCommitSeq() > preResetSeq);
+                Assertions.assertEquals(Long.valueOf(localEditLog.getLastWrittenJournalId()),
+                        partition.getVersionResetCommitSeq());
+                localJournal.close();
+            } finally {
+                Files.walk(tempDir)
+                        .sorted((a, b) -> b.compareTo(a))
+                        .forEach(p -> p.toFile().delete());
+            }
+        } finally {
+            Config.enable_batch_editlog = oldBatch;
+        }
     }
 
     // The partition that does not exist is not reset: there is nothing to set.

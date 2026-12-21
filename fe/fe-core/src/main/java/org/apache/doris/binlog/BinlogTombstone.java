@@ -50,6 +50,9 @@ public class BinlogTombstone {
     // SerializedName, so that the log of the gc keeps its format.
     private transient Map<Long, Long> partitionCommitSeqMap = Maps.newHashMap();
 
+    protected BinlogTombstone() {
+    }
+
     public BinlogTombstone(long dbId, boolean isDbTombstone) {
         this.dbBinlogTombstone = isDbTombstone;
         this.dbId = dbId;
@@ -112,13 +115,20 @@ public class BinlogTombstone {
     }
 
     public Map<Long, Long> getPartitionCommitSeqMap() {
+        if (partitionCommitSeqMap == null) {
+            partitionCommitSeqMap = Maps.newHashMap();
+        }
         return partitionCommitSeqMap;
     }
 
     // only call when log editlog
     public void clearTableVersionMap() {
-        tableVersionMap.clear();
-        partitionCommitSeqMap.clear();
+        if (tableVersionMap != null) {
+            tableVersionMap.clear();
+        }
+        if (partitionCommitSeqMap != null) {
+            partitionCommitSeqMap.clear();
+        }
     }
 
     public String toJson() {

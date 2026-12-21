@@ -306,14 +306,19 @@ public class TableBinlog {
             Preconditions.checkState(tableRecord != null,
                     "table is not in the upsert binlog. dbId: %s, tableId: %s, commitSeq: %s",
                     dbId, tableId, upsertRecord.getCommitSeq());
-            Map<Long, UpsertRecord.TableRecord.PartitionRecord> binlogPartitionRecords = Maps.newHashMap();
+            long commitSeq = binlog.getCommitSeq();
             for (UpsertRecord.TableRecord.PartitionRecord partitionRecord : tableRecord.getPartitionRecords()) {
-                binlogPartitionRecords.merge(partitionRecord.partitionId, partitionRecord,
-                        (recorded, current) -> current.version > recorded.version ? current : recorded);
-            }
-            partitionRecords.putAll(binlogPartitionRecords);
-            for (long partitionId : binlogPartitionRecords.keySet()) {
-                partitionCommitSeqs.put(partitionId, binlog.getCommitSeq());
+                long partitionId = partitionRecord.partitionId;
+                Long prevCommitSeq = partitionCommitSeqs.get(partitionId);
+                if (prevCommitSeq == null || commitSeq > prevCommitSeq) {
+                    partitionRecords.put(partitionId, partitionRecord);
+                    partitionCommitSeqs.put(partitionId, commitSeq);
+                } else if (commitSeq == prevCommitSeq) {
+                    UpsertRecord.TableRecord.PartitionRecord recorded = partitionRecords.get(partitionId);
+                    if (partitionRecord.version > recorded.version) {
+                        partitionRecords.put(partitionId, partitionRecord);
+                    }
+                }
             }
         }
         tombstone.addTableRecord(tableId, UpsertRecord.TableRecord.ofPartitionRecords(partitionRecords.values()),

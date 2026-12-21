@@ -55,9 +55,9 @@ namespace doris {
 namespace {
 // The version of the restore reuse protocol this BE understands: the local source snapshot and the load of a kept
 // partition by the snapshot task (1, TSnapshotRequest.restore_local_source and restore_kept_load), the RESTORE_DIGEST
-// task and the incremental download and append (3). The FE sends the latter only if all the nodes report 3. An old BE
-// reports none.
-constexpr int32_t kRestoreReuseCapability = 3;
+// task and the incremental download and append (3), and restore_epoch validation in binlog GC (4). An old BE reports
+// none or a lower version.
+constexpr int32_t kRestoreReuseCapability = 4;
 } // namespace
 
 HeartbeatServer::HeartbeatServer(ClusterInfo* cluster_info)
