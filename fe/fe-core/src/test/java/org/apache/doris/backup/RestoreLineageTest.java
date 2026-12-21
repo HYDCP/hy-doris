@@ -54,13 +54,18 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTask;
+import org.apache.doris.task.AgentTaskExecutor;
 import org.apache.doris.task.BinlogGcTask;
 import org.apache.doris.task.DirMoveTask;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TMoveDirReq;
 import org.apache.doris.thrift.TStorageMedium;
 import org.apache.doris.thrift.TTabletGcBinlogInfo;
+import org.apache.doris.thrift.TTaskType;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -743,6 +748,173 @@ public class RestoreLineageTest {
             // 3. Upgrade BE to capability 4 -> allowed.
             be.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
             Assertions.assertTrue(job.checkBinlogGcRestoreEpochCapability().ok());
+        } finally {
+            tbl2.setBinlogConfig(oldTblBinlog);
+            Config.enable_feature_binlog = oldBinlog;
+            Config.restore_reuse_require_capability = oldRequireCap;
+        }
+    }
+
+    @Test
+    public void testCommitDefersBeforeFirstHeartbeatAfterFailoverThenProceedsOrFails() {
+        boolean oldBinlog = Config.enable_feature_binlog;
+        boolean oldRequireCap = Config.restore_reuse_require_capability;
+        BinlogConfig oldTblBinlog = tbl2.getBinlogConfig();
+        try (MockedStatic<AgentTaskExecutor> mockedExecutor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            List<AgentTask> submittedTasks = Lists.newArrayList();
+            mockedExecutor.when(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class)))
+                    .thenAnswer(inv -> {
+                        AgentBatchTask batch = inv.getArgument(0);
+                        submittedTasks.addAll(batch.getAllTasks());
+                        return true;
+                    });
+            Config.enable_feature_binlog = true;
+            Config.restore_reuse_require_capability = true;
+            tbl2.setBinlogConfig(new BinlogConfig(true, 86400L, Long.MAX_VALUE, Long.MAX_VALUE));
+
+            long beId = 9002L;
+            Backend be = new Backend(beId, "127.0.0.1", 9050);
+            be.setAlive(true);
+            // Simulate FE failover/restart before the first heartbeat returns: capability=0, reported=false.
+            Assertions.assertFalse(be.hasReportedRestoreReuseCapability());
+            SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+            Mockito.when(systemInfo.getBackend(beId)).thenReturn(be);
+            mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+
+            p1().setVersionResetCommitSeq(null);
+            p1().setRestoreEpoch(null);
+
+            com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                    Deencapsulation.getField(job, "restoredVersionInfo");
+            restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> snapInfos =
+                    Deencapsulation.getField(job, "snapshotInfos");
+            snapInfos.put(10002L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
+                    1L, 10002L, beId, 123, "/path", Lists.newArrayList()));
+            Deencapsulation.setField(job, "state", RestoreJobState.COMMIT);
+            Deencapsulation.setField(job, "repo", Mockito.mock(Repository.class));
+
+            // 1. Before first heartbeat: run() defers in COMMIT without cancelling or advancing vrcs/restoreEpoch.
+            job.run();
+            Assertions.assertEquals(RestoreJobState.COMMIT, job.getState());
+            Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+            Assertions.assertNull(p1().getVersionResetCommitSeq());
+            Assertions.assertNull(p1().getRestoreEpoch());
+            Assertions.assertTrue(submittedTasks.isEmpty());
+
+            // 2. First heartbeat arrives reporting capability=4 -> next run() sends DirMoveTask and enters COMMITTING.
+            be.handleHbResponse(new BackendHbResponse(beId, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
+                    "new", "mix", 0, 0, false, -1, 0)
+                    .setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH), false);
+            Assertions.assertTrue(be.hasReportedRestoreReuseCapability());
+            job.run();
+            Assertions.assertEquals(RestoreJobState.COMMITTING, job.getState());
+            Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+            long moveTasksAfterCap4 = submittedTasks.stream()
+                    .filter(t -> t.getTaskType() == TTaskType.MOVE).count();
+            Assertions.assertEquals(1L, moveTasksAfterCap4);
+
+            // 3. Another job where first heartbeat reports capability=3 -> fails and cancels without moving tablets.
+            submittedTasks.clear();
+            RestoreJob oldBeJob = newJob(jobInfo, null, false);
+            com.google.common.collect.Table<Long, Long, Long> rvi2 =
+                    Deencapsulation.getField(oldBeJob, "restoredVersionInfo");
+            rvi2.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> snapInfos2 =
+                    Deencapsulation.getField(oldBeJob, "snapshotInfos");
+            snapInfos2.put(10002L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
+                    1L, 10002L, beId, 123, "/path", Lists.newArrayList()));
+            Deencapsulation.setField(oldBeJob, "state", RestoreJobState.COMMIT);
+            Deencapsulation.setField(oldBeJob, "repo", Mockito.mock(Repository.class));
+
+            be.handleHbResponse(new BackendHbResponse(beId, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
+                    "old", "mix", 0, 0, false, -1, 0).setRestoreReuseCapability(3), false);
+            oldBeJob.run();
+            Assertions.assertEquals(RestoreJobState.CANCELLED, oldBeJob.getState());
+            Assertions.assertFalse(oldBeJob.getStatus().ok());
+            Assertions.assertTrue(oldBeJob.getStatus().getErrMsg().contains("restore_epoch"));
+            Assertions.assertTrue(submittedTasks.stream().noneMatch(t -> t.getTaskType() == TTaskType.MOVE));
+        } finally {
+            tbl2.setBinlogConfig(oldTblBinlog);
+            Config.enable_feature_binlog = oldBinlog;
+            Config.restore_reuse_require_capability = oldRequireCap;
+        }
+    }
+
+    @Test
+    public void testFastFailBeforeDownloadOnOldBeAndAllowIncrementalOrUnreportedBe() {
+        boolean oldBinlog = Config.enable_feature_binlog;
+        boolean oldRequireCap = Config.restore_reuse_require_capability;
+        BinlogConfig oldTblBinlog = tbl2.getBinlogConfig();
+        try (MockedStatic<AgentTaskExecutor> mockedExecutor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            List<AgentTask> submittedTasks = Lists.newArrayList();
+            mockedExecutor.when(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class)))
+                    .thenAnswer(inv -> {
+                        AgentBatchTask batch = inv.getArgument(0);
+                        submittedTasks.addAll(batch.getAllTasks());
+                        return true;
+                    });
+            Config.enable_feature_binlog = true;
+            Config.restore_reuse_require_capability = true;
+            tbl2.setBinlogConfig(new BinlogConfig(true, 86400L, Long.MAX_VALUE, Long.MAX_VALUE));
+
+            long beId = 9003L;
+            Backend be = new Backend(beId, "127.0.0.1", 9050);
+            be.setAlive(true);
+            be.setRestoreReuseCapability(3); // confirmed older BE
+            SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+            Mockito.when(systemInfo.getBackend(beId)).thenReturn(be);
+            mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+
+            // 1. Known online old BE on non-incremental overwritten partition: fast-fails in DOWNLOAD before
+            //    sending any download task and does NOT advance vrcs / restoreEpoch.
+            p1().setVersionResetCommitSeq(100L);
+            p1().setRestoreEpoch(50L);
+            com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo =
+                    Deencapsulation.getField(job, "restoredVersionInfo");
+            restoredVersionInfo.put(tbl2.getId(), p1().getId(), SRC_P1_VERSION);
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> snapInfos =
+                    Deencapsulation.getField(job, "snapshotInfos");
+            snapInfos.put(10003L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
+                    1L, 10003L, beId, 123, "/path", Lists.newArrayList()));
+            Deencapsulation.setField(job, "state", RestoreJobState.DOWNLOAD);
+            Deencapsulation.setField(job, "repo", Mockito.mock(Repository.class));
+
+            job.run();
+            Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+            Assertions.assertFalse(job.getStatus().ok());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains("restore_epoch"));
+            Assertions.assertEquals(Long.valueOf(100L), p1().getVersionResetCommitSeq());
+            Assertions.assertEquals(Long.valueOf(50L), p1().getRestoreEpoch());
+            Assertions.assertTrue(submittedTasks.stream().noneMatch(t -> t.getTaskType() == TTaskType.DOWNLOAD));
+
+            // 2. Incremental append partition on old BE (cap=3) is NOT falsely blocked.
+            RestoreJob incJob = newJob(jobInfo, null, false);
+            RestoreReuseResult reuseResult = new RestoreReuseResult();
+            RestoreReuseResult.Decision incDecision = new RestoreReuseResult.Decision();
+            incDecision.tableId = tbl2.getId();
+            incDecision.partitionId = p1().getId();
+            incDecision.tableName = tbl2.getName();
+            incDecision.partitionName = p1().getName();
+            incDecision.version = 5L;
+            incDecision.targetVersion = 8L;
+            incDecision.incremental = true;
+            incDecision.atomic = false;
+            incDecision.reason = RestoreReuseResult.INCREMENTAL_VERIFIED;
+            reuseResult.addDecision(incDecision);
+            Deencapsulation.setField(incJob, "reuseResult", reuseResult);
+            com.google.common.collect.Table<Long, Long, Long> incRvi =
+                    Deencapsulation.getField(incJob, "restoredVersionInfo");
+            incRvi.put(tbl2.getId(), p1().getId(), 8L);
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> incSnaps =
+                    Deencapsulation.getField(incJob, "snapshotInfos");
+            incSnaps.put(10003L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
+                    1L, 10003L, beId, 123, "/path", Lists.newArrayList()));
+            Assertions.assertTrue(incJob.checkBinlogGcRestoreEpochCapability(false, null).ok());
+
+            // 3. Unreported BE (pre-first-heartbeat) does NOT falsely fast-fail before DOWNLOAD.
+            be.resetRestoreReuseCapabilityReported();
+            Assertions.assertTrue(job.checkBinlogGcRestoreEpochCapability(false, null).ok());
         } finally {
             tbl2.setBinlogConfig(oldTblBinlog);
             Config.enable_feature_binlog = oldBinlog;

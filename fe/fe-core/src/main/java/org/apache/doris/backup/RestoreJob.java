@@ -2491,6 +2491,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     private void downloadSnapshots() {
+        // Fast-fail before downloading any snapshot if a target BE of a binlog-enabled non-atomic overwritten
+        // partition has already reported a capability < RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH. Unreported BEs
+        // (e.g. before the first heartbeat after FE failover) are allowed through here and re-checked in commit().
+        Status capabilityStatus = checkBinlogGcRestoreEpochCapability(false, null);
+        if (!capabilityStatus.ok()) {
+            status = capabilityStatus;
+            return;
+        }
         if (isFromLocalSnapshot()) {
             downloadLocalSnapshots();
         } else {
@@ -2898,12 +2906,25 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     /**
      * Non-atomic overwrite restore of an existing binlog-enabled partition relies on BE recording
      * {@code restore_epoch} in the tablet meta to reject stale in-flight GC_BINLOG tasks built before the
-     * restore. Fail before moving any tablet if a target BE does not report
-     * {@link #RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH} (e.g. mixed-version rolling upgrade where FE was
-     * upgraded before BE).
+     * restore.
+     *
+     * Checks each target BE of every binlog-enabled non-incremental overwritten partition:
+     * <ul>
+     *   <li>If a BE has already reported its capability and {@code capability < 4}, returns an error status
+     *       immediately (used both for fast-fail before {@code DOWNLOAD} and as the final guard in
+     *       {@code COMMIT}).</li>
+     *   <li>If a BE has not yet reported its first heartbeat capability since FE startup/failover
+     *       ({@code !be.hasReportedRestoreReuseCapability()}) and {@code unreportedBackends != null}, records it
+     *       so {@code commit()} can defer without cancelling the job until the first heartbeat arrives.</li>
+     * </ul>
      */
     @VisibleForTesting
     Status checkBinlogGcRestoreEpochCapability() {
+        return checkBinlogGcRestoreEpochCapability(false, null);
+    }
+
+    @VisibleForTesting
+    Status checkBinlogGcRestoreEpochCapability(boolean collectUnreported, List<String> unreportedBackends) {
         if (!Config.enable_feature_binlog || Config.isCloudMode() || isAtomicRestore
                 || restoredVersionInfo.isEmpty() || !Config.restore_reuse_require_capability) {
             return Status.OK;
@@ -2914,6 +2935,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
         boolean dbBinlogEnable = db.getBinlogConfig().isEnable();
         Map<Long, Boolean> tableBinlogEnabled = Maps.newHashMap();
+        Set<Long> seenUnreportedBeIds = collectUnreported ? Sets.newHashSet() : null;
         for (Cell<Long, Long, SnapshotInfo> cell : snapshotInfos.cellSet()) {
             SnapshotInfo info = cell.getValue();
             long tblId = info.getTblId();
@@ -2936,6 +2958,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             if (be == null) {
                 continue;
             }
+            if (!be.hasReportedRestoreReuseCapability()) {
+                if (collectUnreported && unreportedBackends != null && seenUnreportedBeIds.add(beId)) {
+                    unreportedBackends.add(be.getHost() + "(id=" + beId + ",alive=" + be.isAlive() + ")");
+                }
+                continue;
+            }
             int capability = be.getRestoreReuseCapability();
             if (capability < RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH) {
                 return new Status(ErrCode.COMMON_ERROR,
@@ -2956,9 +2984,17 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             status = keptStatus;
             return;
         }
-        Status capabilityStatus = checkBinlogGcRestoreEpochCapability();
+        List<String> unreportedBackends = Lists.newArrayList();
+        Status capabilityStatus = checkBinlogGcRestoreEpochCapability(true, unreportedBackends);
         if (!capabilityStatus.ok()) {
             status = capabilityStatus;
+            return;
+        }
+        if (!unreportedBackends.isEmpty()) {
+            // Keep state == COMMIT and status == OK so the job is retried on the next tick once the first
+            // heartbeat arrives after FE startup/failover (permanent unavailability falls back to job timeout).
+            LOG.info("defer committing non-atomic overwrite restore on binlog-enabled partition(s) until "
+                    + "backend(s) {} report their first heartbeat capability. {}", unreportedBackends, this);
             return;
         }
 

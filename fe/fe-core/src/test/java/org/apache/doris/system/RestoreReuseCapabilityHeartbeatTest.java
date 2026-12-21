@@ -72,23 +72,34 @@ public class RestoreReuseCapabilityHeartbeatTest {
         Backend be = new Backend(10001, "127.0.0.1", 9050);
         // before the first heartbeat
         Assertions.assertEquals(0, be.getRestoreReuseCapability());
+        Assertions.assertFalse(be.hasReportedRestoreReuseCapability());
 
         // a heartbeat of a backend which does not report it
         BackendHbResponse old = new BackendHbResponse(10001, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
                 "old", "mix", 0, 0, false, -1, 0);
+        // replay does not mark capability as reported
+        be.handleHbResponse(old, true);
+        Assertions.assertFalse(be.hasReportedRestoreReuseCapability());
         be.handleHbResponse(old, false);
         Assertions.assertEquals(0, be.getRestoreReuseCapability());
+        Assertions.assertTrue(be.hasReportedRestoreReuseCapability());
+
+        be.resetRestoreReuseCapabilityReported();
+        Assertions.assertFalse(be.hasReportedRestoreReuseCapability());
 
         BackendHbResponse current = new BackendHbResponse(10001, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
                 "new", "mix", 0, 0, false, -1, 0).setRestoreReuseCapability(1);
         // the replay of the edit log does not carry it
         be.handleHbResponse(current, true);
         Assertions.assertEquals(0, be.getRestoreReuseCapability());
+        Assertions.assertFalse(be.hasReportedRestoreReuseCapability());
         be.handleHbResponse(current, false);
         Assertions.assertEquals(1, be.getRestoreReuseCapability());
+        Assertions.assertTrue(be.hasReportedRestoreReuseCapability());
         // a backend downgraded in place reports none again
         be.handleHbResponse(old, false);
         Assertions.assertEquals(0, be.getRestoreReuseCapability());
+        Assertions.assertTrue(be.hasReportedRestoreReuseCapability());
     }
 
     @Test
@@ -128,9 +139,11 @@ public class RestoreReuseCapabilityHeartbeatTest {
     public void testCapabilityIsNotPersisted() {
         Backend be = new Backend(10001, "127.0.0.1", 9050);
         be.setRestoreReuseCapability(1);
+        Assertions.assertTrue(be.hasReportedRestoreReuseCapability());
         Assertions.assertFalse(GsonUtils.GSON.toJson(be).toLowerCase().contains("capability"));
-        Assertions.assertEquals(0, GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(be), Backend.class)
-                .getRestoreReuseCapability());
+        Backend restoredBe = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(be), Backend.class);
+        Assertions.assertEquals(0, restoredBe.getRestoreReuseCapability());
+        Assertions.assertFalse(restoredBe.hasReportedRestoreReuseCapability());
 
         Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, "fe1", "127.0.0.1", 9010);
         fe.setRestoreReuseCapability(1);
