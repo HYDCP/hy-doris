@@ -31,7 +31,6 @@ import org.apache.paimon.privilege.PrivilegeChecker;
 import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
-import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
@@ -95,8 +94,7 @@ public class PaimonRowCountTest {
                 {"scan.mode", "compacted-full"},
                 {"scan.file-creation-time-millis", "1500"},
                 {"incremental-between", "1,2"},
-                {"incremental-between-timestamp", "1000,2000"},
-                {"scan.fallback-branch", "fallback"}
+                {"incremental-between-timestamp", "1000,2000"}
         };
         for (String[] option : unsupportedOptions) {
             Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
@@ -138,17 +136,10 @@ public class PaimonRowCountTest {
     }
 
     @Test
-    public void testUnsupportedTablesDoNotPlan() throws Exception {
+    public void testUnsupportedTablesDoNotPlan() {
         Table formatTable = Mockito.mock(Table.class);
         Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(formatTable));
         Mockito.verify(formatTable, Mockito.never()).newReadBuilder();
-
-        FileStoreTable main = newTable("main", false, Collections.emptyMap());
-        FileStoreTable other = newTable("other", false, Collections.emptyMap());
-        writeSnapshot(main, 1L, 10L, 1000L, null);
-        writeSnapshot(other, 1L, 20L, 1000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
-                rowCount(new FallbackReadFileStoreTable(main, other)));
     }
 
     @Test

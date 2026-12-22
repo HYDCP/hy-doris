@@ -27,14 +27,18 @@ import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
@@ -85,9 +89,14 @@ public class PreloadExternalMetadata {
             long preloadStartTime) {
         // Resolve hints once, only when a Paimon table actually needs row count preloading.
         Supplier<Boolean> fetchSync = Suppliers.memoize(() -> resolveFetchSync(plan, statementContext));
+        boolean preloadRowCounts = !statementContext.hasAcquiredPlanLocks()
+                && !statementContext.shouldSkipRowCountPreload()
+                && !statementContext.isPrepareStage()
+                && !statementContext.isExternalMetadataPreloadDisabledByHint()
+                && !willEliminateTopLevelLimit(plan, statementContext);
         int preloadedTableCount = 0;
         for (ExternalTablePreloadInfo preloadInfo : statementContext.getExternalTablePreloadInfos()) {
-            if (preloadExternalTable(statementContext, preloadInfo, fetchSync)) {
+            if (preloadExternalTable(statementContext, preloadInfo, preloadRowCounts, fetchSync)) {
                 preloadedTableCount++;
             }
         }
@@ -95,6 +104,15 @@ public class PreloadExternalMetadata {
                 statementContext.getExternalTablePreloadCandidateCount(),
                 preloadedTableCount,
                 TimeUtils.getElapsedTimeMs(preloadStartTime));
+    }
+
+    private static boolean willEliminateTopLevelLimit(Plan plan, StatementContext statementContext) {
+        // Only unwrap the outer query. An empty subquery or UNION input does not eliminate other scans.
+        while (plan instanceof UnboundResultSink || plan instanceof LogicalSelectHint || plan instanceof LogicalCTE) {
+            plan = plan.child(0);
+        }
+        return plan instanceof LogicalLimit && ((LogicalLimit<?>) plan).getLimit() == 0
+                && !statementContext.isLimitEliminationDisabled();
     }
 
     private Optional<String> getSkipReason(StatementContext statementContext) {
@@ -113,7 +131,7 @@ public class PreloadExternalMetadata {
     }
 
     private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo,
-            Supplier<Boolean> fetchSync) {
+            boolean preloadRowCounts, Supplier<Boolean> fetchSync) {
         ExternalTable table = preloadInfo.getTable();
         if (!table.supportsExternalMetadataPreload()) {
             if (LOG.isDebugEnabled()) {
@@ -140,11 +158,7 @@ public class PreloadExternalMetadata {
         if (preloadPartition) {
             table.initSelectedPartitions(statementContext.getSnapshot(table));
         }
-        boolean preloadRowCount = !statementContext.hasAcquiredPlanLocks()
-                && !statementContext.shouldSkipRowCountPreload()
-                && !statementContext.isPrepareStage()
-                && !statementContext.isExternalMetadataPreloadDisabledByHint()
-                && table instanceof PaimonExternalTable;
+        boolean preloadRowCount = preloadRowCounts && table instanceof PaimonExternalTable;
         if (preloadRowCount) {
             table.preloadRowCount(statementContext, fetchSync.get(), latestOnlyRelation, presetSnapshot);
         }
@@ -322,6 +336,14 @@ public class PreloadExternalMetadata {
     }
 
     private static void collectSubqueriesInOrder(Expression expr, List<SubqueryExpr> out) {
+        if (expr instanceof UnboundFunction && ((UnboundFunction) expr).isHighOrder()) {
+            // Match ExpressionAnalyzer.processHighOrderFunction: bind the arrays before the lambda body.
+            for (int i = 1; i < expr.arity(); i++) {
+                collectSubqueriesInOrder(expr.child(i), out);
+            }
+            collectSubqueriesInOrder(((Lambda) expr.child(0)).getLambdaFunction(), out);
+            return;
+        }
         if (expr instanceof SubqueryExpr) {
             out.add((SubqueryExpr) expr);
         }

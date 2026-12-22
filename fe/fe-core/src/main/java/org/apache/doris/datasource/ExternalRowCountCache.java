@@ -182,14 +182,6 @@ public class ExternalRowCountCache {
     }
 
     /**
-     * Seed the row count cache only when no entry (completed or in-flight) is currently present.
-     */
-    public void putIfAbsent(long catalogId, long dbId, long tableId, long rowCount) {
-        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
-        rowCountCache.asMap().putIfAbsent(key, CompletableFuture.completedFuture(Optional.of(rowCount)));
-    }
-
-    /**
      * Get cached row count for the given table if present. Return -1 if cached not loaded.
      * This method will not trigger async loading if cache is missing.
      * @return Cached row count or -1 if not exist

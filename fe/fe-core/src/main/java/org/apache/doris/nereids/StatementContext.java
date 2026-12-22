@@ -41,6 +41,7 @@ import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.analysis.ColumnAliasGenerator;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -175,6 +176,7 @@ public class StatementContext implements Closeable {
     private boolean hasDistributePlannerHint;
     private boolean externalMetadataPreloadDisabledByHint;
     private boolean paimonSnapshotPreloadDisabledByHint;
+    private boolean limitEliminationDisabledByHint;
     private int fetchHiveRowCountSyncHintCount;
 
     // the columns in Plan.getExpressions(), such as columns in join condition or filter condition, group by expression
@@ -318,7 +320,17 @@ public class StatementContext implements Closeable {
             paimonSnapshotPreloadDisabledByHint |= VariableMgr.isFalseValue(value.get());
         } else if (SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC.equals(name)) {
             fetchHiveRowCountSyncHintCount++;
+        } else if (SessionVariable.DISABLE_NEREIDS_RULES.equals(name)) {
+            // SET_VAR takes effect after preloading. A surviving scan still needs its count before table locks.
+            for (String rule : value.get().split(",")) {
+                limitEliminationDisabledByHint |= RuleType.ELIMINATE_LIMIT.name().equalsIgnoreCase(rule.trim());
+            }
         }
+    }
+
+    public boolean isLimitEliminationDisabled() {
+        return limitEliminationDisabledByHint
+                || getOrCacheDisableRules(connectContext.getSessionVariable()).get(RuleType.ELIMINATE_LIMIT.type());
     }
 
     public int getFetchHiveRowCountSyncHintCount() {
@@ -742,6 +754,7 @@ public class StatementContext implements Closeable {
         fetchHiveRowCountSyncHintCount = 0;
         externalMetadataPreloadDisabledByHint = false;
         paimonSnapshotPreloadDisabledByHint = false;
+        limitEliminationDisabledByHint = false;
         hasDistributePlannerHint = false;
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {

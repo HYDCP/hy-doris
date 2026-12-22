@@ -201,11 +201,6 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         }
         FileStoreTable rawTable = (FileStoreTable) effectiveTable;
         FileStoreTable unwrapped = unwrapToFallbackOrBase(rawTable);
-        if (unwrapped instanceof FallbackReadFileStoreTable
-                || rawTable.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
-                || unwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
-            return UNKNOWN_ROW_COUNT;
-        }
         CoreOptions options = unwrapped.coreOptions();
         if (options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
                 == CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE
@@ -224,9 +219,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 // a complete snapshot.
                 return UNKNOWN_ROW_COUNT;
         }
-        if (isBatchScanSkippingLevel0(unwrapped, options)) {
-            // Preserve SELECT privilege checks and positive row-count estimates via split fallback
-            // when snapshot totalRecordCount includes level-0 / deleted records skipped by batch scan.
+        if (hasFallbackBranch(rawTable, unwrapped) || isBatchScanSkippingLevel0(unwrapped, options)) {
+            // A single snapshot misses fallback partitions or includes skipped level-0 files.
+            // Plan on the original table to preserve branch selection and SELECT checks.
             return fetchRowCountFromSplits(rawTable);
         }
         FileStoreTable authorizedTable = authorizeAndUnwrap(rawTable);
@@ -283,11 +278,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 try {
                     OptionalLong reused = tryReuseLatestSnapshotRowCount(paimonMvcc);
                     if (reused.isPresent()) {
-                        long rowCount = reused.getAsLong();
-                        if (!presetSnapshot && rowCount > 0) {
-                            rowCountCache.putIfAbsent(catalogId, resolvedDbId, id, rowCount);
-                        }
-                        statementContext.putPreloadedRowCount(this, rowCount, presetSnapshot);
+                        // Even an ordinary snapshot may predate an in-flight metadata refresh.
+                        // Keep its count local to this statement instead of extending its lifetime in the global cache.
+                        statementContext.putPreloadedRowCount(this, reused.getAsLong(), presetSnapshot);
                         return;
                     }
                 } catch (Exception e) {
@@ -300,7 +293,8 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         }
         OptionalLong rowCount = rowCountCache.getOrLoadRowCount(catalogId, resolvedDbId, id, sync);
         if (sync || rowCount.isPresent()) {
-            statementContext.putPreloadedRowCount(this, rowCount, presetSnapshot);
+            // The global load is independent of the preset snapshot and can be inherited by nested plans.
+            statementContext.putPreloadedRowCount(this, rowCount, false);
         } else {
             statementContext.markAsyncPreloadedRowCount(this);
         }
@@ -317,12 +311,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         FileStoreTable pinnedFileStore = (FileStoreTable) pinnedRaw;
         FileStoreTable baseUnwrapped = unwrapToFallbackOrBase(baseFileStore);
         FileStoreTable pinnedUnwrapped = unwrapToFallbackOrBase(pinnedFileStore);
-        if (baseUnwrapped instanceof FallbackReadFileStoreTable
-                || pinnedUnwrapped instanceof FallbackReadFileStoreTable
-                || baseFileStore.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
-                || baseUnwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
-                || pinnedFileStore.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
-                || pinnedUnwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+        if (hasFallbackBranch(baseFileStore, baseUnwrapped) || hasFallbackBranch(pinnedFileStore, pinnedUnwrapped)) {
             return OptionalLong.empty();
         }
         CoreOptions baseOptions = baseUnwrapped.coreOptions();
@@ -352,6 +341,12 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             return OptionalLong.of(UNKNOWN_ROW_COUNT);
         }
         return OptionalLong.empty();
+    }
+
+    private static boolean hasFallbackBranch(FileStoreTable table, FileStoreTable unwrapped) {
+        return unwrapped instanceof FallbackReadFileStoreTable
+                || table.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                || unwrapped.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key());
     }
 
     private static FileStoreTable unwrapToFallbackOrBase(FileStoreTable table) {

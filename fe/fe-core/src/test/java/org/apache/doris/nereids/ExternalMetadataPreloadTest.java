@@ -207,10 +207,12 @@ public class ExternalMetadataPreloadTest {
         stmt.collectPreloadHint(SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD, Optional.of("false"));
         stmt.collectPreloadHint(SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER, Optional.of("true"));
         stmt.collectPreloadHint(SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC, Optional.of("false"));
+        stmt.collectPreloadHint(SessionVariable.DISABLE_NEREIDS_RULES, Optional.of("MERGE_LIMITS, eliminate_limit"));
 
         Assertions.assertTrue(stmt.isExternalMetadataPreloadDisabledByHint());
         Assertions.assertTrue(stmt.isPaimonSnapshotPreloadDisabledByHint());
         Assertions.assertTrue(stmt.hasDistributePlannerHint());
+        Assertions.assertTrue(stmt.isLimitEliminationDisabled());
         Assertions.assertEquals(1, stmt.getFetchHiveRowCountSyncHintCount());
 
         stmt.releasePlannerResources();
@@ -218,7 +220,48 @@ public class ExternalMetadataPreloadTest {
         Assertions.assertFalse(stmt.isExternalMetadataPreloadDisabledByHint());
         Assertions.assertFalse(stmt.isPaimonSnapshotPreloadDisabledByHint());
         Assertions.assertFalse(stmt.hasDistributePlannerHint());
+        Assertions.assertFalse(stmt.isLimitEliminationDisabled());
         Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testLimitZeroWithDisabledElimination(boolean byHint) {
+        String hint = byHint ? "/*+ SET_VAR(disable_nereids_rules='ELIMINATE_LIMIT') */ " : "";
+        String sql = "SELECT " + hint + "p.id FROM catalog.db.t p JOIN internal.db.tbl k ON p.id = k.id LIMIT 0";
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
+            SessionVariable session = stmt.getConnectContext().getSessionVariable();
+            session.setEnablePreloadExternalMetadata(true);
+            if (!byHint) {
+                session.setDisableNereidsRules("ELIMINATE_LIMIT");
+            }
+            addInternalTable(stmt, true);
+            PaimonExternalTable table = mockPaimonTable(stmt);
+            CascadesContext context = CascadesContext.initContext(
+                    stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
+            context.newTableCollector().collect();
+            Assertions.assertTrue(stmt.isLimitEliminationDisabled());
+            new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
+            Mockito.verify(table).preloadRowCount(stmt, true, true, false);
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testNestedLimitZeroDoesNotSkipRowCountPreload() {
+        StatementContext stmt = createStatementContext(true);
+        addInternalTable(stmt, true);
+        PaimonExternalTable table = mockPaimonTable(stmt);
+        stmt.registerExternalTableForPreload(table, Optional.empty(), Optional.empty());
+        PreloadExternalMetadata preload = new PreloadExternalMetadata();
+        Plan nested = MemoTestUtils.parse("SELECT id FROM catalog.db.t UNION ALL (SELECT 1 LIMIT 0)");
+        preload.executePreload(stmt, nested);
+        Mockito.verify(table).preloadRowCount(stmt, true, true, false);
     }
 
     @Test
