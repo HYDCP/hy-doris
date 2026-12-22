@@ -18,9 +18,11 @@
 package org.apache.doris.datasource.paimon;
 
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.datasource.ExternalRowCountCache;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableMap;
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
@@ -44,8 +46,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 
-import java.util.Collections;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class PaimonRowCountTest {
 
@@ -53,98 +57,54 @@ public class PaimonRowCountTest {
     java.nio.file.Path tempDir;
 
     @Test
-    public void testReadsRowCountFromSnapshotMetadataWithoutManifests() throws Exception {
-        FileStoreTable appendTable = newTable("append", false, Collections.emptyMap());
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(appendTable));
+    public void testHistoricalAndIncrementalScanEstimates() throws Exception {
+        FileStoreTable table = newTable("history", false, ImmutableMap.of("file.format", "avro"));
+        assertEstimate(table, TableIf.UNKNOWN_ROW_COUNT);
+        appendRows(table, 10);
+        table.createTag("t1", 1L);
+        table.createBranch("historic", "t1");
+        appendRows(table, 40);
 
-        writeSnapshot(appendTable, 1L, 0L, 1000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(appendTable));
-
-        writeSnapshot(appendTable, 2L, -1L, 2000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(appendTable));
-
-        writeSnapshot(appendTable, 3L, 120L, 3000L, 300L);
-        writeSnapshot(appendTable, 4L, 250L, 4000L, 400L);
-        appendTable.createTag("t3", 3L);
-
-        Assertions.assertEquals(250L, rowCount(appendTable));
-        Assertions.assertEquals(250L, rowCount(appendTable.copy(ImmutableMap.of("scan.mode", "latest"))));
-        Assertions.assertEquals(250L, rowCount(appendTable.copy(ImmutableMap.of("scan.mode", "latest-full"))));
-        Assertions.assertEquals(120L, rowCount(appendTable.copy(ImmutableMap.of("scan.snapshot-id", "3"))));
-        Assertions.assertEquals(120L, rowCount(appendTable.copy(
-                ImmutableMap.of("scan.mode", "from-snapshot-full", "scan.snapshot-id", "3"))));
-        Assertions.assertEquals(120L, rowCount(appendTable.copy(ImmutableMap.of("scan.timestamp-millis", "3500"))));
-        Assertions.assertEquals(120L, rowCount(appendTable.copy(ImmutableMap.of("scan.tag-name", "t3"))));
-        Assertions.assertEquals(250L, rowCount(appendTable.copy(ImmutableMap.of("scan.watermark", "350"))));
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
-                rowCount(appendTable.copy(ImmutableMap.of("scan.snapshot-id", "999"))));
-
-        FileStoreTable pkTable = newTable("pk", true, Collections.emptyMap());
-        writeSnapshot(pkTable, 1L, 42L, 1000L, null);
-        Assertions.assertEquals(42L, rowCount(pkTable));
+        assertEstimate(table, 50);
+        assertEstimate(table.copy(ImmutableMap.of("scan.mode", "latest-full")), 50);
+        assertEstimate(table.copy(ImmutableMap.of("scan.snapshot-id", "1")), 10);
+        assertEstimate(table.copy(ImmutableMap.of("scan.mode", "from-snapshot-full", "scan.snapshot-id", "1")), 10);
+        assertEstimate(table.copy(ImmutableMap.of("scan.tag-name", "t1")), 10);
+        assertEstimate(table.switchToBranch("historic"), 10);
+        assertEstimate(table.copy(ImmutableMap.of("incremental-between", "1,2")), 40);
     }
 
     @Test
-    public void testUnsupportedScanModesAndSkippedFileModesReturnUnknownWithoutPlanning() throws Exception {
-        FileStoreTable table = newTable("modes", false, Collections.emptyMap());
-        writeSnapshot(table, 1L, 10L, 1000L, null);
-        writeSnapshot(table, 2L, 20L, 2000L, null);
-
-        String[][] unsupportedOptions = {
-                {"scan.file-creation-time-millis", "1500"},
-                {"incremental-between", "1,2"},
-                {"incremental-between-timestamp", "1000,2000"}
-        };
-        for (String[] option : unsupportedOptions) {
-            Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT,
-                    rowCount(table.copy(ImmutableMap.of(option[0], option[1]))),
-                    "Expected UNKNOWN_ROW_COUNT for " + option[0] + "=" + option[1]);
-        }
-
-        FileStoreTable postponedBuckets = newTable("postpone", true,
-                ImmutableMap.of("bucket", "-2"));
-        writeSnapshot(postponedBuckets, 1L, 10L, 1000L, null);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(postponedBuckets));
-    }
-
-    @Test
-    public void testPrimaryKeyLevel0SkippingTablesFallbackToSplits() throws Exception {
+    public void testPrimaryKeyLevel0SkippingTablesUseSplits() throws Exception {
         FileStoreTable deletionVectors = newTable("dv_splits", true,
                 ImmutableMap.of("deletion-vectors.enabled", "true", "file.format", "avro"));
         writeCompactedRows(deletionVectors, 25);
-        Assertions.assertEquals(25L, rowCount(deletionVectors));
+        assertEstimate(deletionVectors, 25);
 
         FileStoreTable firstRow = newTable("first_row_splits", true,
                 ImmutableMap.of("merge-engine", "first-row", "file.format", "avro"));
         writeCompactedRows(firstRow, 30);
-        Assertions.assertEquals(30L, rowCount(firstRow));
+        assertEstimate(firstRow, 30);
 
-        // Privilege wrapper SELECT-only enforcement must also hold on the split fallback path.
+        // Split planning requires SELECT only.
         PrivilegeChecker checker = Mockito.mock(PrivilegeChecker.class);
         Identifier identifier = Identifier.create("db", "dv_tbl");
         Mockito.doThrow(new IllegalStateException("INSERT is not granted"))
                 .when(checker).assertCanInsert(identifier);
         FileStoreTable privileged = PrivilegedFileStoreTable.wrap(deletionVectors, checker, identifier);
-        Assertions.assertEquals(25L, rowCount(privileged));
+        assertEstimate(privileged, 25);
         Mockito.verify(checker, Mockito.atLeastOnce()).assertCanSelect(identifier);
         Mockito.verify(checker, Mockito.never()).assertCanInsert(identifier);
 
         Mockito.doThrow(new IllegalStateException("SELECT is not granted"))
                 .when(checker).assertCanSelect(identifier);
-        Assertions.assertThrows(IllegalStateException.class, () -> rowCount(privileged));
-    }
-
-    @Test
-    public void testUnsupportedTablesDoNotPlan() {
-        Table formatTable = Mockito.mock(Table.class);
-        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(formatTable));
-        Mockito.verify(formatTable, Mockito.never()).newReadBuilder();
+        Assertions.assertThrows(IllegalStateException.class, () -> externalTable(privileged).fetchRowCount());
     }
 
     @Test
     public void testSelectOnlyPrivilegeWrapper() throws Exception {
-        FileStoreTable table = newTable("priv", false, Collections.emptyMap());
-        writeSnapshot(table, 1L, 10L, 1000L, null);
+        FileStoreTable table = newTable("priv", false, ImmutableMap.of("file.format", "avro"));
+        appendRows(table, 10);
         table.createTag("t1", 1L);
 
         PrivilegeChecker checker = Mockito.mock(PrivilegeChecker.class);
@@ -153,21 +113,49 @@ public class PaimonRowCountTest {
                 .when(checker).assertCanInsert(identifier);
 
         FileStoreTable privileged = PrivilegedFileStoreTable.wrap(table, checker, identifier);
-        Assertions.assertEquals(10L, rowCount(privileged));
-        Assertions.assertEquals(10L, rowCount(privileged.copy(ImmutableMap.of("scan.tag-name", "t1"))));
+        assertEstimate(privileged, 10);
+        assertEstimate(privileged.copy(ImmutableMap.of("scan.tag-name", "t1")), 10);
         Mockito.verify(checker, Mockito.atLeastOnce()).assertCanSelect(identifier);
         Mockito.verify(checker, Mockito.never()).assertCanInsert(identifier);
 
         Mockito.doThrow(new IllegalStateException("SELECT is not granted"))
                 .when(checker).assertCanSelect(identifier);
-        Assertions.assertThrows(IllegalStateException.class, () -> rowCount(privileged));
+        Assertions.assertThrows(IllegalStateException.class, () -> externalTable(privileged).fetchRowCount());
     }
 
-    private long rowCount(Table table) {
-        PaimonExternalTable external = Mockito.mock(PaimonExternalTable.class, Mockito.CALLS_REAL_METHODS);
+    private PaimonExternalTable externalTable(Table table) {
+        PaimonExternalCatalog catalog = Mockito.mock(PaimonExternalCatalog.class);
+        Mockito.when(catalog.getId()).thenReturn(100L);
+        Mockito.when(catalog.getPaimonTable(Mockito.any())).thenReturn(table);
+        Mockito.when(catalog.getUseMetaCache()).thenReturn(Optional.of(true));
+        PaimonExternalDatabase db = Mockito.mock(PaimonExternalDatabase.class);
+        Mockito.when(db.getId()).thenReturn(200L);
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.doReturn(catalog).when(db).getCatalog();
+        PaimonExternalTable external = Mockito.spy(new PaimonExternalTable(300L, "t", "t", catalog, db));
         Mockito.doNothing().when(external).makeSureInitialized();
-        Mockito.doReturn(table).when(external).getBasePaimonTable();
-        return external.fetchRowCount();
+        return external;
+    }
+
+    private void assertEstimate(Table table, long expected) throws Exception {
+        PaimonExternalTable external = externalTable(table);
+        Assertions.assertEquals(expected, external.fetchRowCount());
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (StatementContext stmt = new StatementContext(new ConnectContext(), null)) {
+            ExternalRowCountCache cache = new ExternalRowCountCache(pool,
+                    new ExternalRowCountCache.RowCountCacheLoader() {
+                        @Override
+                        protected TableIf findTable(ExternalRowCountCache.RowCountKey key) {
+                            return external;
+                        }
+                    });
+            Mockito.doReturn(cache).when(external).getRowCountCache();
+            external.preloadRowCount(stmt, true);
+            Assertions.assertEquals(expected, stmt.resolvePreloadedRowCount(external).getAsLong());
+            Assertions.assertEquals(expected, cache.getCachedRowCountIfPresent(100L, 200L, 300L));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private FileStoreTable newTable(String dirName, boolean primaryKey, Map<String, String> options) throws Exception {
@@ -197,14 +185,13 @@ public class PaimonRowCountTest {
         }
     }
 
-    private void writeSnapshot(FileStoreTable table, long id, Long totalRecordCount, long timeMillis,
-            Long watermark) throws Exception {
-        // Deliberately omit manifest files: accidentally falling back to split planning will fail.
-        Snapshot snapshot = new Snapshot(id, 0L, "unused-base", null, "unused-delta", null,
-                null, null, null, "test", id, Snapshot.CommitKind.APPEND, timeMillis,
-                Collections.emptyMap(), totalRecordCount, totalRecordCount, null, watermark, null);
-        table.fileIO().mkdirs(table.snapshotManager().snapshotPath(id).getParent());
-        table.fileIO().overwriteFileUtf8(table.snapshotManager().snapshotPath(id), snapshot.toJson());
-        table.snapshotManager().commitLatestHint(id);
+    private void appendRows(FileStoreTable table, int count) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < count; i++) {
+                writer.write(GenericRow.of(i));
+            }
+            commit.commit(writer.prepareCommit());
+        }
     }
 }

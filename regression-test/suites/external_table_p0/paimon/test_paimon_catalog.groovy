@@ -333,6 +333,23 @@ suite("test_paimon_catalog", "p0,external,doris,external_docker,external_docker_
                 where b.c2 = 20 """
         def expected = [[1, "a"], [10, "b"]]
         try {
+            // The optimizer's table-level estimate must not change the snapshot or incremental range read.
+            ["FOR VERSION AS OF 1", "@incr('startTimestamp'='876488912')"].each { scan ->
+                def query = """select k.k, p.c1 from snapshot_keys k
+                               join (select c1 from ${catalog_name}.db1.complex_all ${scan}) p on k.k = p.c1
+                               order by k.k, p.c1"""
+                sql "set enable_preload_external_metadata=false"
+                def baseline = sql(query)
+                sql "set enable_preload_external_metadata=true"
+                [true, false].each { sync ->
+                    sql "set fetch_hive_row_count_sync=${sync}"
+                    [true, false].each { validate ->
+                        sql "set enable_paimon_snapshot_preload=${validate}"
+                        assertEquals(baseline, sql(query))
+                    }
+                }
+                sql "set fetch_hive_row_count_sync=default"
+            }
             sql "set enable_preload_external_metadata=true"
             sql "set enable_paimon_snapshot_preload=false"
             assertEquals(expected, sql("${mixedQuery} order by k, scan_src"))
@@ -340,6 +357,7 @@ suite("test_paimon_catalog", "p0,external,doris,external_docker,external_docker_
             sql """ create table snapshot_result properties ("replication_num" = "1") as ${mixedQuery} """
             assertEquals(expected, sql("select k, scan_src from snapshot_result order by k, scan_src"))
         } finally {
+            sql "set fetch_hive_row_count_sync=default"
             sql "set enable_paimon_snapshot_preload=default"
             sql "set enable_preload_external_metadata=default"
         }

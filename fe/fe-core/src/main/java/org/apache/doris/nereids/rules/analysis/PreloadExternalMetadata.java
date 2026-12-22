@@ -160,7 +160,7 @@ public class PreloadExternalMetadata {
         }
         boolean preloadRowCount = preloadRowCounts && table instanceof PaimonExternalTable;
         if (preloadRowCount) {
-            table.preloadRowCount(statementContext, fetchSync.get(), latestOnlyRelation, presetSnapshot);
+            ((PaimonExternalTable) table).preloadRowCount(statementContext, fetchSync.get());
         }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "

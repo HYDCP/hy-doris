@@ -34,7 +34,6 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
@@ -229,23 +228,12 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
     }
 
     /**
-     * Preload row count before internal table locks are acquired and pin it in statementContext.
-     */
-    public void preloadRowCount(StatementContext statementContext, boolean sync, boolean latestOnlyRelation,
-            boolean presetSnapshot) {
-        // Default no-op; subclasses can opt in to pre-lock row count loading.
-    }
-
-    /**
      * Read only the cache for a matching asynchronous preload. The preload resolved the table IDs
      * before acquiring plan locks. Reinitializing here could fetch remote metadata after a catalog refresh.
      */
-    public OptionalLong peekCachedRowCount() {
-        if (catalog == null) {
-            return OptionalLong.empty();
-        }
+    public long peekCachedRowCount() {
         long resolvedDbId = db != null ? db.getId() : dbId;
-        return getRowCountCache().getCompletedCachedRowCount(catalog.getId(), resolvedDbId, id, false);
+        return getRowCountCache().getCachedRowCountIfPresent(catalog.getId(), resolvedDbId, id);
     }
 
     @Override

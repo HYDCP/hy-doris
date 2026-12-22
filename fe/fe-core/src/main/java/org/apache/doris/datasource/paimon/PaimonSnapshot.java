@@ -17,28 +17,18 @@
 
 package org.apache.doris.datasource.paimon;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.Table;
-
-import javax.annotation.Nullable;
 
 public class PaimonSnapshot {
     public static long INVALID_SNAPSHOT_ID = -1;
     private final long snapshotId;
     private final long schemaId;
     private final Table table;
-    @Nullable
-    private final Snapshot snapshot;
 
     public PaimonSnapshot(long snapshotId, long schemaId, Table table) {
-        this(snapshotId, schemaId, table, null);
-    }
-
-    public PaimonSnapshot(long snapshotId, long schemaId, Table table, @Nullable Snapshot snapshot) {
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.table = table;
-        this.snapshot = snapshot;
     }
 
     public long getSnapshotId() {
@@ -51,10 +41,5 @@ public class PaimonSnapshot {
 
     public Table getTable() {
         return table;
-    }
-
-    @Nullable
-    public Snapshot getSnapshot() {
-        return snapshot;
     }
 }

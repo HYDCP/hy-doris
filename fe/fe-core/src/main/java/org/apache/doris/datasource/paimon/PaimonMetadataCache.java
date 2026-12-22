@@ -117,18 +117,16 @@ public class PaimonMetadataCache {
         Table snapshotTable = table;
         // snapshotId and schemaId
         Long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
-        Snapshot latestSnapshot = null;
         Optional<Snapshot> optionalSnapshot = table.latestSnapshot();
         if (optionalSnapshot.isPresent()) {
-            latestSnapshot = optionalSnapshot.get();
-            latestSnapshotId = latestSnapshot.id();
+            latestSnapshotId = optionalSnapshot.get().id();
             snapshotTable =
                     table.copy(
                             Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), latestSnapshotId.toString()));
         }
         DataTable dataTable = (DataTable) table;
         long latestSchemaId = dataTable.schemaManager().latest().map(TableSchema::id).orElse(0L);
-        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable, latestSnapshot);
+        return new PaimonSnapshot(latestSnapshotId, latestSchemaId, snapshotTable);
     }
 
     public void invalidateCatalogCache(long catalogId) {

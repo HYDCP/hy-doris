@@ -188,7 +188,7 @@ public class ExternalMetadataPreloadTest {
                     stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
             context.newTableCollector().collect();
             new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
-            Mockito.verify(table).preloadRowCount(stmt, viewSync, true, false);
+            Mockito.verify(table).preloadRowCount(stmt, viewSync);
             stmt.releasePlannerResources();
             Assertions.assertFalse(stmt.hasPreloadViewPlans());
             Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
@@ -243,7 +243,7 @@ public class ExternalMetadataPreloadTest {
             context.newTableCollector().collect();
             Assertions.assertTrue(stmt.isLimitEliminationDisabled());
             new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
-            Mockito.verify(table).preloadRowCount(stmt, true, true, false);
+            Mockito.verify(table).preloadRowCount(stmt, true);
         } finally {
             ConnectContext.remove();
             if (previous != null) {
@@ -261,7 +261,7 @@ public class ExternalMetadataPreloadTest {
         PreloadExternalMetadata preload = new PreloadExternalMetadata();
         Plan nested = MemoTestUtils.parse("SELECT id FROM catalog.db.t UNION ALL (SELECT 1 LIMIT 0)");
         preload.executePreload(stmt, nested);
-        Mockito.verify(table).preloadRowCount(stmt, true, true, false);
+        Mockito.verify(table).preloadRowCount(stmt, true);
     }
 
     @Test
@@ -273,7 +273,7 @@ public class ExternalMetadataPreloadTest {
         stmt.getConnectContext().getSessionVariable().fetchHiveRowCountSync = false;
         Plan plan = Mockito.mock(Plan.class);
         new PreloadExternalMetadata().executePreload(stmt, plan);
-        Mockito.verify(table).preloadRowCount(stmt, false, true, false);
+        Mockito.verify(table).preloadRowCount(stmt, false);
         Mockito.verifyNoInteractions(plan);
     }
 

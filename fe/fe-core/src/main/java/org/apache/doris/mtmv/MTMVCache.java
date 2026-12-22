@@ -20,7 +20,6 @@ package org.apache.doris.mtmv;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
-import org.apache.doris.nereids.StatementContext.MvRowCountDependencies;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -58,40 +57,14 @@ public class MTMVCache {
     private final Plan analyzedPlan;
     private final Statistics statistics;
     private final StructInfo structInfo;
-    private final boolean statementOnly;
-    private final MvRowCountDependencies rowCounts;
 
     public MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
             Statistics statistics, StructInfo structInfo) {
-        this(logicalPlan, originalPlan, analyzedPlan, statistics, structInfo, false, null);
-    }
-
-    private MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
-            Statistics statistics, StructInfo structInfo, boolean statementOnly, MvRowCountDependencies rowCounts) {
         this.logicalPlan = logicalPlan;
         this.originalPlan = originalPlan;
         this.analyzedPlan = analyzedPlan;
         this.statistics = statistics;
         this.structInfo = structInfo;
-        this.statementOnly = statementOnly;
-        this.rowCounts = rowCounts;
-    }
-
-    public boolean isStatementOnly() {
-        return statementOnly;
-    }
-
-    /** Rebuild changed estimates only when the outer statement can supply their row counts without I/O. */
-    public MTMVCache forStatement(StatementContext statement) {
-        if (rowCounts == null || rowCounts.matches(statement)) {
-            return this;
-        }
-        if (rowCounts.canRebuild(statement)) {
-            return null;
-        }
-        // A direct query or rewrite candidate may be missing some of the MV's external row counts.
-        // Keep the plan for property derivation without reloading those counts under the outer locks.
-        return new MTMVCache(logicalPlan, originalPlan, analyzedPlan, null, structInfo, true, null);
     }
 
     public Plan getLogicalPlan() {
@@ -128,7 +101,6 @@ public class MTMVCache {
             ConnectContext currentContext) throws AnalysisException {
         StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
                 new OriginStatement(defSql, 0));
-        MvRowCountDependencies rowCounts = mvSqlStatementContext.trackMvRowCounts();
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
             if (currentContext != null) {
@@ -150,11 +122,11 @@ public class MTMVCache {
             // the out slot is wrong
             if (needCost) {
                 // Only in mv rewrite, we need plan with eliminated cost which is used for mv chosen
-                if (!needLock) {
+                if (needLock) {
+                    planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
+                } else {
                     mvSqlStatementContext.withoutRowCountPreload(
                             () -> planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN));
-                } else {
-                    planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
                 }
             } else {
                 // No need cost for performance
@@ -188,8 +160,11 @@ public class MTMVCache {
                 currentContext.setThreadLocalInfo();
             }
         }
-        return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), needCost
-                ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null,
-                structInfoOptional.orElse(null), rowCounts.isStatementOnly(), rowCounts);
+        // Table-level estimates have no snapshot identity. Share the plan, but never extend the
+        // lifetime of an unversioned estimate (including a pending or failed load) through the MV.
+        Statistics statistics = needCost && !mvSqlStatementContext.usedPreloadedRowCount()
+                ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null;
+        return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), statistics,
+                structInfoOptional.orElse(null));
     }
 }

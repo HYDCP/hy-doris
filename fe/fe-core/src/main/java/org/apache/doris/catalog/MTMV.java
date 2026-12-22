@@ -44,7 +44,6 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRefreshSnapshot;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVStatus;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.persist.gson.GsonUtils134;
 import org.apache.doris.qe.ConnectContext;
@@ -170,7 +169,7 @@ public class MTMV extends OlapTable {
     }
 
     public void setCache(MTMVCache cache) {
-        this.cache = cache != null && cache.isStatementOnly() ? null : cache;
+        this.cache = cache;
     }
 
     public MTMVRefreshInfo alterRefreshInfo(MTMVRefreshInfo newRefreshInfo) {
@@ -220,7 +219,7 @@ public class MTMV extends OlapTable {
                 this.status.setRefreshState(MTMVRefreshState.SUCCESS);
                 this.relation = relation;
                 if (needUpdateCache) {
-                    setCache(mtmvCache);
+                    this.cache = mtmvCache;
                 }
             } else {
                 this.status.setRefreshState(MTMVRefreshState.FAIL);
@@ -319,38 +318,28 @@ public class MTMV extends OlapTable {
      */
     public MTMVCache getOrGenerateCache(ConnectContext connectionContext) throws
             org.apache.doris.nereids.exceptions.AnalysisException {
-        StatementContext statement = connectionContext == null ? null : connectionContext.getStatementContext();
-        MTMVCache local = statement == null ? null : statement.getStatementOnlyMvCache(this);
-        if (local != null) {
-            return local;
-        }
-        MTMVCache shared;
         readMvLock();
         try {
-            shared = cache;
+            if (cache != null) {
+                return cache;
+            }
         } finally {
             readMvUnlock();
         }
-        MTMVCache candidate = shared == null ? null : shared.forStatement(statement);
-        if (candidate == null) {
-            // Plan outside the MV lock. A concurrent query or refresh may replace the cache meanwhile.
-            candidate = MTMVCache.from(getQuerySql(), MTMVPlanUtil.createMTMVContext(this), true,
-                    false, connectionContext);
-            if (!candidate.isStatementOnly()) {
-                writeMvLock();
-                try {
-                    if (cache == shared) {
-                        cache = candidate;
-                    }
-                } finally {
-                    writeMvUnlock();
-                }
+        // Concurrent situations may result in duplicate cache generation,
+        // but we tolerate this in order to prevent nested use of readLock and write MvLock for the table
+        MTMVCache mtmvCache = MTMVCache.from(this.getQuerySql(), MTMVPlanUtil.createMTMVContext(this), true,
+                false, connectionContext);
+        writeMvLock();
+        try {
+            // A concurrent refresh or another cold lookup may have already published a valid plan.
+            if (cache == null) {
+                cache = mtmvCache;
             }
+            return cache;
+        } finally {
+            writeMvUnlock();
         }
-        if (candidate.isStatementOnly() && statement != null) {
-            statement.putStatementOnlyMvCache(this, candidate);
-        }
-        return candidate;
     }
 
     public Map<String, String> getMvProperties() {

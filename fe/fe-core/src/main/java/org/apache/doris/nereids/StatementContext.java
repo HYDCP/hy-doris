@@ -35,9 +35,7 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
-import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.mtmv.BaseTableInfo;
-import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
@@ -242,11 +240,10 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
-    // A missing key permits normal lookup. An empty value pins a failed load without retrying under locks.
-    private final Map<PreloadedRowCountKey, PreloadedRowCount> preloadedRowCounts = new HashMap<>();
-    private MvRowCountDependencies mvRowCounts;
-    private Map<MTMV, MTMVCache> statementOnlyMvCaches;
-    private final Set<PreloadedRowCountKey> asyncPreloadedRowCounts = new HashSet<>();
+    // Absent: normal lookup. Empty: async, peek only. A pinned -1 also covers synchronous failures.
+    private final Map<PreloadedRowCountKey, OptionalLong> preloadedRowCounts = new HashMap<>();
+    // MTMVCache.from reads this after planWithLock has released the per-table state.
+    private boolean usedPreloadedRowCount;
     private Map<UnboundRelation, LogicalPlan> preloadViewPlans;
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
@@ -745,9 +742,6 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
-        statementOnlyMvCaches = null;
-        mvRowCounts = null;
-        asyncPreloadedRowCounts.clear();
         preloadViewPlans = null;
         fetchHiveRowCountSyncHintCount = 0;
         externalMetadataPreloadDisabledByHint = false;
@@ -990,108 +984,36 @@ public class StatementContext implements Closeable {
         return prepareStage;
     }
 
-    /** A snapshot count may be shared only with a plan using the same snapshot. */
-    public void putSnapshotRowCount(ExternalTable table, long count, boolean preset, long snapshotId) {
-        putPreloadedRowCount(table, new PreloadedRowCount(OptionalLong.of(count), preset, snapshotId));
+    public void putPreloadedRowCount(ExternalTable table, OptionalLong count) {
+        preloadedRowCounts.put(preloadedRowCountKey(table), count);
     }
 
-    /** Pin the result of a load, including failures. A preset snapshot belongs to the outer query only. */
-    public void putPreloadedRowCount(ExternalTable table, OptionalLong count, boolean preset) {
-        putPreloadedRowCount(table, new PreloadedRowCount(count, preset, null));
+    public boolean hasPreloadedRowCount(ExternalTable table) {
+        return preloadedRowCounts.containsKey(preloadedRowCountKey(table));
     }
 
-    private void putPreloadedRowCount(ExternalTable table, PreloadedRowCount rowCount) {
-        if (table == null || table.getCatalog() == null) {
-            return;
-        }
-        PreloadedRowCountKey key = preloadedRowCountKey(table);
-        preloadedRowCounts.put(key, rowCount);
-        asyncPreloadedRowCounts.remove(key);
-    }
-
-    /** Return the statement-pinned row count if preloaded before table locks. */
-    public OptionalLong getPreloadedRowCount(ExternalTable table) {
-        if (table == null || table.getCatalog() == null || preloadedRowCounts.isEmpty()) {
-            return OptionalLong.empty();
-        }
-        PreloadedRowCount rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
-        return rowCount == null ? OptionalLong.empty()
-                : OptionalLong.of(rowCount.count.orElse(TableIf.UNKNOWN_ROW_COUNT));
-    }
-
-    /** Record the value actually used by the plan, even if an async load completes later during planning. */
+    /** Return a pinned result, or peek without waiting if the load was asynchronous. */
     public OptionalLong resolvePreloadedRowCount(ExternalTable table) {
-        if ((preloadedRowCounts.isEmpty() && asyncPreloadedRowCounts.isEmpty())
-                || table == null || table.getCatalog() == null) {
+        if (preloadedRowCounts.isEmpty() || table.getCatalog() == null) {
             return OptionalLong.empty();
         }
-        PreloadedRowCountKey key = preloadedRowCountKey(table);
-        if (mvRowCounts != null) {
-            // A miss falls through to the global cache, which may be cold on the next rebuild.
-            mvRowCounts.rebuildTables.add(key);
-        }
-        PreloadedRowCount pinned = preloadedRowCounts.get(key);
-        if (pinned == null && !asyncPreloadedRowCounts.contains(key)) {
+        OptionalLong count = preloadedRowCounts.get(preloadedRowCountKey(table));
+        if (count == null) {
             return OptionalLong.empty();
         }
-        OptionalLong count = pinned == null ? table.peekCachedRowCount() : pinned.count;
-        if (!count.isPresent()) {
-            if (mvRowCounts != null) {
-                mvRowCounts.statementOnly = true;
-            }
-            return OptionalLong.of(TableIf.UNKNOWN_ROW_COUNT);
-        }
-        if (mvRowCounts != null && pinned != null && pinned.snapshotId != null) {
-            mvRowCounts.recordSnapshot(key, pinned, getSnapshot(table).orElse(null));
-        }
-        return count;
+        usedPreloadedRowCount = true;
+        return count.isPresent() ? count : OptionalLong.of(table.peekCachedRowCount());
     }
 
-    /** MTMVCache retains only the dependencies actually used, after planWithLock releases this context. */
-    public MvRowCountDependencies trackMvRowCounts() {
-        mvRowCounts = new MvRowCountDependencies();
-        return mvRowCounts;
+    public boolean usedPreloadedRowCount() {
+        return usedPreloadedRowCount;
     }
 
-    public MTMVCache getStatementOnlyMvCache(MTMV mv) {
-        return statementOnlyMvCaches == null ? null : statementOnlyMvCaches.get(mv);
-    }
-
-    /** Reuse a provisional plan for repeated lookups of the same MV during this statement only. */
-    public void putStatementOnlyMvCache(MTMV mv, MTMVCache cache) {
-        if (statementOnlyMvCaches == null) {
-            statementOnlyMvCaches = Maps.newIdentityHashMap();
-        }
-        statementOnlyMvCaches.put(mv, cache);
-    }
-
-    /** Mark an external table whose row count load was submitted asynchronously before locks. */
-    public void markAsyncPreloadedRowCount(ExternalTable table) {
-        if (table == null || table.getCatalog() == null) {
-            return;
-        }
-        asyncPreloadedRowCounts.add(preloadedRowCountKey(table));
-    }
-
-    /** Return whether this table's row count was submitted asynchronously before table locks. */
-    public boolean isAsyncPreloadedRowCount(ExternalTable table) {
-        if (table == null || table.getCatalog() == null || asyncPreloadedRowCounts.isEmpty()) {
-            return false;
-        }
-        return asyncPreloadedRowCounts.contains(preloadedRowCountKey(table));
-    }
-
-    /** Reuse non-preset pre-lock row counts when building nested MTMV plan caches under already-held locks. */
+    /** MTMV children already run under the outer plan locks. Never restart a parent load. */
     public void inheritPreloadedRowCounts(StatementContext parent) {
-        if (parent == null) {
-            return;
+        if (parent != null) {
+            preloadedRowCounts.putAll(parent.preloadedRowCounts);
         }
-        for (Map.Entry<PreloadedRowCountKey, PreloadedRowCount> entry : parent.preloadedRowCounts.entrySet()) {
-            if (!entry.getValue().preset) {
-                preloadedRowCounts.put(entry.getKey(), entry.getValue());
-            }
-        }
-        asyncPreloadedRowCounts.addAll(parent.asyncPreloadedRowCounts);
     }
 
     private static PreloadedRowCountKey preloadedRowCountKey(ExternalTable table) {
@@ -1142,62 +1064,6 @@ public class StatementContext implements Closeable {
             return action.get();
         } finally {
             skipPaimonSnapshotValidation = previous;
-        }
-    }
-
-    private static final class PreloadedRowCount {
-        private final OptionalLong count;
-        private final boolean preset;
-        private final Long snapshotId;
-
-        private PreloadedRowCount(OptionalLong count, boolean preset, Long snapshotId) {
-            this.count = count;
-            this.preset = preset;
-            this.snapshotId = snapshotId;
-        }
-    }
-
-    /** Only stable table and snapshot IDs escape the child planner, never tables or statement contexts. */
-    public static final class MvRowCountDependencies {
-        private final Map<PreloadedRowCountKey, Long> snapshots = new HashMap<>();
-        private final Set<PreloadedRowCountKey> rebuildTables = new HashSet<>();
-        private boolean statementOnly;
-
-        public boolean isStatementOnly() {
-            return statementOnly;
-        }
-
-        private void recordSnapshot(PreloadedRowCountKey key, PreloadedRowCount pinned, MvccSnapshot snapshot) {
-            // A metadata refresh can complete between the outer preload and the MV's BindRelation.
-            if (pinned.preset || !(snapshot instanceof PaimonMvccSnapshot)
-                    || ((PaimonMvccSnapshot) snapshot).getSnapshotCacheValue().getSnapshot().getSnapshotId()
-                            != pinned.snapshotId) {
-                statementOnly = true;
-                return;
-            }
-            snapshots.put(key, pinned.snapshotId);
-        }
-
-        /** Match only counts derived from ordinary snapshots of the same tables. */
-        public boolean matches(StatementContext statement) {
-            for (Map.Entry<PreloadedRowCountKey, Long> entry : snapshots.entrySet()) {
-                PreloadedRowCount pinned = statement == null ? null : statement.preloadedRowCounts.get(entry.getKey());
-                if (pinned == null || pinned.preset || !entry.getValue().equals(pinned.snapshotId)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        /** Replanning under outer locks needs every external count, including those read from the global cache. */
-        public boolean canRebuild(StatementContext statement) {
-            for (PreloadedRowCountKey key : rebuildTables) {
-                PreloadedRowCount pinned = statement == null ? null : statement.preloadedRowCounts.get(key);
-                if (pinned == null || pinned.preset || !pinned.count.isPresent()) {
-                    return false;
-                }
-            }
-            return true;
         }
     }
 

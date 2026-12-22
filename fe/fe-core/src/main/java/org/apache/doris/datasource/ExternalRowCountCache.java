@@ -106,10 +106,7 @@ public class ExternalRowCountCache {
                     LOG.warn(message);
                 }
 
-                // Return Optional.empty() will cache this empty value in memory,
-                // so we can't try to load the row count until the cache expire.
-                // Throw an exception here will cause too much stack log in fe.out.
-                // So we return null when exception happen.
+                // Caffeine discards a null load so the next statement can retry.
                 return null;
             }
         }
@@ -123,18 +120,10 @@ public class ExternalRowCountCache {
     public long getCachedRowCount(long catalogId, long dbId, long tableId) {
         boolean sync = ConnectContext.get() == null
                 || ConnectContext.get().getSessionVariable().fetchHiveRowCountSync;
-        return getCachedRowCount(catalogId, dbId, tableId, sync);
-    }
-
-    /**
-     * Get cached row count for the given table with an explicit sync/async waiting mode.
-     * @return Cached row count or -1 if not exist or still loading asynchronously
-     */
-    public long getCachedRowCount(long catalogId, long dbId, long tableId, boolean sync) {
         return getOrLoadRowCount(catalogId, dbId, tableId, sync).orElse(TableIf.UNKNOWN_ROW_COUNT);
     }
 
-    /** Empty means pending or failed. A completed load can legitimately return UNKNOWN_ROW_COUNT. */
+    /** Only an in-flight asynchronous load returns empty. Pin failures as unknown until the next statement. */
     public OptionalLong getOrLoadRowCount(long catalogId, long dbId, long tableId, boolean sync) {
         RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
         try {
@@ -144,50 +133,19 @@ public class ExternalRowCountCache {
                 return OptionalLong.empty();
             }
             Optional<Long> value = f.get();
-            return value == null ? OptionalLong.empty() : OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
+            if (value != null) {
+                return OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
+            }
         } catch (Exception e) {
             LOG.warn("Unexpected exception while returning row count", e);
         }
-        return OptionalLong.empty();
+        return OptionalLong.of(TableIf.UNKNOWN_ROW_COUNT);
     }
 
-    /**
-     * Return a completed cached row count without blocking on a cold or in-flight load.
-     * Still triggers Caffeine's refreshAfterWrite asynchronously when an entry is already completed.
-     */
-    public OptionalLong getCompletedCachedRowCount(long catalogId, long dbId, long tableId) {
-        return getCompletedCachedRowCount(catalogId, dbId, tableId, true);
-    }
-
-    OptionalLong getCompletedCachedRowCount(long catalogId, long dbId, long tableId, boolean refresh) {
-        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
-        try {
-            CompletableFuture<Optional<Long>> existing = rowCountCache.getIfPresent(key);
-            if (existing == null || !existing.isDone() || existing.isCompletedExceptionally()) {
-                return OptionalLong.empty();
-            }
-            Optional<Long> value = existing.getNow(null);
-            if (value == null) {
-                return OptionalLong.empty();
-            }
-            // Preserve Caffeine's refreshAfterWrite trigger without blocking on any reload.
-            if (refresh) {
-                rowCountCache.get(key);
-            }
-            return OptionalLong.of(value.orElse(TableIf.UNKNOWN_ROW_COUNT));
-        } catch (Exception e) {
-            LOG.warn("Unexpected exception while reading completed row count", e);
-            return OptionalLong.empty();
-        }
-    }
-
-    /**
-     * Get cached row count for the given table if present. Return -1 if cached not loaded.
-     * This method will not trigger async loading if cache is missing.
-     * @return Cached row count or -1 if not exist
-     */
+    /** Read a completed value without starting a load or refreshing an expired entry under plan locks. */
     public long getCachedRowCountIfPresent(long catalogId, long dbId, long tableId) {
-        return getCompletedCachedRowCount(catalogId, dbId, tableId, false).orElse(TableIf.UNKNOWN_ROW_COUNT);
+        RowCountKey key = new RowCountKey(catalogId, dbId, tableId);
+        Optional<Long> value = rowCountCache.synchronous().policy().getIfPresentQuietly(key);
+        return value == null ? TableIf.UNKNOWN_ROW_COUNT : value.orElse(TableIf.UNKNOWN_ROW_COUNT);
     }
-
 }
