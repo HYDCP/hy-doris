@@ -54,10 +54,12 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 
@@ -2284,5 +2286,153 @@ public class RestoreLineageTest {
         creatingJob.allReplicasCreated();
         Assertions.assertEquals(Status.ErrCode.NOT_FOUND, creatingJob.getStatus().getErrCode());
         Assertions.assertEquals(RestoreJobState.CREATING, creatingJob.getState());
+    }
+
+    private static Frontend makeFrontend(FrontendNodeType role, String name, String host, int editLogPort,
+            boolean alive, int capability) {
+        Frontend fe = new Frontend(role, name, host, editLogPort);
+        Deencapsulation.setField(fe, "isAlive", alive);
+        Deencapsulation.setField(fe, "restoreReuseCapability", capability);
+        return fe;
+    }
+
+    @Test
+    public void testCancelAfterDownloadCleansByNameConsistentlyAcrossMasterOldFollowerAndNewFollower()
+            throws Exception {
+        // P1 mixed-version cancel: new master (cap 4) with an old follower (cap 3) and another new follower (cap 4).
+        // When DOWNLOAD has already logged restored objects, old follower will clean by name on CANCELLED replay.
+        // Master must detect the incapable FE, clean by name, and persist cancelCleanByName=true in the CANCELLED
+        // journal so upgraded followers also clean by name via BackupHandler#replayAddJob, keeping all FEs identical.
+        mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
+        Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+
+        Frontend selfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Frontend oldFollowerFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_old", "127.0.0.2", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        Frontend newFollowerFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_new", "127.0.0.3", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe));
+
+        // Scenario 1: restored table replaced by foreign table under the same name after DOWNLOAD.
+        OlapTable restoredNewTbl = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        long restoredTblId = tbl2.getId() + 50;
+        Deencapsulation.setField(restoredNewTbl, "id", restoredTblId);
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(restoredNewTbl));
+
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+        RestoreJob master = newJob(selfBackupJobInfo(V2), null, false);
+        master.restoredTbls.add(restoredNewTbl);
+        fixRestoredOlapTable(master, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+        Deencapsulation.setField(master, "state", RestoreJobState.DOWNLOAD);
+
+        RestoreJob oldFollowerExisting = writeAndRead(master);
+        oldFollowerExisting.setEnv(env);
+        Deencapsulation.setField(oldFollowerExisting, "restoredOlapTables", null);
+        RestoreJob newFollowerExisting = writeAndRead(master);
+        newFollowerExisting.setEnv(env);
+        Assertions.assertNotNull(Deencapsulation.getField(newFollowerExisting, "restoredOlapTables"));
+
+        // Replace restored table with foreign under the same name before cancel.
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(foreign));
+
+        Mockito.clearInvocations(editLog);
+        Assertions.assertTrue(master.cancel().ok());
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(master, "cancelCleanByName"));
+        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+
+        ArgumentCaptor<RestoreJob> cancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(cancelCaptor.capture());
+        RestoreJob persistedCancel = writeAndRead(cancelCaptor.getValue());
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(persistedCancel, "cancelCleanByName"));
+
+        // Old follower replay drops by name (matches master).
+        foreign.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(foreign));
+        oldFollowerExisting.replayCancel();
+        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+
+        // New follower replays via BackupHandler#replayAddJob: applies cancelCleanByName and drops by name too.
+        foreign.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(foreign));
+        BackupHandler followerHandler = new BackupHandler(env);
+        Deencapsulation.invoke(followerHandler, "addBackupOrRestoreJob", db.getId(), newFollowerExisting);
+        followerHandler.replayAddJob(persistedCancel);
+        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+
+        // Scenario 2: restored partition + dead observer (might come back as old FE) also cleans by name on all FEs.
+        Frontend deadObserverFe = makeFrontend(FrontendNodeType.OBSERVER, "fe_obs", "127.0.0.4", 9010, false,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, newFollowerFe, deadObserverFe));
+
+        foreign.unmarkDropped();
+        Assertions.assertTrue(db.registerTable(foreign));
+        Partition restoredP2 = p2();
+        Partition foreignP2 = foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
+        Assertions.assertNotNull(foreignP2);
+
+        RestoreJob partMaster = newJob(selfBackupJobInfo(V2), null, false);
+        partMaster.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, restoredP2));
+        fixRestoredOlapTable(partMaster, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(partMaster, "state", RestoreJobState.DOWNLOAD);
+
+        RestoreJob partOldFollower = writeAndRead(partMaster);
+        partOldFollower.setEnv(env);
+        Deencapsulation.setField(partOldFollower, "restoredOlapTables", null);
+        RestoreJob partNewFollower = writeAndRead(partMaster);
+        partNewFollower.setEnv(env);
+
+        Mockito.clearInvocations(editLog);
+        Assertions.assertTrue(partMaster.cancel().ok());
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(partMaster, "cancelCleanByName"));
+        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        ArgumentCaptor<RestoreJob> partCancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(partCancelCaptor.capture());
+        RestoreJob persistedPartCancel = writeAndRead(partCancelCaptor.getValue());
+        Assertions.assertTrue((Boolean) Deencapsulation.getField(persistedPartCancel, "cancelCleanByName"));
+
+        foreign.addPartition(foreignP2);
+        partOldFollower.replayCancel();
+        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        foreign.addPartition(foreignP2);
+        BackupHandler partFollowerHandler = new BackupHandler(env);
+        Deencapsulation.invoke(partFollowerHandler, "addBackupOrRestoreJob", db.getId(), partNewFollower);
+        partFollowerHandler.replayAddJob(persistedPartCancel);
+        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
+
+        // Scenario 3: once every other FE is alive with capability >= 4, master and follower both clean by id and keep
+        // the replacement table intact (even if self's own Frontend entry has not been updated by heartbeat).
+        Frontend staleSelfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, false, 0);
+        Frontend aliveObserverFe = makeFrontend(FrontendNodeType.OBSERVER, "fe_obs", "127.0.0.4", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(staleSelfFe, newFollowerFe,
+                aliveObserverFe));
+
+        RestoreJob upgradedMaster = newJob(selfBackupJobInfo(V2), null, false);
+        upgradedMaster.restoredTbls.add(restoredNewTbl);
+        fixRestoredOlapTable(upgradedMaster, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+        Deencapsulation.setField(upgradedMaster, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob upgradedFollower = writeAndRead(upgradedMaster);
+        upgradedFollower.setEnv(env);
+
+        Mockito.clearInvocations(editLog);
+        Assertions.assertTrue(upgradedMaster.cancel().ok());
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(upgradedMaster, "cancelCleanByName"));
+        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+
+        ArgumentCaptor<RestoreJob> upgradedCancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+        Mockito.verify(editLog).logRestoreJob(upgradedCancelCaptor.capture());
+        RestoreJob persistedUpgradedCancel = writeAndRead(upgradedCancelCaptor.getValue());
+        Assertions.assertFalse((Boolean) Deencapsulation.getField(persistedUpgradedCancel, "cancelCleanByName"));
+
+        BackupHandler upgradedFollowerHandler = new BackupHandler(env);
+        Deencapsulation.invoke(upgradedFollowerHandler, "addBackupOrRestoreJob", db.getId(), upgradedFollower);
+        upgradedFollowerHandler.replayAddJob(persistedUpgradedCancel);
+        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
     }
 }

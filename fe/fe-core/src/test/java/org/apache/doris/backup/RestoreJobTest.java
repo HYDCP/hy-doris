@@ -204,6 +204,7 @@ public class RestoreJobTest {
 
         Deencapsulation.setField(env, "backupHandler", backupHandler);
         Deencapsulation.setField(env, "alter", new Alter());
+        Deencapsulation.setField(env, "frontends", Maps.newConcurrentMap());
 
         // partial on env, as in BackupJobTest: what is not recorded (getBackupHandler()) runs the real code, so that
         // the nudge of a job reaches the handler above (Thread is unmockable, it can not be cascaded)

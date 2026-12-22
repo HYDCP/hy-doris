@@ -1442,6 +1442,12 @@ public class BackupHandler extends MasterDaemon implements Writable {
                 return;
             }
             existingJob.setEnv(env);
+            if (job instanceof RestoreJob) {
+                Preconditions.checkState(existingJob instanceof RestoreJob,
+                        "expected existing RestoreJob for cancelled restore job %s, got %s",
+                        job.getJobId(), existingJob.getClass().getSimpleName());
+                ((RestoreJob) existingJob).applyCancelJournal((RestoreJob) job);
+            }
             existingJob.replayCancel();
         } else if (!job.isPending()) {
             AbstractJob existingJob = getCurrentJob(job.getDbId());

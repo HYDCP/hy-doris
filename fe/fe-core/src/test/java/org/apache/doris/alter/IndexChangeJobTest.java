@@ -1814,6 +1814,90 @@ public class IndexChangeJobTest {
     }
 
     @Test
+    public void testExpiredIndexJobHistoryWithVersionAdvanceOmitsBackupStateTokens() throws Exception {
+        fakeEnv = new FakeEnv();
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        boolean origTrack = Config.restore_state_token_track;
+        int origKeep = Config.history_job_keep_max_second;
+        Config.restore_state_token_track = true;
+        Config.history_job_keep_max_second = 60;
+        try {
+            SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+            schemaChangeHandler.getIndexChangeJobs().clear();
+            Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+            OlapTable olapTable = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId1);
+            Partition livePart = olapTable.getPartition(CatalogTestUtil.testPartitionId1);
+            givePartitionStateToken(masterEnv);
+
+            // T1: backup copies metadata at current version with token "aaaa", created 120s ago (> 60s history window).
+            Map<Long, SnapshotInfo> snapshots = Maps.newHashMap();
+            for (MaterializedIndex index : livePart.getMaterializedIndices(
+                    MaterializedIndex.IndexExtState.VISIBLE)) {
+                for (Tablet tablet : index.getTablets()) {
+                    snapshots.put(tablet.getId(), new SnapshotInfo(db.getId(), olapTable.getId(),
+                            livePart.getId(), index.getId(), tablet.getId(), 1L, 0, "/p", Lists.newArrayList()));
+                }
+            }
+            OlapTable copiedExpired = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta expiredMeta = new BackupMeta(Lists.newArrayList(copiedExpired), Lists.newArrayList());
+            BackupJobInfo expiredInfo = BackupJobInfo.fromCatalog(1L, "l_exp", db.getFullName(), db.getId(),
+                    BackupContent.ALL, expiredMeta, snapshots, Maps.newHashMap());
+            Assert.assertEquals("aaaa", expiredInfo.getOlapTableInfo(olapTable.getName())
+                    .getPartInfo(livePart.getName()).stateToken);
+
+            // T2-T4: an index job finished, a normal write advanced visibleVersion with a new token "bbbb", and the
+            // index job history expired and was purged from SchemaChangeHandler.
+            livePart.updateVisibleVersionAndTime(livePart.getVisibleVersion() + 1, System.currentTimeMillis());
+            livePart.setStateToken(new PartitionStateToken("bbbb", livePart.getVisibleVersion(),
+                    livePart.getVisibleVersionTime()));
+
+            long expiredCreateTime = System.currentTimeMillis() - 120_000L;
+            BackupJob expiredJob = new BackupJob();
+            Deencapsulation.setField(expiredJob, "env", masterEnv);
+            Deencapsulation.setField(expiredJob, "dbId", db.getId());
+            Deencapsulation.setField(expiredJob, "createTime", expiredCreateTime);
+            Deencapsulation.setField(expiredJob, "backupMeta", expiredMeta);
+            Deencapsulation.setField(expiredJob, "jobInfo", expiredInfo);
+
+            // T5: both backupMeta and jobInfo must conservatively omit the token because history may have expired.
+            expiredJob.omitStateTokenInBackupMeta();
+            Assert.assertNull(PartitionStateToken.effective(
+                    copiedExpired.getPartition(CatalogTestUtil.testPartitionId1)));
+            expiredJob.omitStateTokenOfTaintedPartitions();
+            Assert.assertNull(expiredInfo.getOlapTableInfo(olapTable.getName())
+                    .getPartInfo(livePart.getName()).stateToken);
+
+            // Control: a young backup (within history_job_keep_max_second) keeps its token across a normal version bump.
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedFresh = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta freshMeta = new BackupMeta(Lists.newArrayList(copiedFresh), Lists.newArrayList());
+            BackupJobInfo freshInfo = BackupJobInfo.fromCatalog(2L, "l_fresh", db.getFullName(), db.getId(),
+                    BackupContent.ALL, freshMeta, snapshots, Maps.newHashMap());
+            livePart.updateVisibleVersionAndTime(livePart.getVisibleVersion() + 1, System.currentTimeMillis());
+            livePart.setStateToken(new PartitionStateToken("cccc", livePart.getVisibleVersion(),
+                    livePart.getVisibleVersionTime()));
+
+            BackupJob freshJob = new BackupJob();
+            Deencapsulation.setField(freshJob, "env", masterEnv);
+            Deencapsulation.setField(freshJob, "dbId", db.getId());
+            Deencapsulation.setField(freshJob, "createTime", System.currentTimeMillis() - 5_000L);
+            Deencapsulation.setField(freshJob, "backupMeta", freshMeta);
+            Deencapsulation.setField(freshJob, "jobInfo", freshInfo);
+
+            freshJob.omitStateTokenInBackupMeta();
+            Assert.assertEquals("aaaa", PartitionStateToken.effective(
+                    copiedFresh.getPartition(CatalogTestUtil.testPartitionId1)));
+            freshJob.omitStateTokenOfTaintedPartitions();
+            Assert.assertEquals("aaaa", freshInfo.getOlapTableInfo(olapTable.getName())
+                    .getPartInfo(livePart.getName()).stateToken);
+        } finally {
+            Config.restore_state_token_track = origTrack;
+            Config.history_job_keep_max_second = origKeep;
+        }
+    }
+
+    @Test
     // A job that is cancelled is asked as one that is finished: the cancel tainted the partition (a restore that
     // downloads it adopts the token of its backup and untaints it, and the job may have changed the files before that)
     public void testBackupAsksACancelledIndexJobAsAFinishedOne() throws Exception {

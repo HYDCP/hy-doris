@@ -4815,9 +4815,10 @@ public class RestoreReuseTest {
     // a rolling upgrade from a version with the state token only keeps reusing by the latter.
     @Test
     public void testConstantsOfTheCapability() {
-        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -5042,6 +5043,34 @@ public class RestoreReuseTest {
             Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
         }
         assertAtomicDownloadsAll(job);
+    }
+
+    @Test
+    public void testNonAtomicIncrementalIsDownloadedWhenABackendLostTheCapabilityOfTheDigestWhenTheDecisionsAreFixed() {
+        Config.enable_restore_incremental_append = true;
+        RestoreJob job = newJob(incrementalJobInfo(), "full");
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // BE2 downgrades from capability 3 to 1 while digest tasks are in flight.
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        Assertions.assertEquals(0, result.getIncrementalPartitions());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.incremental);
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        Assertions.assertEquals(2, versionInfo(job).size());
+        Assertions.assertEquals(replicasOf(p1()) + replicasOf(p2()), snapshotTasks(submitted).size());
+        Assertions.assertTrue(submitted.stream().noneMatch(t -> t instanceof SnapshotTask
+                && ((SnapshotTask) t).isRestoreIncremental()));
     }
 
     // the same backend, the capability of the digest not lost: the increment is appended, as the digests said

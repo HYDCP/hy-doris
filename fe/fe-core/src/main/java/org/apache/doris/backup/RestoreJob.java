@@ -283,6 +283,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     // as that frontend did. Not null (also if empty) once this build has prepared it, until the job is cancelled.
     @SerializedName("rot")
     private Map<String, RestoredOlapTable> restoredOlapTables;
+    // Whether the master cleaned restored objects by name on cancel (to stay consistent with an older follower or
+    // observer that does not support cancel-by-id). Persisted in the CANCELLED journal and applied to the existing
+    // DOWNLOAD/COMMIT job on replay (BackupHandler#replayAddJobInternal) so upgraded followers replay identically.
+    @SerializedName("ccbn")
+    private boolean cancelCleanByName = false;
 
     // The ids of the staging partitions of an atomic restore whose data is loaded from a local source (kept or
     // incrementally appended partitions): the tablet scheduler must not repair their replicas by clone while the job
@@ -297,10 +302,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
 
     // The prefix of the error message of a backend which says that retrying the task cannot succeed.
     public static final String RESTORE_NOT_RETRYABLE = "[RESTORE_NOT_RETRYABLE]";
-    // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend and the
-    // backend. A node of an old version reports none (0), a node which keeps a partition by its state token only (the
-    // local source snapshot and the load of a kept partition by the snapshot task) reports 1, this build reports 3.
-    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 3;
+    // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend. A node of
+    // an old version reports none (0), a node which keeps a partition by its state token only (the local source
+    // snapshot and the load of a kept partition by the snapshot task) reports 1, a node with digest + incremental
+    // append reports 3, and this FE build (which also supports cancel-by-id and ccbn replay) reports 4.
+    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 4;
     // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
     // enough to keep a partition by its state token.
     public static final int RESTORE_REUSE_CAPABILITY_MIN_REQUIRED = 1;
@@ -308,6 +314,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     // algorithm version 2 for a unique merge-on-write table) and the incremental download and append. A node of
     // version 1 does not understand them: while one is in the cluster, partitions are kept by their state token only.
     public static final int RESTORE_REUSE_CAPABILITY_DIGEST = 3;
+    // FE capability required on every follower and observer before the master may clean cancelled restored objects
+    // by id (instead of by name) after DOWNLOAD is logged.
+    public static final int RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID = 4;
     // The reason of downloading all the data when a node does not have the capability.
     public static final String MIXED_VERSIONS = "MIXED_VERSIONS";
     // The reason of downloading a partition of an atomic restore when the backend of a replica of it is not alive.
@@ -4596,9 +4605,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                         candidate.tableName, candidate.partitionName, change, jobId);
                 return RestoreReuseResult.DOWNLOAD_CHANGED;
             }
-            if (candidate.atomic) {
-                // the increment is appended by what only the capability of the digest understands: the digests that
-                // were reported do not tell that a backend is of an older version now
+            if (candidate.atomic || candidate.incremental) {
+                // Atomic restore or incremental append: the increment is appended by what only the capability of the
+                // digest understands, and the digests that were reported do not tell that a backend is of an older
+                // version now.
                 String backendReject = findReplicaBackendReject(part, candidate.incremental
                         ? RESTORE_REUSE_CAPABILITY_DIGEST : RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
                 if (backendReject != null) {
@@ -5590,6 +5600,28 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         LOG.info("finished to cancel restore job. is replay: {}. {}", isReplay, this);
     }
 
+    void applyCancelJournal(RestoreJob cancelJournal) {
+        this.cancelCleanByName = cancelJournal.cancelCleanByName;
+    }
+
+    // The first frontend (observers included, as they replay edit logs too) that may replay a CANCELLED restore
+    // job by name instead of by id: one that did not report RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID in its last
+    // heartbeat, or is not alive (it may come back as an old version). Null if every other frontend supports it.
+    @VisibleForTesting
+    String findFrontendWithoutCancelByIdCapability() {
+        SystemInfoService.HostInfo self = env.getSelfNode();
+        for (Frontend fe : env.getFrontends(null /* all */)) {
+            if (self != null && fe.getHost().equals(self.getHost()) && fe.getEditLogPort() == self.getPort()) {
+                continue;
+            }
+            if (!fe.isAlive() || fe.getRestoreReuseCapability() < RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID) {
+                return "frontend " + fe.getHost() + ":" + fe.getEditLogPort() + " (alive " + fe.isAlive()
+                        + ", capability " + fe.getRestoreReuseCapability() + ")";
+            }
+        }
+        return null;
+    }
+
     protected void cleanMetaObjects(boolean isReplay) {
 
         // clean restored objs
@@ -5601,15 +5633,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
             // been logged, a legacy job prepared without restoredOlapTables removes them as older FEs do when they
             // replay the cancel (by name, and only OLAP tables and views), so followers upgraded before the master
-            // stay consistent with the older master. A job that fixed its restored objects in restoredOlapTables
-            // (persisted in DOWNLOAD and COMMIT journals), or any job before DOWNLOAD is logged, removes restored
-            // tables and partitions by id so a concurrent DROP TABLE FORCE + RENAME replacement is never touched on
-            // either master or follower replay. Note: during a downgrade window with a new master and an old follower
-            // that ignores rot, a concurrent DROP TABLE FORCE + RENAME replacement would still be dropped by name on
-            // the old follower while kept on the new master; avoid concurrent force-drop+rename during FE downgrade.
+            // stay consistent with the older master. Similarly, when any other FE (follower or observer) is not alive
+            // or has capability < RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID, the master cleans by name and persists
+            // cancelCleanByName in the CANCELLED journal so both old and upgraded followers execute the exact same
+            // cleanup without metadata divergence. Once every FE supports cancel-by-id (or before DOWNLOAD is logged),
+            // restored tables and partitions are removed by id so a concurrent DROP TABLE FORCE + RENAME replacement
+            // is never touched on either master or follower replay.
             boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
                     && !isDownloadJournalSkipped;
-            boolean cleanByNameForLegacyJob = isRestoredObjectsLogged && restoredOlapTables == null;
+            if (!isReplay && isRestoredObjectsLogged && restoredOlapTables != null) {
+                String incapableFe = findFrontendWithoutCancelByIdCapability();
+                if (incapableFe != null) {
+                    cancelCleanByName = true;
+                    LOG.info("cancel restore job {} cleans restored objects by name for mixed-version compatibility "
+                            + "with {}", jobId, incapableFe);
+                }
+            }
+            boolean cleanByName = isRestoredObjectsLogged && (restoredOlapTables == null || cancelCleanByName);
 
             // remove restored tbls
             for (Table restoreTbl : restoredTbls) {
@@ -5636,7 +5676,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                                     }
                                 }
                             }
-                            if (cleanByNameForLegacyJob) {
+                            if (cleanByName) {
                                 db.unregisterTable(restoreTbl.getName());
                             } else {
                                 db.unregisterTable(restoreTbl.getId());
@@ -5652,7 +5692,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             }
 
             // remove restored partitions
-            Map<Long, Long> tableIdByRestoredPartId = (!cleanByNameForLegacyJob && !restoredPartitions.isEmpty())
+            Map<Long, Long> tableIdByRestoredPartId = (!cleanByName && !restoredPartitions.isEmpty())
                     ? buildTableIdByRestoredPartitionId() : null;
             for (Pair<String, Partition> entry : restoredPartitions) {
                 Table tbl;
@@ -5672,7 +5712,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    if (cleanByNameForLegacyJob) {
+                    if (cleanByName) {
                         restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
                     } else {
                         Partition currentPart = restoreTbl.getPartition(entry.second.getId());

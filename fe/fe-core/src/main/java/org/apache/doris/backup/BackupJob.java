@@ -1150,6 +1150,7 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
         if (backupMeta == null || getContent() != BackupContent.ALL) {
             return;
         }
+        boolean historyExpired = isIndexJobHistoryPotentiallyExpired();
         Map<Long, Set<Long>> partitionIdsOfJobs = null;
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         for (Table tbl : backupMeta.getTables().values()) {
@@ -1165,6 +1166,16 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
                 }
             }
             if (!hasAnyToken) {
+                continue;
+            }
+            if (historyExpired) {
+                LOG.info("backup job {} age exceeds history_job_keep_max_second ({}s), invalidate state tokens of "
+                        + "table {} in backupMeta", jobId, Config.history_job_keep_max_second, copiedTbl.getName());
+                for (Partition copiedPart : copiedTbl.getPartitions()) {
+                    if (PartitionStateToken.effective(copiedPart) != null) {
+                        PartitionStateToken.invalidate(copiedPart);
+                    }
+                }
                 continue;
             }
             if (partitionIdsOfJobs == null) {
@@ -1270,10 +1281,17 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
     // See omitStateTokenOfTaintedPartitions. The jobs are asked once, and only if a token is recorded. No lock is
     // taken: the jobs are read as they are, and a state that is not seen yet is the one of a job that is not done.
     private void omitStateTokenOfPartitionsWithIndexChangeJob() {
+        boolean historyExpired = isIndexJobHistoryPotentiallyExpired();
         Map<Long, Set<Long>> partitionIdsOfJobs = null;
         for (BackupJobInfo.BackupOlapTableInfo tblInfo : jobInfo.backupOlapTableObjects.values()) {
             for (BackupJobInfo.BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
                 if (partInfo.stateToken == null) {
+                    continue;
+                }
+                if (historyExpired) {
+                    LOG.info("backup job {} age exceeds history_job_keep_max_second ({}s), omit state token of "
+                            + "partition {}", jobId, Config.history_job_keep_max_second, partInfo.id);
+                    partInfo.stateToken = null;
                     continue;
                 }
                 if (partitionIdsOfJobs == null) {
@@ -1286,6 +1304,17 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
                 }
             }
         }
+    }
+
+    // Whether an inverted index job that finished at or after createTime may already have been pruned from
+    // SchemaChangeHandler#indexChangeJobs (IndexChangeJob#isExpire). When true, history completeness cannot be
+    // proven even if a partition later advanced its visible version, so backup state tokens must be omitted.
+    private boolean isIndexJobHistoryPotentiallyExpired() {
+        if (Config.history_job_keep_max_second <= 0) {
+            return true;
+        }
+        return createTime > 0
+                && (System.currentTimeMillis() - createTime) >= (long) Config.history_job_keep_max_second * 1000L;
     }
 
     private void saveMetaInfo(boolean replay) {
