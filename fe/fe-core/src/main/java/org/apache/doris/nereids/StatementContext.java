@@ -1026,6 +1026,10 @@ public class StatementContext implements Closeable {
             return OptionalLong.empty();
         }
         PreloadedRowCountKey key = preloadedRowCountKey(table);
+        if (mvRowCounts != null) {
+            // A miss falls through to the global cache, which may be cold on the next rebuild.
+            mvRowCounts.rebuildTables.add(key);
+        }
         PreloadedRowCount pinned = preloadedRowCounts.get(key);
         if (pinned == null && !asyncPreloadedRowCounts.contains(key)) {
             return OptionalLong.empty();
@@ -1156,6 +1160,7 @@ public class StatementContext implements Closeable {
     /** Only stable table and snapshot IDs escape the child planner, never tables or statement contexts. */
     public static final class MvRowCountDependencies {
         private final Map<PreloadedRowCountKey, Long> snapshots = new HashMap<>();
+        private final Set<PreloadedRowCountKey> rebuildTables = new HashSet<>();
         private boolean statementOnly;
 
         public boolean isStatementOnly() {
@@ -1184,9 +1189,9 @@ public class StatementContext implements Closeable {
             return true;
         }
 
-        /** Check that all previous snapshot dependencies have inheritable, completed counts. */
+        /** Replanning under outer locks needs every external count, including those read from the global cache. */
         public boolean canRebuild(StatementContext statement) {
-            for (PreloadedRowCountKey key : snapshots.keySet()) {
+            for (PreloadedRowCountKey key : rebuildTables) {
                 PreloadedRowCount pinned = statement == null ? null : statement.preloadedRowCounts.get(key);
                 if (pinned == null || pinned.preset || !pinned.count.isPresent()) {
                     return false;

@@ -89,8 +89,8 @@ public class MTMVCache {
         if (rowCounts.canRebuild(statement)) {
             return null;
         }
-        // A direct MV query may not reference the external table. Keep the plan for property derivation
-        // and let the optimizer use the MV's own statistics instead of reloading under the outer locks.
+        // A direct query or rewrite candidate may be missing some of the MV's external row counts.
+        // Keep the plan for property derivation without reloading those counts under the outer locks.
         return new MTMVCache(logicalPlan, originalPlan, analyzedPlan, null, structInfo, true, null);
     }
 
