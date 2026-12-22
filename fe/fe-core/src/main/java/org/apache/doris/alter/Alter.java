@@ -50,6 +50,7 @@ import org.apache.doris.analysis.ReplaceTableClause;
 import org.apache.doris.analysis.RollupRenameClause;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.analysis.TableRenameClause;
+import org.apache.doris.backup.BackupHandler;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
@@ -684,6 +685,17 @@ public class Alter {
                 throw new UserException("Do not support replace with temporary table");
             }
             OlapTable olapNewTbl = (OlapTable) newTbl;
+            BackupHandler backupHandler = Env.getCurrentEnv().getBackupHandler();
+            if (backupHandler.isTableProtectedByMixedVersionRestore(db.getId(), origTable.getId())) {
+                throw new DdlException("The table [" + origTable.getName() + "] is created or modified by an active "
+                        + "restore job and cannot be replaced while the cluster has frontends without "
+                        + "cancel-by-id capability; please cancel the restore job first.");
+            }
+            if (backupHandler.isTableProtectedByMixedVersionRestore(db.getId(), olapNewTbl.getId())) {
+                throw new DdlException("The table [" + olapNewTbl.getName() + "] is created or modified by an active "
+                        + "restore job and cannot be replaced while the cluster has frontends without "
+                        + "cancel-by-id capability; please cancel the restore job first.");
+            }
             List<Table> tableList = Lists.newArrayList(origTable, newTbl);
             tableList.sort((Comparator.comparing(Table::getId)));
             MetaLockUtils.writeLockTablesOrMetaException(tableList);

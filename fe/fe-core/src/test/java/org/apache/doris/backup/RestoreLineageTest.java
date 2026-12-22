@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.Alter;
 import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.RestoreStmt;
 import org.apache.doris.analysis.ShowRestoreStmt;
@@ -49,6 +50,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -56,6 +58,7 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.TableInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
@@ -118,6 +121,7 @@ public class RestoreLineageTest {
         mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getBackupHandler()).thenReturn(new BackupHandler(env));
         Mockito.when(env.getSchemaChangeHandler()).thenReturn(Mockito.mock(SchemaChangeHandler.class));
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
         Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(db);
@@ -2297,12 +2301,16 @@ public class RestoreLineageTest {
     }
 
     @Test
-    public void testCancelAfterDownloadCleansByNameConsistentlyAcrossMasterOldFollowerAndNewFollower()
+    public void testMixedVersionCancelProtectsLoggedTablesHoldsDbWriteLockAndAlwaysCleansById()
             throws Exception {
-        // P1 mixed-version cancel: new master (cap 4) with an old follower (cap 3) and another new follower (cap 4).
-        // When DOWNLOAD has already logged restored objects, old follower will clean by name on CANCELLED replay.
-        // Master must detect the incapable FE, clean by name, and persist cancelCleanByName=true in the CANCELLED
-        // journal so upgraded followers also clean by name via BackupHandler#replayAddJob, keeping all FEs identical.
+        // Item 1 (P1): Never fall back to name-based cancel deletion for jobs prepared with rot (even if an FE is
+        // old or offline). Instead:
+        // 1) Active DOWNLOAD/COMMIT jobs expose loggedRestoredTableIds (rebuilt on failover in gsonPostProcess),
+        //    so BackupHandler#isTableProtectedByMixedVersionRestore blocks dropping those tables while an old/dead FE
+        //    exists (and allows dropping unrelated tables or once all other FEs report capability >= 4).
+        // 2) cancelInternal holds db.writeLock() across cleanMetaObjects(false) and logging CANCELLED so no
+        //    concurrent CREATE/RENAME/ADD PARTITION can be logged between master cleanup and CANCELLED.
+        // 3) Master and new followers always clean strictly by id, never touching a business replacement table.
         mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
         Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
         Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
@@ -2315,124 +2323,362 @@ public class RestoreLineageTest {
                 RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe));
 
-        // Scenario 1: restored table replaced by foreign table under the same name after DOWNLOAD.
         OlapTable restoredNewTbl = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
         long restoredTblId = tbl2.getId() + 50;
         Deencapsulation.setField(restoredNewTbl, "id", restoredTblId);
         db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
         Assertions.assertTrue(db.registerTable(restoredNewTbl));
 
-        OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+        OlapTable unrelatedTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+        Assertions.assertNotNull(unrelatedTbl);
+
         RestoreJob master = newJob(selfBackupJobInfo(V2), null, false);
         master.restoredTbls.add(restoredNewTbl);
         fixRestoredOlapTable(master, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
         Deencapsulation.setField(master, "state", RestoreJobState.DOWNLOAD);
+        master.refreshLoggedRestoredTableIds();
 
-        RestoreJob oldFollowerExisting = writeAndRead(master);
-        oldFollowerExisting.setEnv(env);
-        Deencapsulation.setField(oldFollowerExisting, "restoredOlapTables", null);
-        RestoreJob newFollowerExisting = writeAndRead(master);
-        newFollowerExisting.setEnv(env);
-        Assertions.assertNotNull(Deencapsulation.getField(newFollowerExisting, "restoredOlapTables"));
+        // Protection survives serialization/failover via gsonPostProcess() and distinguishes owned vs unrelated tables.
+        RestoreJob failoverMaster = writeAndRead(master);
+        failoverMaster.setEnv(env);
+        BackupHandler handler = new BackupHandler(env);
+        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), failoverMaster);
+        Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
+        Assertions.assertFalse(handler.isTableProtectedByMixedVersionRestore(db.getId(), unrelatedTbl.getId()));
 
-        // Replace restored table with foreign under the same name before cancel.
-        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
-        Assertions.assertTrue(db.registerTable(foreign));
-
-        Mockito.clearInvocations(editLog);
-        Assertions.assertTrue(master.cancel().ok());
-        Assertions.assertTrue((Boolean) Deencapsulation.getField(master, "cancelCleanByName"));
-        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
-
-        ArgumentCaptor<RestoreJob> cancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
-        Mockito.verify(editLog).logRestoreJob(cancelCaptor.capture());
-        RestoreJob persistedCancel = writeAndRead(cancelCaptor.getValue());
-        Assertions.assertTrue((Boolean) Deencapsulation.getField(persistedCancel, "cancelCleanByName"));
-
-        // Old follower replay drops by name (matches master).
-        foreign.unmarkDropped();
-        Assertions.assertTrue(db.registerTable(foreign));
-        oldFollowerExisting.replayCancel();
-        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
-
-        // New follower replays via BackupHandler#replayAddJob: applies cancelCleanByName and drops by name too.
-        foreign.unmarkDropped();
-        Assertions.assertTrue(db.registerTable(foreign));
-        BackupHandler followerHandler = new BackupHandler(env);
-        Deencapsulation.invoke(followerHandler, "addBackupOrRestoreJob", db.getId(), newFollowerExisting);
-        followerHandler.replayAddJob(persistedCancel);
-        Assertions.assertNull(db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
-
-        // Scenario 2: restored partition + dead observer (might come back as old FE) also cleans by name on all FEs.
+        // Also check dead observer keeps protection active, while all alive cap >= 4 FEs (even with stale self entry)
+        // lift the mixed-version drop restriction.
         Frontend deadObserverFe = makeFrontend(FrontendNodeType.OBSERVER, "fe_obs", "127.0.0.4", 9010, false,
                 RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, newFollowerFe, deadObserverFe));
+        Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
 
-        foreign.unmarkDropped();
-        Assertions.assertTrue(db.registerTable(foreign));
-        Partition restoredP2 = p2();
-        Partition foreignP2 = foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
-        Assertions.assertNotNull(foreignP2);
-
-        RestoreJob partMaster = newJob(selfBackupJobInfo(V2), null, false);
-        partMaster.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, restoredP2));
-        fixRestoredOlapTable(partMaster, CatalogMocker.TEST_TBL2_NAME, tbl2);
-        Deencapsulation.setField(partMaster, "state", RestoreJobState.DOWNLOAD);
-
-        RestoreJob partOldFollower = writeAndRead(partMaster);
-        partOldFollower.setEnv(env);
-        Deencapsulation.setField(partOldFollower, "restoredOlapTables", null);
-        RestoreJob partNewFollower = writeAndRead(partMaster);
-        partNewFollower.setEnv(env);
-
-        Mockito.clearInvocations(editLog);
-        Assertions.assertTrue(partMaster.cancel().ok());
-        Assertions.assertTrue((Boolean) Deencapsulation.getField(partMaster, "cancelCleanByName"));
-        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
-
-        ArgumentCaptor<RestoreJob> partCancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
-        Mockito.verify(editLog).logRestoreJob(partCancelCaptor.capture());
-        RestoreJob persistedPartCancel = writeAndRead(partCancelCaptor.getValue());
-        Assertions.assertTrue((Boolean) Deencapsulation.getField(persistedPartCancel, "cancelCleanByName"));
-
-        foreign.addPartition(foreignP2);
-        partOldFollower.replayCancel();
-        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
-
-        foreign.addPartition(foreignP2);
-        BackupHandler partFollowerHandler = new BackupHandler(env);
-        Deencapsulation.invoke(partFollowerHandler, "addBackupOrRestoreJob", db.getId(), partNewFollower);
-        partFollowerHandler.replayAddJob(persistedPartCancel);
-        Assertions.assertNull(foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME));
-
-        // Scenario 3: once every other FE is alive with capability >= 4, master and follower both clean by id and keep
-        // the replacement table intact (even if self's own Frontend entry has not been updated by heartbeat).
         Frontend staleSelfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, false, 0);
         Frontend aliveObserverFe = makeFrontend(FrontendNodeType.OBSERVER, "fe_obs", "127.0.0.4", 9010, true,
                 RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(staleSelfFe, newFollowerFe,
                 aliveObserverFe));
+        Assertions.assertFalse(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
 
-        RestoreJob upgradedMaster = newJob(selfBackupJobInfo(V2), null, false);
-        upgradedMaster.restoredTbls.add(restoredNewTbl);
-        fixRestoredOlapTable(upgradedMaster, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
-        Deencapsulation.setField(upgradedMaster, "state", RestoreJobState.DOWNLOAD);
-        RestoreJob upgradedFollower = writeAndRead(upgradedMaster);
-        upgradedFollower.setEnv(env);
+        // Switch back to mixed-version cluster and verify cancel holds db.writeLock() across cleanMetaObjects and
+        // editLog.logRestoreJob(CANCELLED), and clears protection afterwards.
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe));
+        boolean[] dbWriteLockedAtLog = new boolean[1];
+        Mockito.doAnswer(inv -> {
+            dbWriteLockedAtLog[0] = db.isWriteLockHeldByCurrentThread();
+            return null;
+        }).when(editLog).logRestoreJob(Mockito.any(RestoreJob.class));
+        try {
+            Assertions.assertTrue(failoverMaster.cancel().ok());
+            Assertions.assertTrue(dbWriteLockedAtLog[0],
+                    "db.writeLock must remain held until CANCELLED journal is logged");
+            Assertions.assertFalse(db.isWriteLockHeldByCurrentThread());
+            Assertions.assertNull(db.getTableNullable(restoredTblId));
+            Assertions.assertFalse(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
+        } finally {
+            Mockito.reset(editLog);
+        }
 
+        // Even if an FE is offline or old, cancel MUST strictly delete by id and never drop a business replacement
+        // table under the same name (Constraint #1 & #4).
+        OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
+        Assertions.assertTrue(db.registerTable(foreign));
+        RestoreJob masterWithOfflineFe = newJob(selfBackupJobInfo(V2), null, false);
+        masterWithOfflineFe.restoredTbls.add(restoredNewTbl);
+        fixRestoredOlapTable(masterWithOfflineFe, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+        Deencapsulation.setField(masterWithOfflineFe, "state", RestoreJobState.DOWNLOAD);
+        Assertions.assertTrue(masterWithOfflineFe.cancel().ok());
+        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+
+        // Restored partitions on an existing table survive full Gson serialization + BackupHandler.replayAddJob
+        // failover (without any manual refreshLoggedRestoredTableIds call) and remain protected in mixed-version clusters.
+        RestoreJob pendingPartJob = newJob(selfBackupJobInfo(V2), null, false);
+        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), pendingPartJob);
+
+        RestoreJob partJob = newJob(selfBackupJobInfo(V2), null, false);
+        partJob.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, p2()));
+        fixRestoredOlapTable(partJob, CatalogMocker.TEST_TBL2_NAME, tbl2);
+        Deencapsulation.setField(partJob, "state", RestoreJobState.COMMIT);
+
+        RestoreJob replayedPartJob = writeAndRead(partJob);
+        replayedPartJob.setEnv(env);
+        handler.replayAddJob(replayedPartJob);
+        Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), tbl2.getId()));
+    }
+
+    @Test
+    public void testMixedVersionRestoreBlocksDropRenameAndReplaceTableDdl() throws Exception {
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+        Frontend selfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Frontend oldFollowerFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_old", "127.0.0.2", 9010, true,
+                RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe));
+
+        OlapTable restoredOlapTbl = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        long restoredOlapId = tbl2.getId() + 70;
+        Deencapsulation.setField(restoredOlapTbl, "id", restoredOlapId);
+        restoredOlapTbl.setState(OlapTableState.RESTORE);
+        db.unregisterTable(CatalogMocker.TEST_TBL2_NAME);
+        Assertions.assertTrue(db.registerTable(restoredOlapTbl));
+
+        OlapTable normalTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+        Assertions.assertNotNull(normalTbl);
+        normalTbl.setState(OlapTableState.NORMAL);
+
+        View restoredView = new View(tbl2.getId() + 71, "restored_view", Lists.newArrayList());
+        Assertions.assertTrue(db.registerTable(restoredView));
+
+        RestoreJob activeJob = newJob(selfBackupJobInfo(V2), null, false);
+        activeJob.restoredTbls.add(restoredOlapTbl);
+        activeJob.restoredTbls.add(restoredView);
+        fixRestoredOlapTable(activeJob, CatalogMocker.TEST_TBL2_NAME, restoredOlapTbl);
+        Deencapsulation.setField(activeJob, "state", RestoreJobState.DOWNLOAD);
+        activeJob.refreshLoggedRestoredTableIds();
+
+        BackupHandler handler = new BackupHandler(env);
+        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), activeJob);
+        Mockito.when(env.getBackupHandler()).thenReturn(handler);
+
+        // 1) InternalCatalog.dropTable(..., force=true) blocks DROP TABLE FORCE and DROP VIEW on restored objects.
+        Mockito.when(catalog.getDbOrDdlException(db.getFullName())).thenReturn(db);
+        Mockito.doCallRealMethod().when(catalog).dropTable(Mockito.anyString(), Mockito.anyString(),
+                Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                Mockito.anyBoolean());
+        DdlException dropTableEx = Assertions.assertThrows(DdlException.class, () -> catalog.dropTable(
+                db.getFullName(), restoredOlapTbl.getName(), false, false, false, false, true));
+        Assertions.assertTrue(dropTableEx.getMessage().contains("cannot be dropped"), dropTableEx.getMessage());
+
+        DdlException dropViewEx = Assertions.assertThrows(DdlException.class, () -> catalog.dropTable(
+                db.getFullName(), restoredView.getName(), true, false, false, false, true));
+        Assertions.assertTrue(dropViewEx.getMessage().contains("cannot be dropped"), dropViewEx.getMessage());
+
+        // 2) Env.renameTable blocks renaming a restored View (which has no OlapTableState.RESTORE guard).
+        Mockito.doCallRealMethod().when(env).renameTable(Mockito.any(Database.class), Mockito.any(Table.class),
+                Mockito.anyString());
+        DdlException renameViewEx = Assertions.assertThrows(DdlException.class,
+                () -> env.renameTable(db, restoredView, "restored_view_renamed"));
+        Assertions.assertTrue(renameViewEx.getMessage().contains("cannot be renamed"), renameViewEx.getMessage());
+
+        // 3) Alter.processReplaceTable blocks swapping a NORMAL table with a restored OLAP table.
+        Alter alter = new Alter();
+        DdlException replaceEx = Assertions.assertThrows(DdlException.class,
+                () -> alter.processReplaceTable(db, normalTbl, restoredOlapTbl.getName(), true));
+        Assertions.assertTrue(replaceEx.getMessage().contains("cannot be replaced"), replaceEx.getMessage());
+
+        // Both restored objects stay intact in db under their original ids and names.
+        Assertions.assertSame(restoredOlapTbl, db.getTableNullable(restoredOlapTbl.getName()));
+        Assertions.assertSame(restoredView, db.getTableNullable(restoredView.getName()));
+        Assertions.assertSame(normalTbl, db.getTableNullable(normalTbl.getName()));
+    }
+
+    @Test
+    public void testMixedVersionAliasedUnpartitionedRestoreSkipsLineageAndTokenConsistently() throws Exception {
+        // Item 5 (P2): When an unpartitioned table (test_tbl) is restored as an alias (orders_new), its sole
+        // partition is renamed to orders_new. Older followers (cap < 4) look up the partition by original backup
+        // name "test_tbl" and skip stamping lineage/token. In a mixed-version cluster, master sets
+        // skipAliasedUnpartitionedLineage=true so master, old follower, and new follower all stay identical;
+        // once all other FEs are upgraded (cap >= 4), all nodes stamp lineage and state token normally.
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            OlapTable unpartTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+            Assertions.assertNotNull(unpartTbl);
+            long solePartId = CatalogMocker.TEST_SINGLE_PARTITION_ID;
+            Partition solePart = unpartTbl.getPartition(solePartId);
+            solePart.updateVersionForRestore(SRC_P1_VERSION);
+
+            BackupJobInfo unpartJobInfo = new BackupJobInfo();
+            unpartJobInfo.name = "snapshot_unpart_alias";
+            unpartJobInfo.backupTime = BACKUP_TIME;
+            unpartJobInfo.dbId = SRC_DB_ID;
+            unpartJobInfo.dbName = "src_db";
+            unpartJobInfo.success = true;
+            BackupOlapTableInfo unpartTblInfo = new BackupOlapTableInfo();
+            unpartTblInfo.id = SRC_TBL_ID + 1;
+            BackupPartitionInfo bp = partInfo(SRC_P1_ID, SRC_P1_VERSION);
+            bp.stateToken = TOKEN_P1;
+            unpartTblInfo.partitions.put(CatalogMocker.TEST_SINGLE_PARTITION_NAME, bp);
+            unpartJobInfo.backupOlapTableObjects.put(CatalogMocker.TEST_TBL_NAME, unpartTblInfo);
+            unpartJobInfo.setAlias(CatalogMocker.TEST_TBL_NAME, "orders_new");
+
+            db.unregisterTable(CatalogMocker.TEST_TBL_NAME);
+            unpartTbl.setName("orders_new");
+            Assertions.assertTrue(db.registerTable(unpartTbl));
+
+            Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+            Frontend selfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, true,
+                    RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+            Frontend oldFollowerFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_old", "127.0.0.2", 9010, true,
+                    RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+            Frontend newFollowerFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_new", "127.0.0.3", 9010, true,
+                    RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+
+            // Record rot keyed by backup partition name ("test_tbl") -> solePartId, matching checkAndPrepareMeta().
+            Map<String, RestoreJob.RestoredOlapTable> recorded = Maps.newHashMap();
+            RestoreJob.RestoredOlapTable rot = new RestoreJob.RestoredOlapTable(unpartTbl.getId());
+            rot.getPartitionIds().put(CatalogMocker.TEST_SINGLE_PARTITION_NAME, solePartId);
+            recorded.put(CatalogMocker.TEST_TBL_NAME, rot);
+
+            // Mixed-version cluster: master, new follower, and old follower all skip stamping the renamed sole part.
+            Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe));
+            RestoreJob mixedJob = newJob(unpartJobInfo, null, false);
+            Deencapsulation.setField(mixedJob, "restoredOlapTables", recorded);
+            ((com.google.common.collect.Table<Long, Long, Long>) Deencapsulation.getField(
+                    mixedJob, "restoredVersionInfo")).put(unpartTbl.getId(), solePartId, SRC_P1_VERSION);
+            forgetStamps(unpartTbl);
+
+            Mockito.clearInvocations(editLog);
+            Assertions.assertTrue(mixedJob.allTabletCommitted(false /* not replay */).ok());
+            Assertions.assertTrue((Boolean) Deencapsulation.getField(mixedJob, "skipAliasedUnpartitionedLineage"));
+            Assertions.assertNull(solePart.getRestoreLineage());
+            Assertions.assertNull(PartitionStateToken.effective(solePart));
+
+            ArgumentCaptor<RestoreJob> finishedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+            Mockito.verify(editLog).logRestoreJob(finishedCaptor.capture());
+            RestoreJob newFollowerReplayed = writeAndRead(finishedCaptor.getValue());
+            newFollowerReplayed.setEnv(env);
+            newFollowerReplayed.replayRun();
+            Assertions.assertNull(solePart.getRestoreLineage());
+            Assertions.assertNull(PartitionStateToken.effective(solePart));
+
+            RestoreJob oldFollowerReplayed = writeAndRead(finishedCaptor.getValue());
+            oldFollowerReplayed.setEnv(env);
+            Deencapsulation.setField(oldFollowerReplayed, "restoredOlapTables", null);
+            Deencapsulation.setField(oldFollowerReplayed, "skipAliasedUnpartitionedLineage", false);
+            oldFollowerReplayed.replayRun();
+            Assertions.assertNull(solePart.getRestoreLineage());
+            Assertions.assertNull(PartitionStateToken.effective(solePart));
+
+            // All-upgraded cluster: master and follower both stamp lineage and state token on the aliased sole part.
+            Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, newFollowerFe));
+            RestoreJob upgradedJob = newJob(unpartJobInfo, null, false);
+            Deencapsulation.setField(upgradedJob, "restoredOlapTables", recorded);
+            ((com.google.common.collect.Table<Long, Long, Long>) Deencapsulation.getField(
+                    upgradedJob, "restoredVersionInfo")).put(unpartTbl.getId(), solePartId, SRC_P1_VERSION);
+            forgetStamps(unpartTbl);
+
+            Mockito.clearInvocations(editLog);
+            Assertions.assertTrue(upgradedJob.allTabletCommitted(false /* not replay */).ok());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(upgradedJob, "skipAliasedUnpartitionedLineage"));
+            Assertions.assertNotNull(solePart.getRestoreLineage());
+            Assertions.assertEquals(TOKEN_P1, PartitionStateToken.effective(solePart));
+
+            ArgumentCaptor<RestoreJob> upgradedCaptor = ArgumentCaptor.forClass(RestoreJob.class);
+            Mockito.verify(editLog).logRestoreJob(upgradedCaptor.capture());
+            forgetStamps(unpartTbl);
+            RestoreJob upgradedFollower = writeAndRead(upgradedCaptor.getValue());
+            upgradedFollower.setEnv(env);
+            upgradedFollower.replayRun();
+            Assertions.assertNotNull(solePart.getRestoreLineage());
+            Assertions.assertEquals(TOKEN_P1, PartitionStateToken.effective(solePart));
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testAtomicCommitBlocksConcurrentRenameUntilAfterFinishedEditLogAndChecksReplayStatus()
+            throws Exception {
+        // Atomic restore sets the swapped-in table to NORMAL for query availability, but must keep
+        // inAtomicRestore set until FINISHED is durable in the edit log so concurrent DDLs (such as
+        // ALTER TABLE ... RENAME) cannot log ahead of FINISHED and break follower replay.
+        String originName = CatalogMocker.TEST_TBL2_NAME;
+        String aliasName = RestoreJob.tableAliasWithAtomicRestore(originName);
+
+        // Origin table (30302) + staging table (30002) in RESTORE state.
+        OlapTable originTbl = tbl2;
+        originTbl.setInAtomicRestore();
+        OlapTable stagingTbl = originTbl.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        long stagingId = originTbl.getId() - 300;
+        Deencapsulation.setField(stagingTbl, "id", stagingId);
+        stagingTbl.checkAndSetName(aliasName, false);
+        stagingTbl.setState(OlapTableState.RESTORE);
+        Assertions.assertTrue(db.registerTable(stagingTbl));
+
+        RestoreJob atomicJob = newJob(jobInfo, null, true);
+        fixRestoredOlapTable(atomicJob, originName, stagingTbl);
+
+        Deencapsulation.setField(env, "editLog", editLog);
+        mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
+        Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
+        mockedEnvStatic.when(Env::isStoredTableNamesLowerCase).thenReturn(false);
+        Mockito.doCallRealMethod().when(env).renameTable(Mockito.any(), Mockito.any(), Mockito.anyString());
+        Mockito.doCallRealMethod().when(env).replayRenameTable(Mockito.any());
+
+        boolean[] checkedAtLogTime = new boolean[1];
+        RestoreJob[] persistedFinished = new RestoreJob[1];
         Mockito.clearInvocations(editLog);
-        Assertions.assertTrue(upgradedMaster.cancel().ok());
-        Assertions.assertFalse((Boolean) Deencapsulation.getField(upgradedMaster, "cancelCleanByName"));
-        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+        Mockito.doAnswer(invocation -> {
+            RestoreJob logged = invocation.getArgument(0);
+            Assertions.assertEquals(RestoreJobState.FINISHED, logged.getState());
+            Assertions.assertFalse(atomicJob.isDone());
+            // Swapped-in table is already NORMAL for queries, yet still marked inAtomicRestore so DDL is blocked.
+            Table current = db.getTableNullable(originName);
+            Assertions.assertSame(stagingTbl, current);
+            Assertions.assertEquals(OlapTableState.NORMAL, stagingTbl.getState());
+            Assertions.assertTrue(stagingTbl.isInAtomicRestore());
 
-        ArgumentCaptor<RestoreJob> upgradedCancelCaptor = ArgumentCaptor.forClass(RestoreJob.class);
-        Mockito.verify(editLog).logRestoreJob(upgradedCancelCaptor.capture());
-        RestoreJob persistedUpgradedCancel = writeAndRead(upgradedCancelCaptor.getValue());
-        Assertions.assertFalse((Boolean) Deencapsulation.getField(persistedUpgradedCancel, "cancelCleanByName"));
+            DdlException ex = Assertions.assertThrows(DdlException.class,
+                    () -> env.renameTable(db, stagingTbl, "renamed"));
+            Assertions.assertTrue(ex.getMessage().contains("atomic restore"), ex.getMessage());
+            Mockito.verify(editLog, Mockito.never()).logTableRename(Mockito.any());
 
-        BackupHandler upgradedFollowerHandler = new BackupHandler(env);
-        Deencapsulation.invoke(upgradedFollowerHandler, "addBackupOrRestoreJob", db.getId(), upgradedFollower);
-        upgradedFollowerHandler.replayAddJob(persistedUpgradedCancel);
-        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+            persistedFinished[0] = writeAndRead(logged);
+            checkedAtLogTime[0] = true;
+            return null;
+        }).when(editLog).logRestoreJob(Mockito.any(RestoreJob.class));
+
+        Status st = atomicJob.allTabletCommitted(false /* not replay */);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertTrue(checkedAtLogTime[0]);
+        Assertions.assertTrue(atomicJob.isDone());
+        Assertions.assertEquals(RestoreJobState.FINISHED, atomicJob.getState());
+        Assertions.assertEquals(OlapTableState.NORMAL, stagingTbl.getState());
+        Assertions.assertFalse(stagingTbl.isInAtomicRestore());
+
+        // Once FINISHED is durable and inAtomicRestore is cleared, RENAME succeeds and logs after FINISHED.
+        ArgumentCaptor<TableInfo> renameCaptor = ArgumentCaptor.forClass(TableInfo.class);
+        env.renameTable(db, stagingTbl, "renamed");
+        Mockito.verify(editLog).logTableRename(renameCaptor.capture());
+        Assertions.assertSame(stagingTbl, db.getTableNullable("renamed"));
+        Assertions.assertNull(db.getTableNullable(originName));
+
+        // Follower replays FINISHED then RENAME: reaches identical metadata state as master.
+        Database followerDb = CatalogMocker.mockDb();
+        OlapTable followerOrigin = (OlapTable) followerDb.getTableNullable(CatalogMocker.TEST_TBL2_ID);
+        followerOrigin.setInAtomicRestore();
+        OlapTable followerStaging = followerOrigin.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        Deencapsulation.setField(followerStaging, "id", stagingId);
+        followerStaging.checkAndSetName(aliasName, false);
+        followerStaging.setState(OlapTableState.RESTORE);
+        Assertions.assertTrue(followerDb.registerTable(followerStaging));
+        Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(followerDb);
+        Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(followerDb);
+
+        RestoreJob followerJob = persistedFinished[0];
+        followerJob.setEnv(env);
+        followerJob.replayRun();
+        Assertions.assertTrue(followerJob.getStatus().ok(), followerJob.getStatus().toString());
+        Assertions.assertNull(followerDb.getTableNullable(followerOrigin.getId()));
+        Assertions.assertSame(followerStaging, followerDb.getTableNullable(originName));
+        Assertions.assertEquals(OlapTableState.NORMAL, followerStaging.getState());
+        Assertions.assertFalse(followerStaging.isInAtomicRestore());
+
+        env.replayRenameTable(renameCaptor.getValue());
+        Assertions.assertNull(followerDb.getTableNullable(originName));
+        Assertions.assertSame(followerStaging, followerDb.getTableNullable("renamed"));
+        Assertions.assertEquals(OlapTableState.NORMAL, followerStaging.getState());
+
+        // Defense in depth: if replayWaitingAllTabletsCommitted fails (e.g. staging table missing on replay),
+        // it must record the failure status instead of silently leaving Status.OK.
+        Database brokenFollowerDb = CatalogMocker.mockDb();
+        Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(brokenFollowerDb);
+        RestoreJob brokenReplay = writeAndRead(followerJob);
+        brokenReplay.setEnv(env);
+        brokenReplay.replayRun();
+        Assertions.assertFalse(brokenReplay.getStatus().ok());
+        Assertions.assertEquals(ErrCode.COMMON_ERROR, brokenReplay.getStatus().getErrCode());
     }
 }

@@ -5002,6 +5002,11 @@ public class Env {
                     OlapTable olapTable = (OlapTable) table;
                     olapTable.checkNormalStateForAlter();
                 }
+                if (getBackupHandler().isTableProtectedByMixedVersionRestore(db.getId(), table.getId())) {
+                    throw new DdlException("The table [" + table.getName() + "] is created or modified by an active "
+                            + "restore job and cannot be renamed while the cluster has frontends without "
+                            + "cancel-by-id capability; please cancel the restore job first.");
+                }
 
                 String oldTableName = table.getName();
                 if (Env.isStoredTableNamesLowerCase() && !Strings.isNullOrEmpty(newTableName)) {
@@ -6816,6 +6821,11 @@ public class Env {
                     // of them is logged: only a broken metadata gets here. Skip the partition, not the others.
                     LOG.warn("[INCONSISTENT META] partition {} of table {} does not exist, skip its state token",
                             entry.getKey(), olapTable.getId());
+                    continue;
+                }
+                if (PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
+                    LOG.info("partition {} of table {} is tainted or has pending index job, skip replaying state token",
+                            partition.getId(), olapTable.getId());
                     continue;
                 }
                 partition.setStateToken(entry.getValue().boundTo(partition));

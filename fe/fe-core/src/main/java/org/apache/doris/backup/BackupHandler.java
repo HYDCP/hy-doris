@@ -255,6 +255,15 @@ public class BackupHandler extends MasterDaemon implements Writable {
         return !jobsWithLocalSource.isEmpty();
     }
 
+    /**
+     * Whether dropping this table must be rejected because an active logged restore job owns it while the cluster
+     * has frontends without cancel-by-id capability (see {@link RestoreJob#isTableProtectedByMixedVersionCancel}).
+     */
+    public boolean isTableProtectedByMixedVersionRestore(long dbId, long tableId) {
+        AbstractJob job = getCurrentJob(dbId);
+        return job instanceof RestoreJob && ((RestoreJob) job).isTableProtectedByMixedVersionCancel(tableId);
+    }
+
     @VisibleForTesting
     Set<Long> getJobsWithLocalSource() {
         return Collections.unmodifiableSet(jobsWithLocalSource);
@@ -1442,12 +1451,6 @@ public class BackupHandler extends MasterDaemon implements Writable {
                 return;
             }
             existingJob.setEnv(env);
-            if (job instanceof RestoreJob) {
-                Preconditions.checkState(existingJob instanceof RestoreJob,
-                        "expected existing RestoreJob for cancelled restore job %s, got %s",
-                        job.getJobId(), existingJob.getClass().getSimpleName());
-                ((RestoreJob) existingJob).applyCancelJournal((RestoreJob) job);
-            }
             existingJob.replayCancel();
         } else if (!job.isPending()) {
             AbstractJob existingJob = getCurrentJob(job.getDbId());
@@ -1461,6 +1464,9 @@ public class BackupHandler extends MasterDaemon implements Writable {
             // for example: In restore job, PENDING will transfer to SNAPSHOTING, not DOWNLOAD.
             job.setEnv(env);
             job.replayRun();
+            if (job instanceof RestoreJob) {
+                ((RestoreJob) job).refreshLoggedRestoredTableIds();
+            }
         }
 
         addBackupOrRestoreJob(job.getDbId(), job);

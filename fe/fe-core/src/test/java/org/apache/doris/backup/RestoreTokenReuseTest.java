@@ -1422,6 +1422,84 @@ public class RestoreTokenReuseTest {
         assertAtomicDownloadsAll(job);
     }
 
+    @Test
+    public void testAtomicKeepByTokenWithKeptLoadDisabledFallsBackOnCapability1BackendAtSelection() {
+        // Item 3 (P2): When restore_reuse_kept_load_at_snapshot=false, capability 1 BEs make local-source snapshots
+        // returning snapshot_files without download_stats.local_source_tablets, which isLocalSourceSnapshotReport
+        // rejects as an ordinary snapshot. Fall back to full download at candidate selection instead of cancelling.
+        Config.enable_restore_atomic_reuse = true;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_reuse_kept_load_at_snapshot = false;
+
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        RestoreJob selectJob = atomicToSnapshoting(tokenBackupJobInfo());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, selectJob.getState());
+        Assertions.assertTrue(selectJob.getReuseResult().getDecisions().isEmpty());
+        assertAtomicDownloadsAll(selectJob);
+    }
+
+    @Test
+    public void testAtomicKeepByTokenWithKeptLoadDisabledFallsBackOnCapability1BackendWhenDecisionsFixed() {
+        // BE2 starts at capability 3, downgrades to capability 1 before decisions are fixed -> DOWNLOAD_BACKEND.
+        Config.enable_restore_atomic_reuse = true;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_reuse_kept_load_at_snapshot = false;
+
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        RestoreJob downgradeJob = prepare(newAtomicJob(tokenBackupJobInfo()));
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        Deencapsulation.invoke(downgradeJob, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, downgradeJob.getState());
+        for (RestoreReuseResult.Decision decision : downgradeJob.getReuseResult().getDecisions()) {
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        assertAtomicDownloadsAll(downgradeJob);
+    }
+
+    @Test
+    public void testAtomicKeepByTokenWithKeptLoadEnabledStillKeepsOnCapability1Backend() {
+        // Control: with default restore_reuse_kept_load_at_snapshot=true, capability 1 BE still keeps by token.
+        Config.enable_restore_atomic_reuse = true;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_reuse_kept_load_at_snapshot = true;
+
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        RestoreJob defaultJob = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Deencapsulation.invoke(defaultJob, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, defaultJob.getState());
+        Assertions.assertEquals(2, defaultJob.getReuseResult().getKeptPartitions());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertFalse(snapshots.isEmpty());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertTrue(task.isRestoreLocalSource());
+            Assertions.assertTrue(task.isRestoreKeptLoad());
+        }
+    }
+
+    @Test
+    public void testAtomicKeepMidJobKeptLoadToggleStaysConsistentForCapability1Backend() {
+        // If restore_reuse_kept_load_at_snapshot is flipped from true to false after candidate selection, the job
+        // uses its captured value consistently across decision fixing and snapshot task creation so a capability 1
+        // BE is never sent restoreKeptLoad=false unexpectedly.
+        Config.enable_restore_atomic_reuse = true;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_reuse_kept_load_at_snapshot = true;
+
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        RestoreJob job = prepare(newAtomicJob(tokenBackupJobInfo()));
+        Config.restore_reuse_kept_load_at_snapshot = false;
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertFalse(snapshots.isEmpty());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertTrue(task.isRestoreLocalSource());
+            Assertions.assertTrue(task.isRestoreKeptLoad());
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // what changed since the candidates were judged, when the decisions are fixed
     // ---------------------------------------------------------------------------------------------

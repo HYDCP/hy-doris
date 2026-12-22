@@ -1891,6 +1891,45 @@ public class IndexChangeJobTest {
             freshJob.omitStateTokenOfTaintedPartitions();
             Assert.assertEquals("aaaa", freshInfo.getOlapTableInfo(olapTable.getName())
                     .getPartInfo(livePart.getName()).stateToken);
+
+            // Dynamic config increase: an index job finishes after createTime and is purged while
+            // history_job_keep_max_second is short (10s); then admin raises history_job_keep_max_second to 7 days.
+            // SchemaChangeHandler's purged-job watermark must still cause the backup to omit its stale token.
+            Config.history_job_keep_max_second = 10;
+            givePartitionStateToken(masterEnv);
+            OlapTable copiedDynamic = olapTable.selectiveCopy(null, MaterializedIndex.IndexExtState.VISIBLE, true);
+            BackupMeta dynamicMeta = new BackupMeta(Lists.newArrayList(copiedDynamic), Lists.newArrayList());
+            BackupJobInfo dynamicInfo = BackupJobInfo.fromCatalog(3L, "l_dyn", db.getFullName(), db.getId(),
+                    BackupContent.ALL, dynamicMeta, snapshots, Maps.newHashMap());
+
+            long now = System.currentTimeMillis();
+            long dynamicCreateTime = now - 30_000L;
+            IndexChangeJob purgedJob = createBuildIndexJob(schemaChangeHandler);
+            purgedJob.setFinishedTimeMs(now - 20_000L);
+            purgedJob.setJobState(IndexChangeJob.JobState.FINISHED);
+            Deencapsulation.invoke(schemaChangeHandler, "clearExpireFinishedOrCancelledIndexChangeJobs");
+            Assert.assertFalse(schemaChangeHandler.getIndexChangeJobs().containsKey(purgedJob.getJobId()));
+            Assert.assertTrue(schemaChangeHandler.hasPurgedIndexChangeJobSince(dynamicCreateTime));
+
+            // Advance live partition version and raise history_job_keep_max_second to 7 days.
+            livePart.updateVisibleVersionAndTime(livePart.getVisibleVersion() + 1, System.currentTimeMillis());
+            livePart.setStateToken(new PartitionStateToken("dddd", livePart.getVisibleVersion(),
+                    livePart.getVisibleVersionTime()));
+            Config.history_job_keep_max_second = 7 * 86400;
+
+            BackupJob dynamicJob = new BackupJob();
+            Deencapsulation.setField(dynamicJob, "env", masterEnv);
+            Deencapsulation.setField(dynamicJob, "dbId", db.getId());
+            Deencapsulation.setField(dynamicJob, "createTime", dynamicCreateTime);
+            Deencapsulation.setField(dynamicJob, "backupMeta", dynamicMeta);
+            Deencapsulation.setField(dynamicJob, "jobInfo", dynamicInfo);
+
+            dynamicJob.omitStateTokenInBackupMeta();
+            Assert.assertNull(PartitionStateToken.effective(
+                    copiedDynamic.getPartition(CatalogTestUtil.testPartitionId1)));
+            dynamicJob.omitStateTokenOfTaintedPartitions();
+            Assert.assertNull(dynamicInfo.getOlapTableInfo(olapTable.getName())
+                    .getPartInfo(livePart.getName()).stateToken);
         } finally {
             Config.restore_state_token_track = origTrack;
             Config.history_job_keep_max_second = origKeep;

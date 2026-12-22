@@ -402,6 +402,7 @@ public class PartitionStateTokenInvalidateTest {
         env.replaySetPartitionStateToken(new PartitionStateTokenLog(db.getId(), table.getId(), tokens));
         Assertions.assertTrue(PartitionStateToken.isTainted(partition));
         // a partition that does not exist is skipped, not the others
+        partition.setStateToken(PartitionStateToken.invalid());
         tokens.clear();
         tokens.put(99999L, new PartitionStateToken("gggg", version, 1234L));
         tokens.put(partition.getId(), new PartitionStateToken("hhhh", version, 1234L));
@@ -889,6 +890,19 @@ public class PartitionStateTokenInvalidateTest {
         partition.setStateToken(PartitionStateToken.invalid());
         env.replaySetPartitionStateToken(log);
         Assertions.assertEquals("cccc", PartitionStateToken.effective(partition));
+
+        // Item 4 (P2): Replaying OP_SET_PARTITION_STATE_TOKEN from an older master must not overwrite a local taint
+        // (e.g. RECOVER PARTITION taints on new follower while old master only invalidated) or a pending index job.
+        PartitionStateToken.taint(partition);
+        env.replaySetPartitionStateToken(log);
+        Assertions.assertTrue(PartitionStateToken.isTainted(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
+
+        partition.setStateToken(null);
+        PartitionStateToken.addPendingIndexJob(partition, 17L);
+        env.replaySetPartitionStateToken(log);
+        Assertions.assertEquals(Sets.newHashSet(17L), PartitionStateToken.getPendingIndexJobIds(partition));
+        Assertions.assertNull(PartitionStateToken.effective(partition));
     }
 
     @Test

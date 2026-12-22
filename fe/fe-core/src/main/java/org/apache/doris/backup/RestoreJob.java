@@ -253,6 +253,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     private RestoreDownloadStats downloadStats;
     private Set<Pair<Long, Long>> manifestDigestCheckedReplicas = Sets.newHashSet();
 
+    // Whether atomic kept partitions load their local source during SNAPSHOTING instead of COMMITTING,
+    // captured when reuse candidates are selected so mid-job config changes cannot mismatch capability checks
+    // and snapshot task flags. Null for jobs serialized before this field existed (falls back to config).
+    @SerializedName("klat")
+    private Boolean keptLoadAtSnapshot;
+
     // The outcome of partition level reuse: the partitions that keep their local data, and the reason of each
     // decision. Null if partition level reuse is not enabled. Fixed when VERIFYING ends (it is in the edit log
     // written when entering DOWNLOAD), kept after the job finishes.
@@ -283,11 +289,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     // as that frontend did. Not null (also if empty) once this build has prepared it, until the job is cancelled.
     @SerializedName("rot")
     private Map<String, RestoredOlapTable> restoredOlapTables;
-    // Whether the master cleaned restored objects by name on cancel (to stay consistent with an older follower or
-    // observer that does not support cancel-by-id). Persisted in the CANCELLED journal and applied to the existing
-    // DOWNLOAD/COMMIT job on replay (BackupHandler#replayAddJobInternal) so upgraded followers replay identically.
-    @SerializedName("ccbn")
-    private boolean cancelCleanByName = false;
+    // Whether the master skipped stamping lineage and state token on aliased unpartitioned tables (whose sole
+    // partition name no longer matches the backup partition name) for mixed-version compatibility with older
+    // followers that look up partitions by original backup name in stampRestoreLineage.
+    @SerializedName("saul")
+    private boolean skipAliasedUnpartitionedLineage = false;
+    // Table ids created or modified by this job once the DOWNLOAD journal is logged, used lock-free by
+    // InternalCatalog#dropTable to prevent dropping active restored tables while older frontends without
+    // cancel-by-id capability exist in the cluster. Immutable, replaced as a whole, rebuilt in gsonPostProcess().
+    private volatile Set<Long> loggedRestoredTableIds = Collections.emptySet();
 
     // The ids of the staging partitions of an atomic restore whose data is loaded from a local source (kept or
     // incrementally appended partitions): the tablet scheduler must not repair their replicas by clone while the job
@@ -305,7 +315,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend. A node of
     // an old version reports none (0), a node which keeps a partition by its state token only (the local source
     // snapshot and the load of a kept partition by the snapshot task) reports 1, a node with digest + incremental
-    // append reports 3, and this FE build (which also supports cancel-by-id and ccbn replay) reports 4.
+    // append reports 3, and this FE build (which also supports cancel-by-id and id-based lineage stamping) reports 4.
     public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 4;
     // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
     // enough to keep a partition by its state token.
@@ -2003,7 +2013,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                     }
                     if (atomicDecision != null) {
                         task.setRestoreLocalSource(true);
-                        if (atomicDecision.kept && Config.restore_reuse_kept_load_at_snapshot) {
+                        if (atomicDecision.kept && isKeptLoadAtSnapshotEnabled()) {
                             // loaded into the staging tablet by the snapshot task, the move only confirms it
                             task.setRestoreKeptLoad(true);
                         }
@@ -2726,6 +2736,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             if (clearsTaint) {
                 clearTaintOfDownloadedPartitions(tablesToClearTaint);
             }
+            // Mark newly restored tables as protected before releasing db.readLock() so a mixed-version DROP FORCE
+            // cannot race ahead of DOWNLOAD/CANCELLED.
+            refreshLoggedRestoredTableIds();
             // A journal left to the flusher keeps the locks until it has been written, see logDownloadJournal(), and
             // so do the write locks of the tables whose taint has been cleared, which only such a journal has.
             env.getEditLog().logRestoreJob(journal, serializedTables != null ? unlock : () -> { });
@@ -3338,8 +3351,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         // Use the same time on replay, it is persisted as the finished time of the job.
         long commitTime = isReplay ? finishedTime : System.currentTimeMillis();
         if (!isReplay) {
-            // persisted with the job finished, see stampStateToken
+            // persisted with the job finished, see stampStateToken and stampRestoreLineage
             stampStateTokens = Config.restore_state_token_track;
+            skipAliasedUnpartitionedLineage = findFrontendWithoutCancelByIdCapability() != null;
         }
         stampRestoreLineage(db, commitTime);
 
@@ -3378,6 +3392,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             // tables are still in RESTORE state.
             setTableStateToNormalAndUpdateProperties(db, true, false);
             state = RestoreJobState.FINISHED;
+            loggedRestoredTableIds = Collections.emptySet();
 
             // Only send release snapshot tasks after the job is finished.
             releaseSnapshots(savedSnapshotInfos, true);
@@ -3385,6 +3400,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         if (isReplay) {
             setTableStateToNormalAndUpdateProperties(db, true, true);
             clearLocalSourceStagingPartitions();
+            loggedRestoredTableIds = Collections.emptySet();
         }
 
         LOG.info("job is finished. is replay: {}. {}", isReplay, this);
@@ -3594,7 +3610,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     }
 
     private void replayWaitingAllTabletsCommitted() {
-        allTabletCommitted(true /* is replay */);
+        Status st = allTabletCommitted(true /* is replay */);
+        if (!st.ok()) {
+            LOG.error("[INCONSISTENT META] replayWaitingAllTabletsCommitted failed, status: {}. {}", st, this);
+            status = st;
+        }
     }
 
     public List<String> getBriefInfo() {
@@ -3816,6 +3836,19 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         return findReplicaBackendReject(localPart, RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
     }
 
+    private boolean isKeptLoadAtSnapshotEnabled() {
+        return keptLoadAtSnapshot != null ? keptLoadAtSnapshot : Config.restore_reuse_kept_load_at_snapshot;
+    }
+
+    // Required BE capability for an atomic kept partition: capability 1 BEs support restore_local_source with
+    // restore_kept_load=true (empty snapshot_files), but when restore_reuse_kept_load_at_snapshot is false they
+    // return snapshot_files without download_stats.local_source_tablets (added in capability 3), which
+    // isLocalSourceSnapshotReport would treat as an ordinary snapshot and cancel the job.
+    private int requiredBackendCapabilityForAtomicKeep() {
+        return isKeptLoadAtSnapshotEnabled()
+                ? RESTORE_REUSE_CAPABILITY_MIN_REQUIRED : RESTORE_REUSE_CAPABILITY_DIGEST;
+    }
+
     /**
      * Like {@link #findReplicaBackendReject(Partition)}, for the capability that the way the partition is restored
      * needs of the backends of its replicas: RESTORE_REUSE_CAPABILITY_MIN_REQUIRED for a partition that keeps its
@@ -3869,6 +3902,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         reuseCandidates.clear();
         reuseResult = null;
         atomicTabletBases = tabletBases;
+        keptLoadAtSnapshot = Config.restore_reuse_kept_load_at_snapshot;
         Set<Pair<Long, Long>> keys = Sets.newHashSet();
         if (!Config.enable_restore_partition_reuse || Config.isCloudMode()
                 || (isAtomicRestore && !Config.enable_restore_atomic_reuse)
@@ -4607,10 +4641,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             }
             if (candidate.atomic || candidate.incremental) {
                 // Atomic restore or incremental append: the increment is appended by what only the capability of the
-                // digest understands, and the digests that were reported do not tell that a backend is of an older
-                // version now.
-                String backendReject = findReplicaBackendReject(part, candidate.incremental
-                        ? RESTORE_REUSE_CAPABILITY_DIGEST : RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+                // digest understands, and atomic keep without kept-load-at-snapshot also needs capability 3 stats.
+                int requiredCapability = candidate.incremental
+                        ? RESTORE_REUSE_CAPABILITY_DIGEST : requiredBackendCapabilityForAtomicKeep();
+                String backendReject = findReplicaBackendReject(part, requiredCapability);
                 if (backendReject != null) {
                     LOG.warn("restore reuse: a replica of partition {}.{} is on a backend that can not take part in "
                             + "the reuse ({}), download it. job: {}", candidate.tableName, candidate.partitionName,
@@ -4801,7 +4835,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         in.localTable = localTbl;
         in.localPartition = localPart;
         if (isAtomicRestore) {
-            in.replicaBackendReject = findReplicaBackendReject(localPart);
+            in.replicaBackendReject = findReplicaBackendReject(localPart, requiredBackendCapabilityForAtomicKeep());
         }
         in.localStateToken = PartitionStateToken.effective(localPart);
         in.backupStateToken = partInfo.stateToken;
@@ -5223,6 +5257,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 olapTbl.setRestoreSource(new RestoreSource(jobInfo.dbId, tblInfo.id,
                         jobInfo.getSrcClusterIdOrUnknown()));
                 for (Map.Entry<String, BackupPartitionInfo> partEntry : tblInfo.partitions.entrySet()) {
+                    if (skipAliasedUnpartitionedLineage && !olapTbl.isPartitionedTable()
+                            && olapTbl.getPartition(partEntry.getKey(), false) == null) {
+                        continue;
+                    }
                     Partition part = findRestoredPartition(olapTbl, tblEntry.getKey(), partEntry.getKey());
                     if (part == null) {
                         continue;
@@ -5552,42 +5590,63 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             }
         }
 
-        cleanMetaObjects(isReplay);
-
         if (!isReplay) {
-            restoredPartitions.clear();
-            restoredTbls.clear();
-            restoredResources.clear();
-            // fixed where the job was prepared, and the job is cancelled: nothing is stamped by it
-            restoredOlapTables = null;
-            clearReuseWorkingState();
+            boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
+                    && !isDownloadJournalSkipped;
+            boolean lockDbForCancel = isRestoredObjectsLogged
+                    && (!restoredTbls.isEmpty() || !restoredPartitions.isEmpty());
+            List<Table> savedRestoredTbls = Lists.newArrayList(restoredTbls);
+            List<Pair<String, Partition>> savedRestoredPartitions = Lists.newArrayList(restoredPartitions);
+            Database dbForCancel = lockDbForCancel ? env.getInternalCatalog().getDbNullable(dbId) : null;
+            boolean dbWriteLocked = dbForCancel != null && dbForCancel.writeLockIfExist();
+            com.google.common.collect.Table<Long, Long, SnapshotInfo> savedSnapshotInfos;
+            try {
+                cleanMetaObjects(false);
 
-            // backupMeta is useless
-            backupMeta = null;
+                restoredPartitions.clear();
+                restoredTbls.clear();
+                restoredResources.clear();
+                // fixed where the job was prepared, and the job is cancelled: nothing is stamped by it
+                restoredOlapTables = null;
+                clearReuseWorkingState();
 
-            if (state == RestoreJobState.DOWNLOADING && manifestCheck == null) {
-                // keep the partial result of the manifest check for SHOW RESTORE
-                manifestCheck = computeManifestCheck();
+                // backupMeta is useless
+                backupMeta = null;
+
+                if (state == RestoreJobState.DOWNLOADING && manifestCheck == null) {
+                    // keep the partial result of the manifest check for SHOW RESTORE
+                    manifestCheck = computeManifestCheck();
+                }
+                releaseManifestCheckReplicas();
+                if (state == RestoreJobState.DOWNLOADING) {
+                    fixDownloadStats();
+                }
+                savedSnapshotInfos = snapshotInfos;
+                snapshotInfos = HashBasedTable.create();
+                fileMapping.clear();
+                jobInfo.releaseSnapshotInfo();
+                createReplicasTimeStamp = -1;
+
+                RestoreJobState curState = state;
+                finishedTime = System.currentTimeMillis();
+                state = RestoreJobState.CANCELLED;
+                clearLocalSourceStagingPartitions();
+                loggedRestoredTableIds = Collections.emptySet();
+                // Hold db.writeLock() across cleanMetaObjects(false) and logging CANCELLED when restored objects
+                // were logged in DOWNLOAD, so no concurrent CREATE/RENAME/ADD PARTITION can be logged between
+                // master cleanup and the CANCELLED edit log.
+                env.getEditLog().logRestoreJob(this);
+
+                LOG.info("finished to cancel restore job. current state: {}. is replay: {}. {}",
+                        curState.name(), isReplay, this);
+            } finally {
+                if (dbWriteLocked) {
+                    dbForCancel.writeUnlock();
+                }
             }
-            releaseManifestCheckReplicas();
-            if (state == RestoreJobState.DOWNLOADING) {
-                fixDownloadStats();
-            }
-            com.google.common.collect.Table<Long, Long, SnapshotInfo> savedSnapshotInfos = snapshotInfos;
-            snapshotInfos = HashBasedTable.create();
-            fileMapping.clear();
-            jobInfo.releaseSnapshotInfo();
-            createReplicasTimeStamp = -1;
 
-            RestoreJobState curState = state;
-            finishedTime = System.currentTimeMillis();
-            state = RestoreJobState.CANCELLED;
-            clearLocalSourceStagingPartitions();
-            // log
-            env.getEditLog().logRestoreJob(this);
-
-            LOG.info("finished to cancel restore job. current state: {}. is replay: {}. {}",
-                    curState.name(), isReplay, this);
+            // External metadata cleanup (e.g., cloud meta-service RPCs) runs outside db.writeLock().
+            cleanExternalMetaObjects(savedRestoredTbls, savedRestoredPartitions);
 
             // Send release snapshot tasks after log restore job, so that the snapshot won't be released
             // before the cancelled restore job is persisted.
@@ -5596,12 +5655,47 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         }
 
         // replay
+        cleanMetaObjects(true);
+        cleanExternalMetaObjects(restoredTbls, restoredPartitions);
         clearLocalSourceStagingPartitions();
+        loggedRestoredTableIds = Collections.emptySet();
         LOG.info("finished to cancel restore job. is replay: {}. {}", isReplay, this);
     }
 
-    void applyCancelJournal(RestoreJob cancelJournal) {
-        this.cancelCleanByName = cancelJournal.cancelCleanByName;
+    @VisibleForTesting
+    void refreshLoggedRestoredTableIds() {
+        if (state == RestoreJobState.FINISHED || state == RestoreJobState.CANCELLED
+                || state.ordinal() < RestoreJobState.DOWNLOAD.ordinal() || isDownloadJournalSkipped) {
+            loggedRestoredTableIds = Collections.emptySet();
+            return;
+        }
+        Set<Long> ids = Sets.newHashSet();
+        for (Table tbl : restoredTbls) {
+            if (tbl.getType() == TableType.OLAP || tbl.getType() == TableType.VIEW) {
+                ids.add(tbl.getId());
+            }
+        }
+        if (!restoredPartitions.isEmpty() && restoredOlapTables != null) {
+            Map<Long, Long> tableIdByPartId = buildTableIdByRestoredPartitionId();
+            for (Pair<String, Partition> entry : restoredPartitions) {
+                Long tblId = tableIdByPartId.get(entry.second.getId());
+                Preconditions.checkState(tblId != null,
+                        "restored partition %s (%s) missing from restoredOlapTables",
+                        entry.second.getName(), entry.second.getId());
+                ids.add(tblId);
+            }
+        }
+        loggedRestoredTableIds = ids.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(ids);
+    }
+
+    /**
+     * Whether dropping this table must be rejected while the cluster still has older frontends without cancel-by-id
+     * capability: an older follower replays CANCELLED by name, so allowing DROP FORCE + RENAME on a table owned by
+     * an active DOWNLOAD/COMMIT restore job could make the older follower delete the replacement table. Lock-free.
+     */
+    public boolean isTableProtectedByMixedVersionCancel(long tableId) {
+        return !isDone() && loggedRestoredTableIds.contains(tableId)
+                && findFrontendWithoutCancelByIdCapability() != null;
     }
 
     // The first frontend (observers included, as they replay edit logs too) that may replay a CANCELLED restore
@@ -5622,6 +5716,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         return null;
     }
 
+    protected void cleanExternalMetaObjects(List<Table> savedRestoredTbls,
+            List<Pair<String, Partition>> savedRestoredPartitions) {
+        // Subclasses (e.g., CloudRestoreJob) override to perform external RPC cleanup outside db.writeLock().
+    }
+
     protected void cleanMetaObjects(boolean isReplay) {
 
         // clean restored objs
@@ -5633,23 +5732,14 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             // The FEs that replay the journals register the restored objects with the DOWNLOAD journal. Once it has
             // been logged, a legacy job prepared without restoredOlapTables removes them as older FEs do when they
             // replay the cancel (by name, and only OLAP tables and views), so followers upgraded before the master
-            // stay consistent with the older master. Similarly, when any other FE (follower or observer) is not alive
-            // or has capability < RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID, the master cleans by name and persists
-            // cancelCleanByName in the CANCELLED journal so both old and upgraded followers execute the exact same
-            // cleanup without metadata divergence. Once every FE supports cancel-by-id (or before DOWNLOAD is logged),
-            // restored tables and partitions are removed by id so a concurrent DROP TABLE FORCE + RENAME replacement
-            // is never touched on either master or follower replay.
+            // stay consistent with the older master. A job prepared by this build (restoredOlapTables != null), or
+            // any job before DOWNLOAD is logged, always removes restored tables and partitions strictly by id so a
+            // business replacement table or partition is never deleted. Mixed-version safety with older followers is
+            // enforced by rejecting drops on logged restored tables while incapable frontends exist and holding
+            // db.writeLock() across cleanMetaObjects(false) and logging CANCELLED.
             boolean isRestoredObjectsLogged = state.ordinal() >= RestoreJobState.DOWNLOAD.ordinal()
                     && !isDownloadJournalSkipped;
-            if (!isReplay && isRestoredObjectsLogged && restoredOlapTables != null) {
-                String incapableFe = findFrontendWithoutCancelByIdCapability();
-                if (incapableFe != null) {
-                    cancelCleanByName = true;
-                    LOG.info("cancel restore job {} cleans restored objects by name for mixed-version compatibility "
-                            + "with {}", jobId, incapableFe);
-                }
-            }
-            boolean cleanByName = isRestoredObjectsLogged && (restoredOlapTables == null || cancelCleanByName);
+            boolean cleanByNameForLegacyJob = isRestoredObjectsLogged && restoredOlapTables == null;
 
             // remove restored tbls
             for (Table restoreTbl : restoredTbls) {
@@ -5676,7 +5766,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                                     }
                                 }
                             }
-                            if (cleanByName) {
+                            if (cleanByNameForLegacyJob) {
                                 db.unregisterTable(restoreTbl.getName());
                             } else {
                                 db.unregisterTable(restoreTbl.getId());
@@ -5692,7 +5782,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
             }
 
             // remove restored partitions
-            Map<Long, Long> tableIdByRestoredPartId = (!cleanByName && !restoredPartitions.isEmpty())
+            Map<Long, Long> tableIdByRestoredPartId = (!cleanByNameForLegacyJob && !restoredPartitions.isEmpty())
                     ? buildTableIdByRestoredPartitionId() : null;
             for (Pair<String, Partition> entry : restoredPartitions) {
                 Table tbl;
@@ -5712,7 +5802,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                 LOG.info("remove restored partition in table {} when cancelled: {}",
                         restoreTbl.getName(), entry.second.getName());
                 try {
-                    if (cleanByName) {
+                    if (cleanByNameForLegacyJob) {
                         restoreTbl.dropPartitionAndReserveTablet(entry.second.getName());
                     } else {
                         Partition currentPart = restoreTbl.getPartition(entry.second.getId());
@@ -5996,7 +6086,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
                     db.unregisterTable(originName);
                     db.registerTable(newOlapTbl);
 
-                    // set the olap table state to normal immediately for querying
+                    // Keep DDL blocked on the newly swapped-in table until the FINISHED edit log is durable and
+                    // setTableStateToNormalAndUpdateProperties() clears inAtomicRestore, while setting state to
+                    // NORMAL immediately so queries remain available during atomic restore.
+                    if (!isReplay) {
+                        newOlapTbl.setInAtomicRestore();
+                    }
                     newOlapTbl.setState(OlapTableState.NORMAL);
                     LOG.info(
                             "restore with replace table {} name to {}, and set state to normal, origin table={}"
@@ -6290,6 +6385,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
         // handler learns about it when it adds the job (BackupHandler.addBackupOrRestoreJob).
         if (state != RestoreJobState.FINISHED && state != RestoreJobState.CANCELLED) {
             localSourceStagingPartitions = computeLocalSourceStagingPartitions(reuseResult);
+            refreshLoggedRestoredTableIds();
         }
     }
 

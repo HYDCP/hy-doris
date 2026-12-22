@@ -130,6 +130,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -153,6 +154,10 @@ public class SchemaChangeHandler extends AlterHandler {
 
     // queue of inverted index job
     public ConcurrentMap<Long, IndexChangeJob> indexChangeJobs = Maps.newConcurrentMap();
+    // High-water mark of finishedTimeMs among index change jobs purged by
+    // clearExpireFinishedOrCancelledIndexChangeJobs. Prevents missing expired history when
+    // Config.history_job_keep_max_second is increased after pruning.
+    private final AtomicLong maxPurgedIndexChangeJobFinishedTimeMs = new AtomicLong(-1L);
 
     public final Map<Long, IndexChangeJob> activeIndexChangeJob = Maps.newConcurrentMap();
 
@@ -2932,6 +2937,9 @@ public class SchemaChangeHandler extends AlterHandler {
         while (iterator.hasNext()) {
             IndexChangeJob indexChangeJob = iterator.next().getValue();
             if (indexChangeJob.isExpire()) {
+                // Record the high-water mark before removing the job from indexChangeJobs so concurrent backup readers
+                // that read indexChangeJobs first and then check the watermark cannot miss both.
+                maxPurgedIndexChangeJobFinishedTimeMs.accumulateAndGet(indexChangeJob.getFinishedTimeMs(), Math::max);
                 iterator.remove();
                 LOG.info("remove expired inverted index job {}. finish at {}",
                         indexChangeJob.getJobId(), TimeUtils.longToTimeString(indexChangeJob.getFinishedTimeMs()));
@@ -3388,6 +3396,14 @@ public class SchemaChangeHandler extends AlterHandler {
      */
     public Map<Long, Set<Long>> getPartitionIdsOfIndexChangeJobsSince(long sinceMs) {
         return getPartitionIdsOfIndexChangeJobs(job -> job.mayChangeIndexFilesSince(sinceMs));
+    }
+
+    /**
+     * Whether any finished/cancelled inverted index job with finishedTimeMs >= sinceMs has already been pruned from
+     * {@link #indexChangeJobs}. Lock-free; survives dynamic increases of {@code Config.history_job_keep_max_second}.
+     */
+    public boolean hasPurgedIndexChangeJobSince(long sinceMs) {
+        return sinceMs > 0 && maxPurgedIndexChangeJobFinishedTimeMs.get() >= sinceMs;
     }
 
     private Map<Long, Set<Long>> getPartitionIdsOfIndexChangeJobs(Predicate<IndexChangeJob> filter) {

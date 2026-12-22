@@ -1150,8 +1150,8 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
         if (backupMeta == null || getContent() != BackupContent.ALL) {
             return;
         }
-        boolean historyExpired = isIndexJobHistoryPotentiallyExpired();
         Map<Long, Set<Long>> partitionIdsOfJobs = null;
+        Boolean historyExpired = null;
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         for (Table tbl : backupMeta.getTables().values()) {
             if (!(tbl instanceof OlapTable)) {
@@ -1168,6 +1168,12 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
             if (!hasAnyToken) {
                 continue;
             }
+            if (partitionIdsOfJobs == null) {
+                // Read active/retained index jobs BEFORE checking the purged watermark (which is updated before
+                // removal) so a concurrent purge cannot slip between both checks.
+                partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
+                historyExpired = isIndexJobHistoryPotentiallyExpired();
+            }
             if (historyExpired) {
                 LOG.info("backup job {} age exceeds history_job_keep_max_second ({}s), invalidate state tokens of "
                         + "table {} in backupMeta", jobId, Config.history_job_keep_max_second, copiedTbl.getName());
@@ -1177,9 +1183,6 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
                     }
                 }
                 continue;
-            }
-            if (partitionIdsOfJobs == null) {
-                partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
             }
             Set<Long> affectedPartIds = partitionIdsOfJobs.getOrDefault(copiedTbl.getId(), Collections.emptySet());
             Table liveTbl = db == null ? null : db.getTableNullable(copiedTbl.getId());
@@ -1281,21 +1284,23 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
     // See omitStateTokenOfTaintedPartitions. The jobs are asked once, and only if a token is recorded. No lock is
     // taken: the jobs are read as they are, and a state that is not seen yet is the one of a job that is not done.
     private void omitStateTokenOfPartitionsWithIndexChangeJob() {
-        boolean historyExpired = isIndexJobHistoryPotentiallyExpired();
         Map<Long, Set<Long>> partitionIdsOfJobs = null;
+        Boolean historyExpired = null;
         for (BackupJobInfo.BackupOlapTableInfo tblInfo : jobInfo.backupOlapTableObjects.values()) {
             for (BackupJobInfo.BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
                 if (partInfo.stateToken == null) {
                     continue;
+                }
+                if (partitionIdsOfJobs == null) {
+                    // Read index jobs BEFORE checking the purged watermark (updated before removal).
+                    partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
+                    historyExpired = isIndexJobHistoryPotentiallyExpired();
                 }
                 if (historyExpired) {
                     LOG.info("backup job {} age exceeds history_job_keep_max_second ({}s), omit state token of "
                             + "partition {}", jobId, Config.history_job_keep_max_second, partInfo.id);
                     partInfo.stateToken = null;
                     continue;
-                }
-                if (partitionIdsOfJobs == null) {
-                    partitionIdsOfJobs = env.getSchemaChangeHandler().getPartitionIdsOfIndexChangeJobsSince(createTime);
                 }
                 if (partitionIdsOfJobs.getOrDefault(tblInfo.id, Collections.emptySet()).contains(partInfo.id)) {
                     LOG.info("partition {} has an inverted index job that is not done or ended since this job was "
@@ -1307,9 +1312,13 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
     }
 
     // Whether an inverted index job that finished at or after createTime may already have been pruned from
-    // SchemaChangeHandler#indexChangeJobs (IndexChangeJob#isExpire). When true, history completeness cannot be
-    // proven even if a partition later advanced its visible version, so backup state tokens must be omitted.
+    // SchemaChangeHandler#indexChangeJobs (either actually pruned earlier when history_job_keep_max_second was
+    // smaller, or eligible to expire under the current history_job_keep_max_second). When true, history completeness
+    // cannot be proven even if a partition later advanced its visible version, so backup state tokens must be omitted.
     private boolean isIndexJobHistoryPotentiallyExpired() {
+        if (createTime > 0 && env.getSchemaChangeHandler().hasPurgedIndexChangeJobSince(createTime)) {
+            return true;
+        }
         if (Config.history_job_keep_max_second <= 0) {
             return true;
         }
