@@ -1785,199 +1785,6 @@ static bool has_uploaded_manifest(const std::string& dir) {
     return false;
 }
 
-TEST_F(SnapshotLoaderTest, UploadWritesManifestOnlyIfAsked) {
-    for (bool skip : {false, true}) {
-        int64_t tablet_id = skip ? 3501 : 3401;
-        TRemoteTabletSnapshot snapshot;
-        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
-                               tablet_id + 11, &snapshot);
-        ASSERT_FALSE(HasFatalFailure());
-        std::string idx_dir = fmt::format("{}/repo_up_{}/__idx_1", storage_root_path, tablet_id);
-        std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
-
-        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 77L, tablet_id);
-        loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
-        loader.set_write_manifest(!skip);
-        std::map<int64_t, std::vector<std::string>> tablet_files;
-        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
-        ASSERT_TRUE(st.ok()) << st;
-        // the data files are uploaded either way
-        ASSERT_EQ(1, tablet_files.count(tablet_id));
-        EXPECT_FALSE(tablet_files[tablet_id].empty());
-        EXPECT_EQ(!skip, loader.write_manifest());
-        EXPECT_EQ(!skip, has_uploaded_manifest(idx_dir));
-        EXPECT_EQ(skip ? 0 : 1, loader.uploaded_manifest_roots().size());
-    }
-}
-
-// The snapshot task writes the manifest only if the frontend asks for it (write_manifest): without it, as from an
-// older frontend, the files are only listed, no manifest is written and no root is reported.
-TEST_F(SnapshotLoaderTest, SnapshotTaskWritesManifestOnlyIfAsked) {
-    for (bool write_manifest : {false, true}) {
-        int64_t tablet_id = write_manifest ? 3201 : 3101;
-        std::string snapshot_path =
-                fmt::format("{}/snapshot_task_{}", storage_root_path, write_manifest);
-        std::string dir = fmt::format("{}/{}/{}", snapshot_path, tablet_id, 12345);
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dir).ok());
-        write_test_file(dir + "/rs1_0.dat", "data");
-        write_test_file(dir + "/rs1_0.idx", "index");
-        write_test_file(dir + "/" + std::to_string(tablet_id) + ".hdr", "meta");
-
-        TSnapshotRequest request;
-        request.__set_tablet_id(tablet_id);
-        request.__set_schema_hash(12345);
-        request.__set_list_files(true);
-        // compute_digest alone does not make the backend write anything
-        request.__set_compute_digest(true);
-
-        std::vector<std::string> files;
-        std::string root;
-        Status st = list_snapshot_files_and_write_manifest(request, snapshot_path, write_manifest,
-                                                           nullptr, &files, &root);
-        ASSERT_TRUE(st.ok()) << st;
-        // the files are listed either way
-        EXPECT_EQ(3, files.size());
-        bool exists = true;
-        ASSERT_TRUE(io::global_local_filesystem()
-                            ->exists(fmt::format("{}/{}/{}", snapshot_path, tablet_id,
-                                                 SnapshotManifest::kLocalFileName),
-                                     &exists)
-                            .ok());
-        EXPECT_EQ(write_manifest, exists);
-        EXPECT_EQ(write_manifest ? 64 : 0, root.size());
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(snapshot_path).ok());
-    }
-}
-
-// The decomposed digest file next to the snapshot is uploaded before the manifest, and the uploaded manifest has it
-// as an entry (its size and SHA-256), outside of the data files. Without the manifest it is not uploaded.
-TEST_F(SnapshotLoaderTest, UploadRecordsPrefixDigestInManifest) {
-    for (bool skip : {false, true}) {
-        int64_t tablet_id = skip ? 3701 : 3601;
-        TRemoteTabletSnapshot snapshot;
-        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
-                               tablet_id + 11, &snapshot);
-        ASSERT_FALSE(HasFatalFailure());
-        // <snapshot>/<tablet_id>/rdigest next to the snapshot dir <snapshot>/<tablet_id>/<schema_hash>
-        std::string local_parent;
-        ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
-        std::string rdigest_content = "decomposed digest of the tablet";
-        write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
-                        rdigest_content);
-        std::string rdigest_root = sha256_hex(rdigest_content);
-
-        std::string idx_dir = fmt::format("{}/repo_up_rd_{}/__idx_1", storage_root_path, tablet_id);
-        std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
-
-        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 78L, tablet_id);
-        loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
-        loader.set_write_manifest(!skip);
-        std::map<int64_t, std::vector<std::string>> tablet_files;
-        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
-        ASSERT_TRUE(st.ok()) << st;
-        // the list of the data files does not have the decomposed digest
-        ASSERT_EQ(1, tablet_files.count(tablet_id));
-        for (const auto& file : tablet_files[tablet_id]) {
-            EXPECT_EQ(std::string::npos, file.find("rdigest")) << file;
-        }
-
-        std::string rdigest_object =
-                idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, rdigest_root);
-        bool exists = true;
-        ASSERT_TRUE(io::global_local_filesystem()->exists(rdigest_object, &exists).ok());
-        if (skip) {
-            EXPECT_FALSE(exists);
-            EXPECT_TRUE(loader.uploaded_prefix_digest_roots().empty());
-            continue;
-        }
-        EXPECT_TRUE(exists);
-        ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
-        EXPECT_EQ(rdigest_root, loader.uploaded_prefix_digest_roots().at(tablet_id));
-
-        ASSERT_EQ(1, loader.uploaded_manifest_roots().count(tablet_id));
-        std::string manifest_root = loader.uploaded_manifest_roots().at(tablet_id);
-        std::string manifest_file =
-                idx_dir + "/" + SnapshotManifest::remote_file_name(tablet_id, manifest_root);
-        std::string manifest_content;
-        io::FileReaderSPtr reader;
-        ASSERT_TRUE(io::global_local_filesystem()->open_file(manifest_file, &reader).ok());
-        manifest_content.resize(reader->size());
-        size_t bytes_read = 0;
-        ASSERT_TRUE(reader->read_at(0, Slice(manifest_content.data(), manifest_content.size()),
-                                    &bytes_read)
-                            .ok());
-        ASSERT_TRUE(reader->close().ok());
-        SnapshotManifest manifest;
-        st = SnapshotManifest::parse(manifest_content, manifest_root, tablet_id, &manifest);
-        ASSERT_TRUE(st.ok()) << st;
-        EXPECT_TRUE(manifest.has_prefix_digest());
-        EXPECT_EQ(rdigest_root, manifest.prefix_digest_sha256);
-        EXPECT_EQ(static_cast<int64_t>(rdigest_content.size()), manifest.prefix_digest_size);
-        EXPECT_FALSE(manifest.files.empty());
-        for (const auto& file : manifest.files) {
-            EXPECT_NE(SnapshotManifest::kPrefixDigestEntryName, file.name);
-        }
-        EXPECT_EQ(tablet_files[tablet_id].size(), manifest.files.size());
-    }
-}
-
-TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementLeavesOnlyTheIncrementHdr) {
-    ManifestConfigGuard guard(true, false);
-    TRemoteTabletSnapshot remote_snapshot;
-    prepare_http_snapshots(3301, 3302, 3303, 3311, 3312, &remote_snapshot);
-    ASSERT_FALSE(HasFatalFailure());
-    TRestoreIncrementalRange range =
-            last_rowset_range(fmt::format("{}/{}.hdr", remote_snapshot.remote_snapshot_path, 3311));
-    ASSERT_GE(range.base_version, 1);
-
-    // The repository: .../__idx_1/__3311/<file>.<md5> and .../__idx_1/__manifest__3311.<root>
-    std::string idx_dir = fmt::format("{}/repo_3311/__idx_1", storage_root_path);
-    std::string repo_path = idx_dir + "/__3311";
-    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(idx_dir).ok());
-    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo_path).ok());
-    SnapshotManifest manifest;
-    manifest.tablet_id = 3311;
-    std::vector<io::FileInfo> files;
-    bool exists = false;
-    ASSERT_TRUE(io::global_local_filesystem()
-                        ->list(remote_snapshot.remote_snapshot_path, true, &files, &exists)
-                        .ok());
-    for (const auto& file : files) {
-        std::string src = remote_snapshot.remote_snapshot_path + "/" + file.file_name;
-        std::string md5;
-        ASSERT_TRUE(io::global_local_filesystem()->md5sum(src, &md5).ok());
-        ASSERT_TRUE(
-                io::global_local_filesystem()
-                        ->copy_path(src, fmt::format("{}/{}.{}", repo_path, file.file_name, md5))
-                        .ok());
-        manifest.files.push_back(SnapshotManifestFile {
-                .name = file.file_name, .size = file.file_size, .md5 = md5, .sha256 = ""});
-    }
-    std::string root;
-    ASSERT_TRUE(write_snapshot_manifest(manifest, idx_dir + "/manifest.tmp", &root).ok());
-    ASSERT_TRUE(io::global_local_filesystem()
-                        ->rename(idx_dir + "/manifest.tmp",
-                                 idx_dir + "/" + SnapshotManifest::remote_file_name(3311, root))
-                        .ok());
-
-    // a resent task: the second round finds the increment tablet meta of the first one
-    for (int round = 0; round < 2; ++round) {
-        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 33L + round, 3301);
-        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
-        loader.set_manifest_roots({{repo_path, root}});
-        loader.set_incremental_ranges({{repo_path, range}});
-        std::vector<int64_t> downloaded_tablet_ids;
-        Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
-                                    &downloaded_tablet_ids);
-        ASSERT_TRUE(st.ok()) << "round " << round << ": " << st;
-        expect_increment_only_dir(remote_snapshot.local_snapshot_path, 3301, range);
-        EXPECT_EQ(std::vector<int64_t> {3301}, loader.manifest_verified_tablets());
-        EXPECT_EQ(1, loader.download_stats().tablets_incremental);
-    }
-}
-
 TEST_F(SnapshotLoaderTest, MoveSetsAndClearsRestoreEpoch) {
     int64_t src_tablet_id = 4401;
     int64_t dst_tablet_id = 4402;
@@ -2181,6 +1988,199 @@ TEST_F(SnapshotLoaderTest, FullCloneSyncsRestoreEpoch) {
     dst_tablet->build_tablet_report_info(&report_new, false, false);
     EXPECT_TRUE(report_new.__isset.restore_epoch);
     EXPECT_EQ(7000, report_new.restore_epoch);
+}
+
+TEST_F(SnapshotLoaderTest, UploadWritesManifestOnlyIfAsked) {
+    for (bool skip : {false, true}) {
+        int64_t tablet_id = skip ? 3501 : 3401;
+        TRemoteTabletSnapshot snapshot;
+        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
+                               tablet_id + 11, &snapshot);
+        ASSERT_FALSE(HasFatalFailure());
+        std::string idx_dir = fmt::format("{}/repo_up_{}/__idx_1", storage_root_path, tablet_id);
+        std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 77L, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
+        loader.set_write_manifest(!skip);
+        std::map<int64_t, std::vector<std::string>> tablet_files;
+        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+        ASSERT_TRUE(st.ok()) << st;
+        // the data files are uploaded either way
+        ASSERT_EQ(1, tablet_files.count(tablet_id));
+        EXPECT_FALSE(tablet_files[tablet_id].empty());
+        EXPECT_EQ(!skip, loader.write_manifest());
+        EXPECT_EQ(!skip, has_uploaded_manifest(idx_dir));
+        EXPECT_EQ(skip ? 0 : 1, loader.uploaded_manifest_roots().size());
+    }
+}
+
+// The snapshot task writes the manifest only if the frontend asks for it (write_manifest): without it, as from an
+// older frontend, the files are only listed, no manifest is written and no root is reported.
+TEST_F(SnapshotLoaderTest, SnapshotTaskWritesManifestOnlyIfAsked) {
+    for (bool write_manifest : {false, true}) {
+        int64_t tablet_id = write_manifest ? 3201 : 3101;
+        std::string snapshot_path =
+                fmt::format("{}/snapshot_task_{}", storage_root_path, write_manifest);
+        std::string dir = fmt::format("{}/{}/{}", snapshot_path, tablet_id, 12345);
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dir).ok());
+        write_test_file(dir + "/rs1_0.dat", "data");
+        write_test_file(dir + "/rs1_0.idx", "index");
+        write_test_file(dir + "/" + std::to_string(tablet_id) + ".hdr", "meta");
+
+        TSnapshotRequest request;
+        request.__set_tablet_id(tablet_id);
+        request.__set_schema_hash(12345);
+        request.__set_list_files(true);
+        // compute_digest alone does not make the backend write anything
+        request.__set_compute_digest(true);
+
+        std::vector<std::string> files;
+        std::string root;
+        Status st = list_snapshot_files_and_write_manifest(request, snapshot_path, write_manifest,
+                                                           nullptr, &files, &root);
+        ASSERT_TRUE(st.ok()) << st;
+        // the files are listed either way
+        EXPECT_EQ(3, files.size());
+        bool exists = true;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->exists(fmt::format("{}/{}/{}", snapshot_path, tablet_id,
+                                                 SnapshotManifest::kLocalFileName),
+                                     &exists)
+                            .ok());
+        EXPECT_EQ(write_manifest, exists);
+        EXPECT_EQ(write_manifest ? 64 : 0, root.size());
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(snapshot_path).ok());
+    }
+}
+
+// The decomposed digest file next to the snapshot is uploaded before the manifest, and the uploaded manifest has it
+// as an entry (its size and SHA-256), outside of the data files. Without the manifest it is not uploaded.
+TEST_F(SnapshotLoaderTest, UploadRecordsPrefixDigestInManifest) {
+    for (bool skip : {false, true}) {
+        int64_t tablet_id = skip ? 3701 : 3601;
+        TRemoteTabletSnapshot snapshot;
+        prepare_http_snapshots(tablet_id, tablet_id + 1, tablet_id + 2, tablet_id + 10,
+                               tablet_id + 11, &snapshot);
+        ASSERT_FALSE(HasFatalFailure());
+        // <snapshot>/<tablet_id>/rdigest next to the snapshot dir <snapshot>/<tablet_id>/<schema_hash>
+        std::string local_parent;
+        ASSERT_TRUE(parent_path_of(snapshot.local_snapshot_path, &local_parent).ok());
+        std::string rdigest_content = "decomposed digest of the tablet";
+        write_test_file(local_parent + "/" + std::string(RestoreDigestDecomposed::kLocalFileName),
+                        rdigest_content);
+        std::string rdigest_root = sha256_hex(rdigest_content);
+
+        std::string idx_dir = fmt::format("{}/repo_up_rd_{}/__idx_1", storage_root_path, tablet_id);
+        std::string dest = fmt::format("{}/__{}", idx_dir, tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(dest).ok());
+
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 78L, tablet_id);
+        loader.use_remote_fs(std::make_shared<LocalDirUploadFileSystem>());
+        loader.set_write_manifest(!skip);
+        std::map<int64_t, std::vector<std::string>> tablet_files;
+        Status st = loader.upload({{snapshot.local_snapshot_path, dest}}, &tablet_files);
+        ASSERT_TRUE(st.ok()) << st;
+        // the list of the data files does not have the decomposed digest
+        ASSERT_EQ(1, tablet_files.count(tablet_id));
+        for (const auto& file : tablet_files[tablet_id]) {
+            EXPECT_EQ(std::string::npos, file.find("rdigest")) << file;
+        }
+
+        std::string rdigest_object =
+                idx_dir + "/" + prefix_digest_remote_file_name(tablet_id, rdigest_root);
+        bool exists = true;
+        ASSERT_TRUE(io::global_local_filesystem()->exists(rdigest_object, &exists).ok());
+        if (skip) {
+            EXPECT_FALSE(exists);
+            EXPECT_TRUE(loader.uploaded_prefix_digest_roots().empty());
+            continue;
+        }
+        EXPECT_TRUE(exists);
+        ASSERT_EQ(1, loader.uploaded_prefix_digest_roots().count(tablet_id));
+        EXPECT_EQ(rdigest_root, loader.uploaded_prefix_digest_roots().at(tablet_id));
+
+        ASSERT_EQ(1, loader.uploaded_manifest_roots().count(tablet_id));
+        std::string manifest_root = loader.uploaded_manifest_roots().at(tablet_id);
+        std::string manifest_file =
+                idx_dir + "/" + SnapshotManifest::remote_file_name(tablet_id, manifest_root);
+        std::string manifest_content;
+        io::FileReaderSPtr reader;
+        ASSERT_TRUE(io::global_local_filesystem()->open_file(manifest_file, &reader).ok());
+        manifest_content.resize(reader->size());
+        size_t bytes_read = 0;
+        ASSERT_TRUE(reader->read_at(0, Slice(manifest_content.data(), manifest_content.size()),
+                                    &bytes_read)
+                            .ok());
+        ASSERT_TRUE(reader->close().ok());
+        SnapshotManifest manifest;
+        st = SnapshotManifest::parse(manifest_content, manifest_root, tablet_id, &manifest);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_TRUE(manifest.has_prefix_digest());
+        EXPECT_EQ(rdigest_root, manifest.prefix_digest_sha256);
+        EXPECT_EQ(static_cast<int64_t>(rdigest_content.size()), manifest.prefix_digest_size);
+        EXPECT_FALSE(manifest.files.empty());
+        for (const auto& file : manifest.files) {
+            EXPECT_NE(SnapshotManifest::kPrefixDigestEntryName, file.name);
+        }
+        EXPECT_EQ(tablet_files[tablet_id].size(), manifest.files.size());
+    }
+}
+
+TEST_F(SnapshotLoaderTest, RepositoryDownloadOfAnIncrementLeavesOnlyTheIncrementHdr) {
+    ManifestConfigGuard guard(true, false);
+    TRemoteTabletSnapshot remote_snapshot;
+    prepare_http_snapshots(3301, 3302, 3303, 3311, 3312, &remote_snapshot);
+    ASSERT_FALSE(HasFatalFailure());
+    TRestoreIncrementalRange range =
+            last_rowset_range(fmt::format("{}/{}.hdr", remote_snapshot.remote_snapshot_path, 3311));
+    ASSERT_GE(range.base_version, 1);
+
+    // The repository: .../__idx_1/__3311/<file>.<md5> and .../__idx_1/__manifest__3311.<root>
+    std::string idx_dir = fmt::format("{}/repo_3311/__idx_1", storage_root_path);
+    std::string repo_path = idx_dir + "/__3311";
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(idx_dir).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(repo_path).ok());
+    SnapshotManifest manifest;
+    manifest.tablet_id = 3311;
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->list(remote_snapshot.remote_snapshot_path, true, &files, &exists)
+                        .ok());
+    for (const auto& file : files) {
+        std::string src = remote_snapshot.remote_snapshot_path + "/" + file.file_name;
+        std::string md5;
+        ASSERT_TRUE(io::global_local_filesystem()->md5sum(src, &md5).ok());
+        ASSERT_TRUE(
+                io::global_local_filesystem()
+                        ->copy_path(src, fmt::format("{}/{}.{}", repo_path, file.file_name, md5))
+                        .ok());
+        manifest.files.push_back(SnapshotManifestFile {
+                .name = file.file_name, .size = file.file_size, .md5 = md5, .sha256 = ""});
+    }
+    std::string root;
+    ASSERT_TRUE(write_snapshot_manifest(manifest, idx_dir + "/manifest.tmp", &root).ok());
+    ASSERT_TRUE(io::global_local_filesystem()
+                        ->rename(idx_dir + "/manifest.tmp",
+                                 idx_dir + "/" + SnapshotManifest::remote_file_name(3311, root))
+                        .ok());
+
+    // a resent task: the second round finds the increment tablet meta of the first one
+    for (int round = 0; round < 2; ++round) {
+        RepositoryTestLoader loader(*engine_ref, ExecEnv::GetInstance(), 33L + round, 3301);
+        loader.use_remote_fs(std::make_shared<LocalDirRemoteFileSystem>());
+        loader.set_manifest_roots({{repo_path, root}});
+        loader.set_incremental_ranges({{repo_path, range}});
+        std::vector<int64_t> downloaded_tablet_ids;
+        Status st = loader.download({{repo_path, remote_snapshot.local_snapshot_path}},
+                                    &downloaded_tablet_ids);
+        ASSERT_TRUE(st.ok()) << "round " << round << ": " << st;
+        expect_increment_only_dir(remote_snapshot.local_snapshot_path, 3301, range);
+        EXPECT_EQ(std::vector<int64_t> {3301}, loader.manifest_verified_tablets());
+        EXPECT_EQ(1, loader.download_stats().tablets_incremental);
+    }
 }
 
 } // namespace doris

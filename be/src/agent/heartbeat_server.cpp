@@ -103,8 +103,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_fragment_last_active_time(
                 get_fragment_last_active_time());
         heartbeat_result.backend_info.__set_be_mem(MemInfo::physical_mem());
-        // The version of the restore reuse protocol of this BE, the FE reuses the local data of a restore only if all
-        // the nodes report it (see RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED).
+        // FE checks each feature's minimum capability. Epoch validation requires only the target BEs.
         heartbeat_result.backend_info.__set_restore_reuse_capability(kRestoreReuseCapability);
     }
     watch.stop();

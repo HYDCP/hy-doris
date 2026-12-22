@@ -55,11 +55,12 @@ public class RestoreReuseCapabilityHeartbeatTest {
         Assertions.assertEquals(2, HeartbeatMgr.restoreReuseCapabilityOf(backendInfo));
         TFrontendPingFrontendResult ping = new TFrontendPingFrontendResult();
         ping.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
-        Assertions.assertEquals(4, HeartbeatMgr.restoreReuseCapabilityOf(ping));
-        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(3, HeartbeatMgr.restoreReuseCapabilityOf(ping));
+        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
-        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
+        backendInfo.setRestoreReuseCapability(RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
+        Assertions.assertEquals(4, HeartbeatMgr.restoreReuseCapabilityOf(backendInfo));
 
         Backend be = new Backend(10001, "127.0.0.1", 9050);
         be.handleHbResponse(new BackendHbResponse(10001, 9060, 8040, 8060, System.currentTimeMillis(), 1L,

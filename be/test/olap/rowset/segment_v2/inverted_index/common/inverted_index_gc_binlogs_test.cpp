@@ -286,6 +286,10 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_stale_restore_epoch_even_at_same_ve
     };
     ASSERT_TRUE(binlog_v4_readable());
 
+    // Release an old FE's queued v4 request after the restored tablet has reached v4 again.
+    _tablet->gc_binlogs(4, std::nullopt);
+    EXPECT_TRUE(binlog_v4_readable());
+
     // Delayed GC task from before the restore (restore_epoch=0, version=4 == max_version): must skip.
     _tablet->gc_binlogs(4, 0);
     EXPECT_TRUE(binlog_v4_readable());
@@ -299,16 +303,13 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_stale_restore_epoch_even_at_same_ve
     EXPECT_FALSE(binlog_v4_readable());
 }
 
-// Rolling upgrade / FE downgrade compatibility: when an older FE sends GC_BINLOG without
-// restore_epoch (nullopt), BE skips the epoch check and falls back to the max_version guard so
-// normal GC is never stuck after an FE downgrade.
+// An older FE can still recycle binlogs of a tablet that has never been overwritten.
 TEST_F(IndexGcBinglogsTest, gc_binlogs_older_fe_without_restore_epoch_keeps_compatibility) {
     _tablet_schema.reset(new TabletSchema);
     _tablet_schema->init_from_pb(_schema_pb);
     TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
     tablet_meta->set_tablet_uid(TabletUid(50, 50));
     tablet_meta.get()->_tablet_id = 500;
-    tablet_meta->set_restore_epoch(5000);
     _tablet.reset(new Tablet(*_engine_ref, tablet_meta, _data_dir.get()));
     EXPECT_TRUE(_tablet->init().ok());
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
@@ -348,7 +349,7 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_older_fe_without_restore_epoch_keeps_comp
     _tablet->gc_binlogs(10, std::nullopt);
     EXPECT_EQ(1, binlog_num());
 
-    // Older FE (nullopt) with version <= max_version proceeds despite tablet restore_epoch=5000.
+    // Older FE (nullopt) with version <= max_version proceeds at epoch zero.
     _tablet->gc_binlogs(4, std::nullopt);
     EXPECT_EQ(0, binlog_num());
 }

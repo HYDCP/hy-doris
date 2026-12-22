@@ -281,11 +281,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     // The prefix of the error message of a backend which says that retrying the task cannot succeed.
     public static final String RESTORE_NOT_RETRYABLE = "[RESTORE_NOT_RETRYABLE]";
-    // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend and the
-    // backend. A node of an old version reports none (0), a node which keeps a partition by its state token only (the
-    // local source snapshot and the load of a kept partition by the snapshot task) reports 1, version 3 adds digest
-    // and incremental append, this build reports 4 (adds BE restore_epoch validation for binlog GC).
-    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 4;
+    // FE reports digest and incremental append support (3). BE capability 4 only gates binlog GC.
+    // Reporting 4 on FE would also advertise cancellation replay by table ID, which this FE lacks.
+    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 3;
     // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
     // enough to keep a partition by its state token.
     public static final int RESTORE_REUSE_CAPABILITY_MIN_REQUIRED = 1;

@@ -4156,7 +4156,7 @@ public class RestoreReuseTest {
     // a rolling upgrade from a version with the state token only keeps reusing by the latter.
     @Test
     public void testConstantsOfTheCapability() {
-        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
         Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);

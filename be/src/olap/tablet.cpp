@@ -2633,16 +2633,15 @@ void Tablet::gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch) {
         max_version = max_version_unlocked();
     }
 
-    // A non-atomic overwrite restore records its job id as the tablet's restore_epoch when it
-    // reloads the tablet. Any in-flight GC_BINLOG task built by FE before that restore carries an
-    // older restore_epoch and must be skipped, even if post-restore writes have reached the same
-    // or a higher version. Tasks from an older FE do not set restore_epoch (nullopt) and fall back
-    // to the max_version check below.
-    if (restore_epoch.has_value() && current_restore_epoch > *restore_epoch) {
+    // An old FE's queued task can outlive an overwrite restore and match a new version.
+    // Treat a missing epoch as zero. During an FE downgrade, restored tablets wait for
+    // a later GC with the current epoch to reclaim the skipped versions.
+    const auto task_restore_epoch = restore_epoch.value_or(0);
+    if (current_restore_epoch > task_restore_epoch) {
         LOG(INFO) << fmt::format(
                 "skip gc binlog, tablet {} restore epoch {} is newer than task restore epoch "
                 "{} (version {})",
-                tablet_id, current_restore_epoch, *restore_epoch, version);
+                tablet_id, current_restore_epoch, task_restore_epoch, version);
         return;
     }
 
