@@ -327,7 +327,7 @@ public class PreloadExternalMetadata {
             applySubquerySyncHintsBottomUp(child, statementContext, effective);
         }
         List<SubqueryExpr> subqueries = new ArrayList<>();
-        for (Expression expr : CollectRelation.expressionsInBindingOrder(node)) {
+        for (Expression expr : node.getExpressions()) {
             collectSubqueriesInOrder(expr, subqueries);
         }
         for (SubqueryExpr subquery : subqueries) {

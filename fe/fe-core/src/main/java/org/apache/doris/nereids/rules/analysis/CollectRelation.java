@@ -41,13 +41,10 @@ import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
 import org.apache.doris.nereids.trees.expressions.CTEId;
-import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
@@ -119,24 +116,6 @@ public class CollectRelation implements AnalysisRuleFactory {
         return outerCteCtx;
     }
 
-    // BindExpression binds outputs before group keys. getExpressions() omits the keys for
-    // LogicalAggregate and puts them first for LogicalRepeat. Both passes must see the same subqueries.
-    static List<? extends Expression> expressionsInBindingOrder(Plan plan) {
-        if (plan instanceof LogicalAggregate) {
-            LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
-            return ImmutableList.<Expression>builder().addAll(aggregate.getOutputExpressions())
-                    .addAll(aggregate.getGroupByExpressions()).build();
-        }
-        if (plan instanceof LogicalRepeat) {
-            LogicalRepeat<?> repeat = (LogicalRepeat<?>) plan;
-            ImmutableList.Builder<Expression> expressions = ImmutableList.builder();
-            expressions.addAll(repeat.getOutputExpressions());
-            repeat.getGroupingSets().forEach(expressions::addAll);
-            return expressions.build();
-        }
-        return plan.getExpressions();
-    }
-
     private Plan collectFromAny(MatchingContext<Plan> ctx) {
         // The collector also visits CTEs and expression subqueries that are not ordinary plan children.
         if (ctx.root instanceof LogicalSelectHint) {
@@ -146,7 +125,7 @@ public class CollectRelation implements AnalysisRuleFactory {
                 }
             }
         }
-        Set<SubqueryExpr> subqueryExprs = expressionsInBindingOrder(ctx.root).stream()
+        Set<SubqueryExpr> subqueryExprs = ctx.root.getExpressions().stream()
                 .<Set<SubqueryExpr>>map(p -> p.collect(SubqueryExpr.class::isInstance))
                 .flatMap(Set::stream)
                 .collect(Collectors.toSet());

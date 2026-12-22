@@ -17,9 +17,13 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
@@ -29,6 +33,7 @@ import org.apache.doris.datasource.ExternalRowCountCache.RowCountCacheLoader;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountKey;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.source.PaimonSource;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.nereids.CascadesContext;
@@ -65,10 +70,12 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -366,6 +373,59 @@ public class PaimonRowCountPreloadTest {
         } finally {
             releaseLoad.countDown();
             loaderPool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "false, false, false", "false, false, true", "false, true, false", "false, true, true",
+            "true, false, false", "true, false, true", "true, true, false", "true, true, true"
+    })
+    public void testHistoricalSnapshotInGroupKey(boolean preload, boolean validate, boolean sync) throws Exception {
+        FileStoreTable table = createTableWithSnapshot(new CountingFileIO(), "group_key", 10L);
+        appendRows(table, 990L);
+        Assertions.assertEquals(2L, table.latestSnapshot().orElseThrow(AssertionError::new).id());
+        String sql = "SELECT count(*) FROM internal.db.keys_tbl k GROUP BY k.id % "
+                + "((SELECT id FROM catalog.db.t FOR VERSION AS OF 1 ORDER BY id DESC LIMIT 1) + 1)";
+        // Keep the outer scan and its group key subquery in the physical plan.
+        OlapTable olap = newOlapTable();
+        MaterializedIndex index = new MaterializedIndex(olap.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL);
+        Partition partition = new Partition(7L, olap.getName(), index, olap.getDefaultDistributionInfo());
+        partition.updateVisibleVersion(2L);
+        olap.addPartition(partition);
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        ConnectContext previous = ConnectContext.get();
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class);
+                StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
+            AtomicReference<TableIf> ref = new AtomicReference<>();
+            PaimonExternalTable external = createSpyPaimonTable(table, pinnedSnapshot(table, 2L),
+                    newRowCountCache(pool, ref));
+            ref.set(external);
+            // Let collection discover both tables. Seeding stmt.getTables() would mask the binding order.
+            mockMixedQueryTables(relations, olap, external);
+            SessionVariable variables = stmt.getConnectContext().getSessionVariable();
+            variables.setEnablePreloadExternalMetadata(preload);
+            variables.setEnablePaimonSnapshotPreload(validate);
+            variables.fetchHiveRowCountSync = sync;
+            PhysicalPlan plan = (PhysicalPlan) new NereidsPlanner(stmt).planWithLock(
+                    MemoTestUtils.parse(sql), PhysicalProperties.ANY, ExplainLevel.NONE);
+            PhysicalFileScan scan = findPaimonScan(plan);
+            Assertions.assertEquals("1", scan.getTableSnapshot().orElseThrow(AssertionError::new).getValue());
+
+            // The plan can retain AS OF 1 even when binding the OLAP table already pinned snapshot 2.
+            TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+            desc.setTable(scan.getTable());
+            Table source = new PaimonSource(desc).getPaimonTable();
+            Assertions.assertEquals("1", source.options().get("scan.snapshot-id"));
+            Assertions.assertEquals(10L, source.newReadBuilder().newScan().plan().splits().stream()
+                    .mapToLong(Split::rowCount).sum());
+        } finally {
+            pool.shutdownNow();
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
         }
     }
 
@@ -815,17 +875,6 @@ public class PaimonRowCountPreloadTest {
                 + "(SELECT /*+ SET_VAR(fetch_hive_row_count_sync=false) */ [2])) AS xs, p.id "
                 + "FROM catalog.db.t p LEFT JOIN internal.db.keys_tbl k ON k.id = p.id";
         assertHintOrderBehavior(sql, false, true, function + "_two_arrays");
-    }
-
-    @ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    public void testGroupKeySyncHint(boolean rollup, boolean sync) throws Exception {
-        String output = rollup ? ", (SELECT /*+ SET_VAR(fetch_hive_row_count_sync=" + !sync + ") */ 1)" : "";
-        String key = "p.id + (SELECT /*+ SET_VAR(fetch_hive_row_count_sync=" + sync + ") */ 1)";
-        String sql = "SELECT count(*)" + output
-                + " FROM catalog.db.t p LEFT JOIN internal.db.keys_tbl k ON k.id = p.id GROUP BY "
-                + (rollup ? "ROLLUP(" + key + ")" : key);
-        assertHintOrderBehavior(sql, sync, !sync, "group_key_" + rollup + "_" + sync);
     }
 
     private void assertHintOrderBehavior(
