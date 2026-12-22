@@ -293,6 +293,11 @@ struct TAlterInvertedIndexReq {
 struct TTabletGcBinlogInfo {
     1: optional Types.TTabletId tablet_id
     2: optional i64 version
+    // The overwrite-restore epoch (job_id) of the partition when FE built this GC task (0 if never
+    // overwritten by a non-atomic restore). BE skips the task when the tablet has a newer restore
+    // epoch, rejecting in-flight tasks built before the restore even if the version catches up.
+    // Absent when sent by an older FE.
+    7601: optional i64 restore_epoch
 }
 
 struct TGcBinlogReq {
@@ -559,6 +564,10 @@ struct TMoveDirReq {
     // with incremental: the tablet was loaded from a local source by this (atomic) restore job, the backend judges
     // the task by the evidence in the tablet meta. Unset / false (non atomic incremental restore): as without it.
     7603: optional bool local_source_loaded
+    // Non-atomic overwrite restore of an existing partition: the restore epoch (job_id) recorded in the reloaded
+    // tablet meta so BE rejects stale in-flight GC_BINLOG tasks built before this restore. Unset for atomic
+    // restore, newly created tables/partitions, incremental append, or older FE.
+    7604: optional i64 restore_epoch
 }
 
 enum TAgentServiceVersion {

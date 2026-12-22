@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gen_cpp/Types_types.h>
+#include <gtest/gtest_prod.h>
 
 #include <memory>
 #include <string>
@@ -67,6 +68,8 @@ private:
                                      int64_t version);
 
     Status _finish_full_clone(Tablet* tablet, const TabletMetaSharedPtr& cloned_tablet_meta);
+
+    FRIEND_TEST(SnapshotLoaderTest, FullCloneSyncsRestoreEpoch);
 
     Status _make_and_download_snapshots(DataDir& data_dir, const std::string& local_data_path,
                                         TBackend* src_host, std::string* src_file_path,

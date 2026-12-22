@@ -20,6 +20,7 @@
 #include <fmt/core.h>
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest-message.h>
@@ -69,6 +70,7 @@
 #include "olap/tablet.h"
 #include "olap/tablet_manager.h"
 #include "olap/tablet_meta.h"
+#include "olap/task/engine_clone_task.h"
 #include "olap/task/engine_publish_version_task.h"
 #include "olap/txn_manager.h"
 #include "runtime/cluster_info.h"
@@ -2400,6 +2402,214 @@ static bool has_uploaded_manifest(const std::string& dir) {
         }
     }
     return false;
+}
+
+TEST_F(SnapshotLoaderTest, MoveSetsAndClearsRestoreEpoch) {
+    int64_t src_tablet_id = 4401;
+    int64_t dst_tablet_id = 4402;
+    int32_t schema_hash = 4410;
+    int64_t partition_id = 4420;
+    RuntimeProfile profile("CreateTablet");
+
+    ASSERT_TRUE(engine_ref
+                        ->create_tablet(create_tablet(partition_id, src_tablet_id, schema_hash),
+                                        &profile)
+                        .ok());
+    ASSERT_TRUE(engine_ref
+                        ->create_tablet(create_tablet(partition_id, dst_tablet_id, schema_hash),
+                                        &profile)
+                        .ok());
+    TabletSharedPtr src_tablet = engine_ref->tablet_manager()->get_tablet(src_tablet_id);
+    TabletSharedPtr dst_tablet = engine_ref->tablet_manager()->get_tablet(dst_tablet_id);
+    ASSERT_NE(src_tablet, nullptr);
+    ASSERT_NE(dst_tablet, nullptr);
+
+    add_rowset(src_tablet_id, schema_hash, partition_id, 44001, 100);
+    // Simulate a backup source tablet that carried its own restore_epoch from an earlier restore.
+    {
+        std::lock_guard<std::shared_mutex> wrlock(src_tablet->get_header_lock());
+        src_tablet->tablet_meta()->set_restore_epoch(1234);
+        src_tablet->save_meta();
+    }
+
+    auto make_src_snapshot = [&](std::string* out_tablet_dir) {
+        std::string snapshot_path;
+        bool allow_incremental_clone = false;
+        TSnapshotRequest req;
+        req.tablet_id = src_tablet_id;
+        req.schema_hash = schema_hash;
+        req.version = src_tablet->max_version().second;
+        Status st = engine_ref->snapshot_mgr()->make_snapshot(req, &snapshot_path,
+                                                              &allow_incremental_clone);
+        ASSERT_TRUE(st.ok()) << st;
+        // Match the downloaded snapshot layout: MOVE checks the directory as well as the header.
+        const auto src_dir = fmt::format("{}/{}", snapshot_path, src_tablet_id);
+        const auto dst_dir = fmt::format("{}/{}", snapshot_path, dst_tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->rename(src_dir, dst_dir).ok());
+        *out_tablet_dir = fmt::format("{}/{}", dst_dir, schema_hash);
+        std::string src_hdr = fmt::format("{}/{}.hdr", *out_tablet_dir, src_tablet_id);
+        std::string dst_hdr = fmt::format("{}/{}.hdr", *out_tablet_dir, dst_tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->rename(src_hdr, dst_hdr).ok());
+    };
+
+    // 1. convert_rowset_ids without reset_restore_epoch (clone / migration path) preserves epoch.
+    std::string clone_dir;
+    make_src_snapshot(&clone_dir);
+    auto clone_guards = engine_ref->snapshot_mgr()->convert_rowset_ids(
+            clone_dir, dst_tablet_id, dst_tablet->replica_id(), dst_tablet->table_id(),
+            partition_id, schema_hash);
+    ASSERT_TRUE(clone_guards.has_value()) << clone_guards.error();
+    TabletMetaPB cloned_pb;
+    ASSERT_TRUE(TabletMeta::load_from_file(fmt::format("{}/{}.hdr", clone_dir, dst_tablet_id),
+                                           &cloned_pb)
+                        .ok());
+    EXPECT_TRUE(cloned_pb.has_restore_epoch());
+    EXPECT_EQ(1234, cloned_pb.restore_epoch());
+
+    // 2. SnapshotLoader::move with non-zero restore_epoch replaces the source epoch with jobId.
+    std::string move_dir_1;
+    make_src_snapshot(&move_dir_1);
+    SnapshotLoader loader1(*engine_ref, ExecEnv::GetInstance(), 5000L, dst_tablet_id);
+    Status st = loader1.move(move_dir_1, dst_tablet, true, 5000L);
+    ASSERT_TRUE(st.ok()) << st;
+    dst_tablet = engine_ref->tablet_manager()->get_tablet(dst_tablet_id);
+    ASSERT_NE(dst_tablet, nullptr);
+    EXPECT_EQ(5000L, dst_tablet->tablet_meta()->restore_epoch());
+
+    // 3. SnapshotLoader::move with restore_epoch=0 (atomic / new partition / legacy FE) clears any
+    //    source snapshot restore_epoch instead of leaking 1234 into the restored tablet.
+    std::string move_dir_2;
+    make_src_snapshot(&move_dir_2);
+    SnapshotLoader loader2(*engine_ref, ExecEnv::GetInstance(), 6000L, dst_tablet_id);
+    st = loader2.move(move_dir_2, dst_tablet, true, 0L);
+    ASSERT_TRUE(st.ok()) << st;
+    dst_tablet = engine_ref->tablet_manager()->get_tablet(dst_tablet_id);
+    ASSERT_NE(dst_tablet, nullptr);
+    EXPECT_EQ(0L, dst_tablet->tablet_meta()->restore_epoch());
+}
+
+TEST_F(SnapshotLoaderTest, FullCloneSyncsRestoreEpoch) {
+    int64_t src_tablet_id = 4501;
+    int64_t dst_tablet_id = 4502;
+    int32_t schema_hash = 4510;
+    int64_t partition_id = 4520;
+    RuntimeProfile profile("CreateTablet");
+
+    ASSERT_TRUE(engine_ref
+                        ->create_tablet(create_tablet(partition_id, src_tablet_id, schema_hash),
+                                        &profile)
+                        .ok());
+    ASSERT_TRUE(engine_ref
+                        ->create_tablet(create_tablet(partition_id, dst_tablet_id, schema_hash),
+                                        &profile)
+                        .ok());
+    TabletSharedPtr src_tablet = engine_ref->tablet_manager()->get_tablet(src_tablet_id);
+    TabletSharedPtr dst_tablet = engine_ref->tablet_manager()->get_tablet(dst_tablet_id);
+    ASSERT_NE(src_tablet, nullptr);
+    ASSERT_NE(dst_tablet, nullptr);
+
+    add_rowset(src_tablet_id, schema_hash, partition_id, 45001, 100);
+    add_rowset(dst_tablet_id, schema_hash, partition_id, 45002, 200);
+
+    // Build a real cloned TabletMeta from src_tablet via make_snapshot -> rename hdr ->
+    // convert_rowset_ids (allocating fresh rowset_ids) -> link data files into dst_tablet_path.
+    auto prepare_cloned_meta_from_src = [&](int64_t src_epoch, TabletMetaSharedPtr* out_meta,
+                                            std::vector<PendingRowsetGuard>* out_guards) {
+        {
+            std::lock_guard<std::shared_mutex> wrlock(src_tablet->get_header_lock());
+            src_tablet->tablet_meta()->set_restore_epoch(src_epoch);
+            src_tablet->save_meta();
+        }
+        std::string snapshot_path;
+        bool allow_incremental_clone = false;
+        TSnapshotRequest req;
+        req.tablet_id = src_tablet_id;
+        req.schema_hash = schema_hash;
+        req.version = src_tablet->max_version().second;
+        Status st = engine_ref->snapshot_mgr()->make_snapshot(req, &snapshot_path,
+                                                              &allow_incremental_clone);
+        ASSERT_TRUE(st.ok()) << st;
+        std::string clone_dir = fmt::format("{}/{}/{}", snapshot_path, src_tablet_id, schema_hash);
+        std::string src_hdr = fmt::format("{}/{}.hdr", clone_dir, src_tablet_id);
+        std::string dst_hdr = fmt::format("{}/{}.hdr", clone_dir, dst_tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->rename(src_hdr, dst_hdr).ok());
+
+        auto guards = engine_ref->snapshot_mgr()->convert_rowset_ids(
+                clone_dir, dst_tablet_id, dst_tablet->replica_id(), dst_tablet->table_id(),
+                partition_id, schema_hash);
+        ASSERT_TRUE(guards.has_value()) << guards.error();
+        *out_guards = std::move(guards.value());
+
+        *out_meta = std::make_shared<TabletMeta>();
+        ASSERT_TRUE((*out_meta)->create_from_file(dst_hdr).ok());
+        ASSERT_EQ(src_epoch, (*out_meta)->restore_epoch());
+
+        std::vector<io::FileInfo> clone_files;
+        bool exists = false;
+        ASSERT_TRUE(
+                io::global_local_filesystem()->list(clone_dir, true, &clone_files, &exists).ok());
+        for (const auto& file : clone_files) {
+            if (file.file_name.ends_with(".hdr")) {
+                continue;
+            }
+            std::string from = fmt::format("{}/{}", clone_dir, file.file_name);
+            std::string to = fmt::format("{}/{}", dst_tablet->tablet_path(), file.file_name);
+            bool to_exists = false;
+            ASSERT_TRUE(io::global_local_filesystem()->exists(to, &to_exists).ok());
+            if (!to_exists) {
+                ASSERT_TRUE(io::global_local_filesystem()->link_file(from, to).ok());
+            }
+        }
+    };
+
+    // Case 1: dst replica stuck at restore_epoch=5000 (e.g. cancelled COMMITTING move) is repaired
+    // via full clone from a healthy src replica at restore_epoch=0 -> dst_tablet epoch resets to 0.
+    {
+        std::lock_guard<std::shared_mutex> wrlock(dst_tablet->get_header_lock());
+        dst_tablet->tablet_meta()->set_restore_epoch(5000);
+        dst_tablet->save_meta();
+    }
+    TTabletInfo report_before;
+    dst_tablet->build_tablet_report_info(&report_before, false, false);
+    EXPECT_TRUE(report_before.__isset.restore_epoch);
+    EXPECT_EQ(5000, report_before.restore_epoch);
+
+    TabletMetaSharedPtr cloned_meta_zero;
+    std::vector<PendingRowsetGuard> guards_zero;
+    prepare_cloned_meta_from_src(0, &cloned_meta_zero, &guards_zero);
+    ASSERT_FALSE(HasFatalFailure());
+
+    TCloneReq clone_req;
+    clone_req.__set_tablet_id(dst_tablet_id);
+    clone_req.__set_schema_hash(schema_hash);
+    std::vector<TTabletInfo> tablet_infos;
+    EngineCloneTask clone_task(*engine_ref, clone_req, nullptr, 1L, &tablet_infos);
+    {
+        std::lock_guard<std::shared_mutex> wrlock(dst_tablet->get_header_lock());
+        Status st = clone_task._finish_full_clone(dst_tablet.get(), cloned_meta_zero);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    EXPECT_EQ(0, dst_tablet->tablet_meta()->restore_epoch());
+    TTabletInfo report_zero;
+    dst_tablet->build_tablet_report_info(&report_zero, false, false);
+    EXPECT_FALSE(report_zero.__isset.restore_epoch);
+
+    // Case 2: dst replica at restore_epoch=0 is repaired via full clone from a restored src replica
+    // at restore_epoch=7000 -> dst_tablet adopts 7000 and reports it in TTabletInfo.
+    TabletMetaSharedPtr cloned_meta_new;
+    std::vector<PendingRowsetGuard> guards_new;
+    prepare_cloned_meta_from_src(7000, &cloned_meta_new, &guards_new);
+    ASSERT_FALSE(HasFatalFailure());
+    {
+        std::lock_guard<std::shared_mutex> wrlock(dst_tablet->get_header_lock());
+        Status st = clone_task._finish_full_clone(dst_tablet.get(), cloned_meta_new);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    EXPECT_EQ(7000, dst_tablet->tablet_meta()->restore_epoch());
+    TTabletInfo report_new;
+    dst_tablet->build_tablet_report_info(&report_new, false, false);
+    EXPECT_TRUE(report_new.__isset.restore_epoch);
+    EXPECT_EQ(7000, report_new.restore_epoch);
 }
 
 TEST_F(SnapshotLoaderTest, UploadWritesManifestOnlyIfAsked) {

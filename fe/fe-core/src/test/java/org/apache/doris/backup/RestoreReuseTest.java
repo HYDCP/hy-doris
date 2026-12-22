@@ -4818,6 +4818,7 @@ public class RestoreReuseTest {
         Assertions.assertEquals(5, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
         Assertions.assertEquals(5, RestoreJob.RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID);
     }
 

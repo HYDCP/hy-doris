@@ -2632,13 +2632,14 @@ Status SnapshotLoader::remote_http_download(
 //
 // MUST hold tablet's header lock, push lock, cumulative lock and base compaction lock
 Status SnapshotLoader::move(const std::string& snapshot_path, TabletSharedPtr tablet,
-                            bool overwrite) {
-    return move_with_restore_stage(snapshot_path, tablet, overwrite, nullptr);
+                            bool overwrite, int64_t restore_epoch) {
+    return move_with_restore_stage(snapshot_path, tablet, overwrite, nullptr, restore_epoch);
 }
 
 Status SnapshotLoader::move_with_restore_stage(const std::string& snapshot_path,
                                                TabletSharedPtr tablet, bool overwrite,
-                                               const RestoreStagePB* restore_stage) {
+                                               const RestoreStagePB* restore_stage,
+                                               int64_t restore_epoch) {
     // Debug point: the move fails (params: tablet_id, any if unset), for the failure of the whole move.
     DBUG_EXECUTE_IF("SnapshotLoader.move.fail", {
         auto ptablet = dp->param<int64_t>("tablet_id", 0);
@@ -2738,7 +2739,7 @@ Status SnapshotLoader::move_with_restore_stage(const std::string& snapshot_path,
     // loaded has it), the one of this restore, if any, is saved with the tablet meta by the reload.
     auto res = _engine.snapshot_mgr()->convert_rowset_ids(
             snapshot_path, tablet_id, tablet->replica_id(), tablet->table_id(),
-            tablet->partition_id(), schema_hash, true, restore_stage);
+            tablet->partition_id(), schema_hash, true, restore_stage, ".hdr", true, restore_epoch);
     if (!res.has_value()) [[unlikely]] {
         auto err_msg =
                 fmt::format("failed to convert rowsetids in snapshot: {}, tablet path: {}, err: {}",

@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <shared_mutex>
@@ -452,7 +453,7 @@ public:
                                      std::string_view segment_index) const;
     std::string get_segment_filepath(std::string_view rowset_id, int64_t segment_index) const;
     bool can_add_binlog(uint64_t total_binlog_size) const;
-    void gc_binlogs(int64_t version);
+    void gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch = std::nullopt);
     Status ingest_binlog_metas(RowsetBinlogMetasPB* metas_pb);
 
     void report_error(const Status& st);
