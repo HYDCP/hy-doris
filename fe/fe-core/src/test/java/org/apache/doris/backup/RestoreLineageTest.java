@@ -86,6 +86,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class RestoreLineageTest {
@@ -2453,6 +2455,56 @@ public class RestoreLineageTest {
         replayedPartJob.setEnv(env);
         handler.replayAddJob(replayedPartJob);
         Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), tbl2.getId()));
+    }
+
+    @Test
+    public void testCancelKeepsPartitionDdlBlockedUntilCancelledJournal() throws Exception {
+        mockedEnvStatic.when(Env::getCurrentInvertedIndex).thenReturn(Mockito.mock(TabletInvertedIndex.class));
+        Mockito.when(env.getResourceMgr()).thenReturn(Mockito.mock(ResourceMgr.class));
+        Partition business = p1();
+        Partition restored = p2();
+        tbl2.setState(OlapTableState.RESTORE);
+        job.restoredPartitions.add(Pair.of(tbl2.getName(), restored));
+        fixRestoredOlapTable(job, tbl2.getName(), tbl2);
+        Deencapsulation.setField(job, "state", RestoreJobState.DOWNLOAD);
+        RestoreJob legacy = writeAndRead(job);
+        legacy.setEnv(env);
+        // Older followers only have the partition name when replaying cancellation.
+        Deencapsulation.setField(legacy, "restoredOlapTables", null);
+
+        Mockito.doAnswer(invocation -> {
+            RestoreJob logged = invocation.getArgument(0);
+            Assertions.assertTrue(logged.isCancelled());
+            Assertions.assertNull(Deencapsulation.getField(logged, "restoredOlapTables"));
+            Assertions.assertNull(tbl2.getPartition(restored.getId()));
+            // DROP PARTITION FORCE and RENAME PARTITION both use this check under the table lock.
+            CompletableFuture.runAsync(() -> {
+                tbl2.writeLock();
+                try {
+                    Assertions.assertThrows(DdlException.class, tbl2::checkNormalStateForAlter);
+                } finally {
+                    tbl2.writeUnlock();
+                }
+            }).get(5, TimeUnit.SECONDS);
+            Assertions.assertFalse(job.isDone());
+            return null;
+        }).when(editLog).logRestoreJob(Mockito.any(RestoreJob.class));
+
+        Assertions.assertTrue(job.cancel().ok());
+        Mockito.verify(editLog).logRestoreJob(Mockito.any(RestoreJob.class));
+        Assertions.assertTrue(job.isCancelled());
+        tbl2.checkNormalStateForAlter();
+        Assertions.assertSame(business, tbl2.getPartition(business.getName()));
+        Assertions.assertNull(tbl2.getPartition(restored.getName()));
+
+        tbl2.addPartition(restored);
+        tbl2.setState(OlapTableState.RESTORE);
+        legacy.replayCancel();
+        tbl2.checkNormalStateForAlter();
+        Assertions.assertSame(business, tbl2.getPartition(business.getName()));
+        Assertions.assertSame(business, tbl2.getPartition(business.getId()));
+        Assertions.assertNull(tbl2.getPartition(restored.getName()));
+        Assertions.assertNull(tbl2.getPartition(restored.getId()));
     }
 
     @Test
