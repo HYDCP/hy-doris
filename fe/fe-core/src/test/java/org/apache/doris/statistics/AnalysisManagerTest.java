@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
@@ -63,6 +64,7 @@ import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -139,39 +141,120 @@ public class AnalysisManagerTest {
     }
 
     @Test
-    public void testPublishesRepairSourcesWhenPartitionFallbackReplacesJobInfo() {
-        AtomicInteger updates = new AtomicInteger();
-        Pair<String, String> sampled = Pair.of("base", "sampled");
-        Pair<String, String> unchanged = Pair.of("base", "unchanged");
-        AnalysisInfo original = new AnalysisInfoBuilder().setJobId(100).setJobType(JobType.SYSTEM)
-                .setState(AnalysisState.RUNNING).setAnalysisMethod(AnalysisMethod.FULL).build();
-        AnalysisInfo fallback = new AnalysisInfoBuilder(original).setAnalysisMethod(AnalysisMethod.SAMPLE).build();
-        AnalysisManager manager = new AnalysisManager() {
-            @Override
-            public void updateTableStats(AnalysisInfo job) {
-                Assertions.assertSame(fallback, job);
-                Assertions.assertEquals(Collections.singletonMap(sampled, "source"), job.sampleRepairSources);
-                Assertions.assertEquals(Collections.singleton(unchanged), job.sampleRepairUnchangedColumns);
-                updates.incrementAndGet();
+    public void testTimeoutDuringFollowerUpdateKeepsPublishedTaskFinished() throws Exception {
+        assertTaskTimeout(true);
+    }
+
+    @Test
+    public void testTimeoutDuringScanStillFailsJob() throws Exception {
+        assertTaskTimeout(false);
+    }
+
+    private void assertTaskTimeout(boolean timeoutDuringNotification) throws Exception {
+        // Construct both without background threads so the test controls when the timeout check runs.
+        AtomicInteger tableUpdates = new AtomicInteger();
+        AnalysisManager manager;
+        AnalysisTaskExecutor watchdog;
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            env.when(Env::isCheckpointThread).thenReturn(true);
+            watchdog = new AnalysisTaskExecutor(1);
+            manager = new AnalysisManager() {
+                @Override
+                public void updateTableStats(AnalysisInfo job) {
+                    tableUpdates.incrementAndGet();
+                }
+            };
+        }
+        new MockUp<StatisticsUtil>() {
+            @Mock
+            public int getAnalyzeTimeout() {
+                return 0;
             }
 
-            @Override
-            public void logCreateAnalysisJob(AnalysisInfo job) {
-                replayCreateAnalysisJob(job);
+            @Mock
+            public int getInsertMergeCount() {
+                return 1;
             }
         };
-        OlapAnalysisTask task = new OlapAnalysisTask();
-        task.info = new AnalysisInfoBuilder(original).setTaskId(101).build();
-        manager.constructJob(original, Collections.singletonList(task));
-        manager.registerSysJob(original, Collections.singletonMap(task.info.taskId, task));
-        manager.replayCreateAnalysisJob(fallback);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        new MockUp<Env>() {
+            @Mock
+            public AnalysisManager getAnalysisManager() {
+                return manager;
+            }
 
-        original.sampleRepairSources = Collections.singletonMap(sampled, "source");
-        original.sampleRepairUnchangedColumns = Collections.singleton(unchanged);
-        manager.updateTaskStatus(task.info, AnalysisState.FINISHED, "", 1);
-        Assertions.assertEquals(1, updates.get());
-        Assertions.assertNull(fallback.sampleRepairSources);
-        Assertions.assertNull(fallback.sampleRepairUnchangedColumns);
+            @Mock
+            public EditLog getEditLog() {
+                return editLog;
+            }
+        };
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        new MockUp<StatisticsCache>() {
+            @Mock
+            void updateLocalColumnStats(ColStatsData data) {}
+
+            @Mock
+            void sendColumnStatsToFollowers(List<ColStatsData> stats) throws InterruptedException {
+                paused.countDown();
+                Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+            }
+        };
+        AnalysisInfo jobInfo = new AnalysisInfoBuilder().setJobId(300).setTblId(30).setState(AnalysisState.PENDING)
+                .setJobType(JobType.MANUAL).setScheduleType(ScheduleType.ONCE).build();
+        OlapAnalysisTask first = new OlapAnalysisTask() {
+            @Override
+            public void doExecute() throws Exception {
+                if (timeoutDuringNotification) {
+                    job.appendColumnStats(this, new ColStatsData());
+                } else {
+                    paused.countDown();
+                    Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+                }
+            }
+
+            @Override
+            public String toString() {
+                return info.colName;
+            }
+        };
+        first.info = new AnalysisInfoBuilder(jobInfo).setTaskId(301).setColName("a").build();
+        OlapAnalysisTask second = new OlapAnalysisTask();
+        second.info = new AnalysisInfoBuilder(jobInfo).setTaskId(302).setColName("b").build();
+        Map<Long, BaseAnalysisTask> tasks = new HashMap<>();
+        tasks.put(first.info.taskId, first);
+        tasks.put(second.info.taskId, second);
+        new AnalysisJob(jobInfo, tasks.values()) {
+            @Override
+            protected boolean executeWithExceptionOnFail(StmtExecutor stmtExecutor) {
+                return true;
+            }
+        };
+        manager.recordAnalysisJob(jobInfo);
+        manager.addToJobIdTasksMap(jobInfo.jobId, tasks);
+        AnalysisTaskWrapper wrapper = new AnalysisTaskWrapper(watchdog, first);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> execution = worker.submit(wrapper);
+            Assertions.assertTrue(paused.await(10, TimeUnit.SECONDS));
+            Assertions.assertEquals(timeoutDuringNotification ? AnalysisState.FINISHED : AnalysisState.RUNNING,
+                    first.info.state);
+            watchdog.tryToCancel();
+            Assertions.assertTrue(wrapper.isCancelled());
+            resume.countDown();
+            execution.get(10, TimeUnit.SECONDS);
+        } finally {
+            resume.countDown();
+            worker.shutdownNow();
+        }
+        AnalysisState expected = timeoutDuringNotification ? AnalysisState.FINISHED : AnalysisState.FAILED;
+        Assertions.assertEquals(expected, first.info.state);
+        Mockito.verify(editLog).logCreateAnalysisTasks(first.info);
+        Assertions.assertEquals(AnalysisState.RUNNING, jobInfo.state);
+        manager.updateTaskStatus(second.info, AnalysisState.FINISHED, "", System.currentTimeMillis());
+        Assertions.assertEquals(expected, jobInfo.state);
+        Assertions.assertEquals(timeoutDuringNotification ? 1 : 0, tableUpdates.get());
+        Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(jobInfo.jobId));
     }
 
     @Test
@@ -228,7 +311,6 @@ public class AnalysisManagerTest {
             allowKill.countDown();
             executor.shutdownNow();
         }
-        Assertions.assertFalse(completed.suppressSampleRepairRetry);
         Assertions.assertFalse(task.job.killed);
 
         AnalysisInfo killed = new AnalysisInfoBuilder().setJobId(200).setState(AnalysisState.RUNNING)
@@ -245,8 +327,13 @@ public class AnalysisManagerTest {
         };
         cancellingTask.info = killedTask;
         tasks.put(killedTask.taskId, cancellingTask);
+        OlapAnalysisTask published = new OlapAnalysisTask();
+        published.info = new AnalysisInfoBuilder(killed).setTaskId(202).build();
+        tasks.put(published.info.taskId, published);
         manager.constructJob(killed, tasks.values());
         manager.registerSysJob(killed, tasks);
+        manager.updateTaskStatus(published.info, AnalysisState.FINISHED, "", 1);
+        Assertions.assertEquals(AnalysisState.FINISHED, published.info.state);
         ConnectContext previous = ConnectContext.get();
         ConnectContext context = new ConnectContext();
         context.setQualifiedUser("root");
@@ -263,7 +350,8 @@ public class AnalysisManagerTest {
         manager.updateTaskStatus(killedTask, AnalysisState.FINISHED, "", 3);
         Assertions.assertEquals(AnalysisState.FAILED, killed.state);
         Assertions.assertEquals(AnalysisState.FAILED, killedTask.state);
-        Assertions.assertTrue(killed.suppressSampleRepairRetry);
+        Assertions.assertEquals(AnalysisState.FAILED, published.info.state);
+        Assertions.assertEquals("Killed by user: root", published.info.message);
         Assertions.assertTrue(cancellingTask.job.killed);
     }
 

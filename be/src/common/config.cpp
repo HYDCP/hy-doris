@@ -261,14 +261,29 @@ DEFINE_mInt32(download_low_speed_time, "300");
 DEFINE_mBool(enable_batch_download, "false");
 // whether to check md5sum when download
 DEFINE_mBool(enable_download_md5sum_check, "false");
+// whether to check the downloaded tablet snapshot of a restore against the manifest recorded at backup
+// time: the set of files and the size of each file. false downloads as before the manifest existed. It
+// does not apply to an incremental restore of a tablet: the files of an increment are known only from
+// the manifest, so it is always fetched and checked, and a mismatch cancels the restore job at once
+// (retrying would never help).
 DEFINE_mBool(restore_manifest_check, "true");
 DEFINE_mBool(restore_manifest_digest_check, "false");
+// The largest manifest, or decomposed digest (rdigest), file of a tablet snapshot which a restore
+// reads into memory whole, from a repository or from another BE: a larger file is an error, it is
+// not read. A decomposed digest is ~30 MB at most (2000 rowsets and 4096 marks of ~5 KB), a
+// manifest has ~200 bytes for each file of the tablet snapshot: the default is more than twice of
+// the first, and ~300 thousand files of the second.
+DEFINE_mInt64(restore_meta_file_max_bytes, "67108864");
 // number of RESTORE_DIGEST tasks (logical digest of a tablet, see olap/restore_digest) run at the
 // same time on this BE
 DEFINE_Int32(restore_digest_task_concurrency, "2");
-// worker threads of one logical digest computation, used when the request does not carry a value
+// worker threads of one logical digest computation, used when the request does not carry a value; also the
+// most that a request of the debug HTTP API /api/_restore_digest can ask for
 DEFINE_mInt32(restore_digest_threads, "4");
-// max number of entries of the in-memory logical digest cache, 0 disables the cache
+// max number of entries of the in-memory logical digest cache, 0 disables the cache. The cache is
+// one of the BE caches (CachePolicy RestoreDigestCache, memory tracked on a tracker of its own):
+// the memory GC shrinks it (both this capacity and the decomposed bytes below) when the process
+// is short of memory, and /api/clear_cache/RestoreDigestCache empties it
 DEFINE_mInt64(restore_digest_cache_capacity, "100000");
 // max memory (MB) of the decomposed digests (the per rowset parts) kept in the logical digest cache, so
 // that a repeated backup of the same version does not scan the tablet again; when exceeded the decomposed
@@ -286,8 +301,9 @@ DEFINE_mInt32(restore_digest_prefix_max_scans, "4096");
 // the local data when it stands at one of them; every one is a full merge scan of the tablet. 0 disables
 // the decomposed digest of merge on read tablets.
 DEFINE_mInt32(restore_digest_mor_prefix_boundaries, "3");
-// whether the debug HTTP API /api/_restore_digest answers. It reads a whole tablet for a digest and is not
-// authenticated unless enable_all_http_auth is set, so it is off unless turned on for a check.
+// whether the debug HTTP API /api/_restore_digest answers. It reads a whole tablet for a digest (and local
+// files with prefix_file), so it is off unless turned on for a check. While it is on every request must
+// authenticate as an admin, whether enable_all_http_auth is set or not.
 DEFINE_mBool(enable_restore_digest_http_api, "false");
 // how long (seconds) the snapshot of the local source of a tablet lives in the snapshot dir, if the BE dies
 // after the snapshot is loaded into the tablet and before it is released; the sweep removes it after that.

@@ -200,6 +200,10 @@ public class BackupHandler extends MasterDaemon implements Writable {
 
     public void setEnv(Env env) {
         this.env = env;
+        // After image load, DDL can check restore protection before the first scheduler tick.
+        for (AbstractJob job : getAllCurrentJobs()) {
+            job.setEnv(env);
+        }
     }
 
     @Override
@@ -253,6 +257,15 @@ public class BackupHandler extends MasterDaemon implements Writable {
     /** Whether some running restore job loads staging partitions from a local source. Lock free. */
     public boolean hasJobsWithLocalSource() {
         return !jobsWithLocalSource.isEmpty();
+    }
+
+    /**
+     * Whether dropping this table must be rejected because an active logged restore job owns it while the cluster
+     * has frontends without cancel-by-id capability (see {@link RestoreJob#isTableProtectedByMixedVersionCancel}).
+     */
+    public boolean isTableProtectedByMixedVersionRestore(long dbId, long tableId) {
+        AbstractJob job = getCurrentJob(dbId);
+        return job instanceof RestoreJob && ((RestoreJob) job).isTableProtectedByMixedVersionCancel(tableId);
     }
 
     @VisibleForTesting
@@ -1476,6 +1489,9 @@ public class BackupHandler extends MasterDaemon implements Writable {
             // for example: In restore job, PENDING will transfer to SNAPSHOTING, not DOWNLOAD.
             job.setEnv(env);
             job.replayRun();
+            if (job instanceof RestoreJob) {
+                ((RestoreJob) job).refreshLoggedRestoredTableIds();
+            }
         }
 
         addBackupOrRestoreJob(job.getDbId(), job);

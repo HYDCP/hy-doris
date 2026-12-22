@@ -52,6 +52,7 @@
 #include "olap/olap_define.h"
 #include "olap/options.h"
 #include "olap/page_cache.h"
+#include "olap/restore_digest/restore_digest.h"
 #include "olap/rowset/segment_v2/inverted_index_cache.h"
 #include "olap/schema_cache.h"
 #include "olap/segment_loader.h"
@@ -631,6 +632,11 @@ Status ExecEnv::_init_mem_env() {
                                       MemInfo::mem_limit(), MemInfo::physical_mem(), &is_percent);
     _delete_bitmap_agg_cache = DeleteBitmapAggCache::create_instance(std::max(
             delete_bitmap_agg_cache_cache_limit, config::delete_bitmap_agg_cache_capacity));
+
+    // The cache of the logical digests of the tablets (olap/restore_digest) is a CachePolicy: create
+    // it now, after the CacheManager, so that the memory GC and the clear_cache API know it before
+    // the first digest task. It is never destroyed.
+    static_cast<void>(RestoreDigestCache::instance());
 
     return Status::OK();
 }

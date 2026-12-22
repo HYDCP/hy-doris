@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.IndexDef.IndexType;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
@@ -24,13 +25,16 @@ import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
 import org.apache.doris.backup.RestoreReuseJudge.CheckLevel;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
@@ -44,9 +48,12 @@ import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.RestoreLineage;
 import org.apache.doris.catalog.RestoreSource;
+import org.apache.doris.catalog.StructField;
+import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -130,6 +137,8 @@ public class RestoreReuseTest {
     private final Env env = Mockito.mock(Env.class);
     private final InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
     private final EditLog editLog = Mockito.mock(EditLog.class);
+    // tells the inverted index jobs that are not done: none, see unfinishedIndexJobOn
+    private final SchemaChangeHandler schemaChangeHandler = Mockito.mock(SchemaChangeHandler.class);
     private final SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
     private MockedStatic<Env> mockedEnvStatic;
     private MockedStatic<AgentTaskExecutor> mockedExecutor;
@@ -150,12 +159,14 @@ public class RestoreReuseTest {
     private boolean origUnverified;
     private boolean origHidden;
     private boolean origMow;
+    private boolean origRequireCapability;
 
     @BeforeEach
     public void setUp() throws Exception {
         origEnable = Config.enable_restore_partition_reuse;
         origIncremental = Config.enable_restore_incremental_append;
         origAtomic = Config.enable_restore_atomic_reuse;
+        origRequireCapability = Config.restore_reuse_require_capability;
         origLevel = Config.restore_reuse_default_check_level;
         origRatio = Config.restore_reuse_sample_ratio;
         origMinBytes = Config.restore_reuse_min_partition_bytes;
@@ -184,6 +195,7 @@ public class RestoreReuseTest {
         mockedEnvStatic.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(schemaChangeHandler);
         Mockito.when(env.getClusterId()).thenReturn((int) LOCAL_CLUSTER);
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
         Mockito.when(catalog.getDbOrMetaException(Mockito.anyLong())).thenReturn(db);
@@ -194,6 +206,7 @@ public class RestoreReuseTest {
         Mockito.when(env.getNextId()).thenAnswer(inv -> nextId.getAndIncrement());
         Backend backend = Mockito.mock(Backend.class);
         Mockito.when(backend.isAlive()).thenReturn(true);
+        Mockito.when(backend.getRestoreReuseCapability()).thenReturn(RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(systemInfo.getBackend(Mockito.anyLong())).thenReturn(backend);
         Mockito.when(systemInfo.getAllClusterBackendsNoException()).thenReturn(ImmutableMap.of());
         Mockito.when(systemInfo.checkExceedDiskCapacityLimit(Mockito.any(), Mockito.anyBoolean()))
@@ -251,6 +264,7 @@ public class RestoreReuseTest {
         Config.restore_reuse_allow_unverified_keep = origUnverified;
         Config.restore_reuse_allow_hidden_state_models = origHidden;
         Config.restore_reuse_mow = origMow;
+        Config.restore_reuse_require_capability = origRequireCapability;
         digestAlgo = 1;
         if (mockedExecutor != null) {
             mockedExecutor.close();
@@ -1084,7 +1098,9 @@ public class RestoreReuseTest {
         Assertions.assertEquals(3, RestoreReuseJudge.L0_CHECKS.size());
         Assertions.assertEquals(Lists.newArrayList("a", "b", "c"), RestoreReuseJudge.L0_CHECKS.stream()
                 .map(c -> c.name).collect(Collectors.toList()));
-        Assertions.assertEquals(7, RestoreReuseJudge.CONDITIONS.size());
+        // the mode, L0, supported, the tablet meta, the digest capability, the digest, the size, the replicas, the
+        // backends of the replicas, the inverted index jobs
+        Assertions.assertEquals(10, RestoreReuseJudge.CONDITIONS.size());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1508,6 +1524,38 @@ public class RestoreReuseTest {
         Config.restore_reuse_allow_hidden_state_models = false;
         Deencapsulation.setField(tbl2, "keysType", KeysType.DUP_KEYS);
         Assertions.assertNull(RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+    }
+
+    // A merge-on-read table with a sequence column is never reused, the experiment switch does not lift it.
+    @Test
+    public void testMorWithSequenceColumnIsNeverReused() {
+        Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);
+        tbl2.setEnableUniqueKeyMergeOnWrite(false);
+        digestAlgo = 1;
+        Config.restore_reuse_allow_hidden_state_models = true;
+        try {
+            Assertions.assertNull(RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            tbl2.setSequenceMapCol("v1");
+            Assertions.assertEquals("HIDDEN_STATE_MOR", RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            Assertions.assertEquals("HIDDEN_STATE_MOR",
+                    RestoreReuseJudge.firstRejectIncremental(incrementalInput(CheckLevel.FULL)));
+            Assertions.assertEquals(RestoreReuseShadowStats.Unsupported.HIDDEN_STATE_MOR,
+                    RestoreReuseShadowStats.checkUnsupported(false, tbl2, p1()));
+            tbl2.setSequenceMapCol(null);
+            Column seq = new Column(Column.SEQUENCE_COL, org.apache.doris.catalog.Type.INT);
+            seq.setIsVisible(false);
+            seq.setAggregationType(org.apache.doris.catalog.AggregateType.NONE, false);
+            tbl2.getBaseSchema(true).add(seq);
+            try {
+                Assertions.assertTrue(tbl2.hasSequenceCol());
+                Assertions.assertEquals("HIDDEN_STATE_MOR", RestoreReuseJudge.firstReject(input(CheckLevel.FULL)));
+            } finally {
+                tbl2.getBaseSchema(true).remove(seq);
+            }
+        } finally {
+            Config.restore_reuse_allow_hidden_state_models = false;
+            tbl2.setSequenceMapCol(null);
+        }
     }
 
     @Test
@@ -2135,6 +2183,78 @@ public class RestoreReuseTest {
         Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
     }
 
+    // A load that was committed before the job started and is not published yet: the version is still the one of the
+    // backup and the digests prove it, but the partition is about to change.
+    @Test
+    public void testLoadCommittedWhileVerifyingDownloads() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        p1().setNextVersion(V1 + 2);
+        waitDigests(job);
+        Assertions.assertEquals(1, job.getReuseResult().getKeptPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, job.getReuseResult().getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    // why the candidate of the partition does not stand when the decisions are fixed, null if it stands
+    private String changeOf(RestoreJob job, Partition part) {
+        return Deencapsulation.invoke(job, "findChangeOfCandidate", db, candidateOf(job, part),
+                schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs());
+    }
+
+    // A tablet without a replica proves nothing, whatever the digests said of the replicas it had.
+    @Test
+    public void testTabletWithoutReplicaWhileVerifyingChangesTheCandidate() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Assertions.assertNull(changeOf(job, p1()));
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        for (Replica replica : Lists.newArrayList(tablet.getReplicas())) {
+            tablet.deleteReplica(replica);
+        }
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+    }
+
+    // A non-atomic restore holds the partitions in the RESTORE state: no replica is added, repaired or moved while it
+    // runs, and the loss of one leaves the others as the digests proved them.
+    @Test
+    public void testNonAtomicLostReplicaWhileVerifyingKeepsThePartition() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(0));
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertTrue(versionInfo(job).isEmpty());
+    }
+
+    // What proves a partition kept by the digest is the data the digests were computed of, not the token: a taint of
+    // the token afterwards (an admin operation on a replica) changes neither the decision nor the check before the
+    // commit, and the taint stays on the partition, which is not given a name.
+    @Test
+    public void testPartitionProvedByTheDigestKeepsWhenItsTokenIsTaintedWhileVerifying() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        PartitionStateToken.taint(p1());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertEquals(2, job.getReuseResult().countKeptReason(RestoreReuseResult.KEPT_DIGEST_VERIFIED));
+        Assertions.assertTrue(job.checkKeptPartitions().ok());
+        Deencapsulation.setField(job, "state", RestoreJobState.COMMITTING);
+        Status st = job.allTabletCommitted(false);
+        Assertions.assertTrue(st.ok(), st.toString());
+        Assertions.assertTrue(PartitionStateToken.isTainted(p1()));
+        Assertions.assertNull(PartitionStateToken.effective(p1()));
+        Assertions.assertFalse(PartitionStateToken.isTainted(p2()));
+    }
+
     // ---------------------------------------------------------------------------------------------
     // cancel, persistence and replay, the recheck before commit
     // ---------------------------------------------------------------------------------------------
@@ -2562,11 +2682,13 @@ public class RestoreReuseTest {
         Assertions.assertTrue(job.getReuseResult() == null || job.getReuseResult().getDecisions().isEmpty());
         Assertions.assertEquals(2, versionInfo(job).size());
         // reuse is off too: also nothing
+        tbl2.setState(OlapTableState.NORMAL);
         Config.enable_restore_incremental_append = true;
         Config.enable_restore_partition_reuse = false;
         submitted.clear();
         job = newJob(incrementalJobInfo(), "full");
         Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
         Deencapsulation.invoke(job, "allReplicasCreated");
         Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
         Assertions.assertTrue(digestTasks(submitted).isEmpty());
@@ -2606,6 +2728,32 @@ public class RestoreReuseTest {
         reportPrefix(job, tasks, Maps.newHashMap());
         waitDigests(job);
         Assertions.assertEquals(2, job.getReuseResult().getIncrementalPartitions());
+    }
+
+    @Test
+    public void testRemoteSnapshotOfThePrefixSourceHasTheSchemaHashOfTheBackupIndex() throws Exception {
+        // the path of the snapshot of a tablet of the backup, on the backend that keeps it, has the schema hash of the
+        // index of the backup, whatever the local one is
+        Config.enable_restore_incremental_append = true;
+        BackupJobInfo info = incrementalJobInfo();
+        for (BackupOlapTableInfo tblInfo : info.backupOlapTableObjects.values()) {
+            for (BackupPartitionInfo partInfo : tblInfo.partitions.values()) {
+                for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                    idxInfo.schemaHash = 424242;
+                }
+            }
+        }
+        RestoreJob job = newJob(info, "full");
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        Assertions.assertEquals(replicasOf(p1()) + replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertNotEquals(424242, task.getSchemaHash());
+            Assertions.assertEquals(String.format("/snapshot/ss/%d/424242", task.getTabletId()),
+                    task.getPrefixSource().getRemoteTabletSnapshot().getRemoteSnapshotPath());
+        }
     }
 
     @Test
@@ -3206,6 +3354,87 @@ public class RestoreReuseTest {
         Assertions.assertTrue(download.contains("\"copied_bytes\":" + 500 * replicasOf(p1())), download);
     }
 
+    // The table being replaced stays NORMAL during an atomic restore: its replicas are repaired and balanced as usual.
+    // The staging replicas are bound to them, and the snapshot task of a staging replica reads the local tablet on its
+    // backend. A partition that is not bound as it was when the decisions are fixed is downloaded as it is without
+    // the reuse, and the other one keeps its data.
+    private void assertOnlyP1IsDownloadedWhenTheBindingChanged(RestoreJob job) {
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        OlapTable stagingTbl = staging(job);
+        Partition stagingP1 = stagingTbl.getPartition(p1().getName());
+        Partition stagingP2 = stagingTbl.getPartition(p2().getName());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertNull(result.getKept(stagingTbl.getId(), stagingP1.getId()));
+        Assertions.assertNotNull(result.getKept(stagingTbl.getId(), stagingP2.getId()));
+        Assertions.assertEquals(Sets.newHashSet(stagingP2.getId()), job.getLocalSourceStagingPartitions());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(stagingP1) + replicasOf(stagingP2), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            boolean ofP2 = task.getPartitionId() == stagingP2.getId();
+            Assertions.assertEquals(ofP2, task.isRestoreLocalSource());
+            Assertions.assertEquals(ofP2, task.getVersion() == V1);
+        }
+    }
+
+    // a replica of p1 on another backend, healthy at the version of the backup
+    private Replica newReplicaOfP1(long backendId) {
+        return new Replica(90000000L + backendId, backendId, ReplicaState.NORMAL, V1,
+                tbl2.getSchemaHashByIndexId(p1().getBaseIndex().getId()));
+    }
+
+    @Test
+    public void testAtomicDeletedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a replica of p1 is dropped after the digests are computed: the others are healthy
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(2));
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicMigratedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a replica of p1 is moved to another backend, where it is healthy at the version of the backup: the
+        // backend of the first staging replica has no local tablet to read any more
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.deleteReplica(tablet.getReplicas().get(0));
+        tablet.addReplica(newReplicaOfP1(CatalogMocker.BACKEND3_ID + 1), true);
+        Assertions.assertEquals(3, tablet.getReplicas().size());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicAddedReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        // a healthy replica is added to p1: the staging replicas are bound to the replicas it had
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        tablet.addReplica(newReplicaOfP1(CatalogMocker.BACKEND3_ID + 1), true);
+        Assertions.assertEquals(4, tablet.getReplicas().size());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    @Test
+    public void testAtomicTabletWithoutReplicaWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Tablet tablet = p1().getBaseIndex().getTablets().get(0);
+        for (Replica replica : Lists.newArrayList(tablet.getReplicas())) {
+            tablet.deleteReplica(replica);
+        }
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
     @Test
     public void testAtomicNotBoundIsDownloaded() {
         RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
@@ -3276,6 +3505,8 @@ public class RestoreReuseTest {
         RestoreReuseJudge.Input in = input(CheckLevel.FULL);
         tbl2.setState(OlapTableState.NORMAL);
         in.atomicRestore = true;
+        // the table of the backup, which the tablet meta of the table being replaced is compared with
+        in.backupOlapTable = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
         // the table being replaced is not forbidden to write
         Assertions.assertNull(RestoreReuseJudge.firstReject(in));
         in.allowLoad = true;
@@ -3296,6 +3527,427 @@ public class RestoreReuseTest {
                 RestoreReuseShadowStats.checkUnsupported(true, tbl2, p1()));
         Deencapsulation.setField(tbl2, "keysType", KeysType.AGG_KEYS);
         Assertions.assertEquals("AGGREGATE_TABLE", RestoreReuseJudge.firstReject(in));
+    }
+
+    // The input of an atomic restore: the table being replaced is not forbidden to write, and the table of the backup
+    // is a copy of it, which the test may change.
+    private OlapTable atomicBackupOf(RestoreReuseJudge.Input in) {
+        Config.enable_restore_atomic_reuse = true;
+        tbl2.setState(OlapTableState.NORMAL);
+        in.atomicRestore = true;
+        in.backupOlapTable = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        return in.backupOlapTable;
+    }
+
+    // The table properties that land in the meta of a tablet are a condition of every chain of an atomic restore: a
+    // kept tablet is loaded from the local one, which has the meta of the table being replaced, and the table after the
+    // restore is the table of the backup. They are compared one by one in RestoreTokenReuseTest.
+    @Test
+    public void testAtomicTabletMetaIsAConditionOfEveryChain() {
+        // the same as those of the table being replaced: nothing is rejected
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        atomicBackupOf(in);
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in = incrementalInput(CheckLevel.FULL);
+        atomicBackupOf(in);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectIncremental(in));
+
+        // the digest chain: after the lineage and the supported cases, before the digests
+        in = input(CheckLevel.FULL);
+        atomicBackupOf(in).setCompactionPolicy("time_series");
+        Assertions.assertEquals("TABLET_META_COMPACTION", RestoreReuseJudge.firstReject(in));
+        in.cloudMode = true;
+        Assertions.assertEquals("CLOUD_MODE", RestoreReuseJudge.firstReject(in));
+        in.cloudMode = false;
+        p1().setRestoreLineage(null);
+        Assertions.assertEquals("L0_NO_LINEAGE", RestoreReuseJudge.firstReject(in));
+        p1().setRestoreLineage(lineage(in.jobInfo, p1()));
+        in.backupPartition.indexes.values().iterator().next().clearLogicalDigests();
+        Assertions.assertEquals("TABLET_META_COMPACTION", RestoreReuseJudge.firstReject(in));
+        in = input(CheckLevel.FULL);
+        atomicBackupOf(in);
+        in.backupPartition.indexes.values().iterator().next().clearLogicalDigests();
+        Assertions.assertEquals("NO_DIGEST", RestoreReuseJudge.firstReject(in));
+
+        // the incremental chain
+        in = incrementalInput(CheckLevel.FULL);
+        atomicBackupOf(in).setIsInMemory(true);
+        Assertions.assertEquals("TABLET_META_IN_MEMORY", RestoreReuseJudge.firstRejectIncremental(in));
+        in.jobInfo.manifestVersion = null;
+        Assertions.assertEquals("TABLET_META_IN_MEMORY", RestoreReuseJudge.firstRejectIncremental(in));
+        in = incrementalInput(CheckLevel.FULL);
+        atomicBackupOf(in);
+        in.jobInfo.manifestVersion = null;
+        Assertions.assertEquals("NO_MANIFEST", RestoreReuseJudge.firstRejectIncremental(in));
+
+        // the table of the backup is not known
+        in = input(CheckLevel.FULL);
+        atomicBackupOf(in);
+        in.backupOlapTable = null;
+        Assertions.assertEquals("TABLET_META_UNKNOWN", RestoreReuseJudge.firstReject(in));
+        in = incrementalInput(CheckLevel.FULL);
+        atomicBackupOf(in);
+        in.backupOlapTable = null;
+        Assertions.assertEquals("TABLET_META_UNKNOWN", RestoreReuseJudge.firstRejectIncremental(in));
+    }
+
+    // A non-atomic restore keeps the table that is restored into: a kept tablet has the meta of that table, which is
+    // the table after the restore, so the table of the backup is not looked at.
+    @Test
+    public void testNonAtomicRestoreDoesNotCompareTheTabletMeta() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        in.backupOlapTable = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        in.backupOlapTable.setIsInMemory(true);
+        in.backupOlapTable.setCompactionPolicy("time_series");
+        Assertions.assertNull(RestoreReuseJudge.checkTabletMeta(in));
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in.backupOlapTable = null;
+        Assertions.assertNull(RestoreReuseJudge.checkTabletMeta(in));
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in = incrementalInput(CheckLevel.FULL);
+        in.backupOlapTable = null;
+        Assertions.assertNull(RestoreReuseJudge.firstRejectIncremental(in));
+    }
+
+    // The table signature of the atomic binding has the name, the type and the columns of an index of the table, not
+    // its id and properties, which a digest does not have either.
+    @Test
+    public void testAtomicTabletMetaComparesTheIndexesOfTheTable() {
+        Map<String, String> parser = Maps.newHashMap();
+        parser.put("parser", "english");
+        tbl2.setIndexes(Lists.newArrayList(new Index(70001L, "idx_k1", Lists.newArrayList("k1"),
+                IndexType.INVERTED, parser, null)));
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        OlapTable backup = atomicBackupOf(in);
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        // another id
+        backup.setIndexes(Lists.newArrayList(new Index(70002L, "idx_k1", Lists.newArrayList("k1"),
+                IndexType.INVERTED, parser, null)));
+        Assertions.assertEquals("TABLET_META_TABLE_INDEX", RestoreReuseJudge.firstReject(in));
+        // other properties
+        Map<String, String> chinese = Maps.newHashMap();
+        chinese.put("parser", "chinese");
+        backup.setIndexes(Lists.newArrayList(new Index(70001L, "idx_k1", Lists.newArrayList("k1"),
+                IndexType.INVERTED, chinese, null)));
+        Assertions.assertEquals("TABLET_META_TABLE_INDEX", RestoreReuseJudge.firstReject(in));
+        // no index
+        backup.setIndexes(Lists.newArrayList());
+        Assertions.assertEquals("TABLET_META_TABLE_INDEX", RestoreReuseJudge.firstReject(in));
+        backup.setIndexes(Lists.newArrayList(new Index(70001L, "idx_k1", Lists.newArrayList("k1"),
+                IndexType.INVERTED, parser, null)));
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+    }
+
+    private MaterializedIndexMeta baseMeta(OlapTable table) {
+        return table.getIndexMetaByIndexId(table.getBaseIndexId());
+    }
+
+    private static void setSchemaIds(MaterializedIndexMeta meta, int schemaVersion, int maxColUniqueId) {
+        meta.setSchemaVersion(schemaVersion);
+        meta.setMaxColUniqueId(maxColUniqueId);
+    }
+
+    private RestoreReuseJudge.Input chainInput(boolean incremental) {
+        return incremental ? incrementalInput(CheckLevel.FULL) : input(CheckLevel.FULL);
+    }
+
+    // the first reason of the digest chain, or of the incremental one
+    private static String firstRejectOfChain(RestoreReuseJudge.Input in, boolean incremental) {
+        return incremental ? RestoreReuseJudge.firstRejectIncremental(in) : RestoreReuseJudge.firstReject(in);
+    }
+
+    // The reason that an atomic restore rejects p1, by the digest chain or the incremental one, if the schema version
+    // and the max column unique id of the base index are the first two ids on the table being replaced, and the
+    // other two on the table of the backup. Null if p1 is a candidate.
+    private String rejectBySchemaIds(boolean incremental, int localVersion, int localMaxUniqueId, int backupVersion,
+            int backupMaxUniqueId) {
+        RestoreReuseJudge.Input in = chainInput(incremental);
+        OlapTable backup = atomicBackupOf(in);
+        setSchemaIds(baseMeta(tbl2), localVersion, localMaxUniqueId);
+        setSchemaIds(baseMeta(backup), backupVersion, backupMaxUniqueId);
+        return firstRejectOfChain(in, incremental);
+    }
+
+    // The rowsets of a kept tablet are the local ones, with the schema they were written with, and the table after the
+    // restore is the table of the backup, whose index meta the next schema change goes on from. So the schema version
+    // and the max column unique id of the local index must not be above those of the backup, see
+    // RestoreReuseJudge#firstSchemaDifference. Below and equal are kept: the equal ones are a table restored from its
+    // own backup, or the one that had the same columns added and dropped on both sides, in the same order (CCR).
+    @Test
+    public void testAtomicSchemaIdsOfTheLocalDataMustNotBeAheadOfTheBackup() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            // as the mocked tables have them
+            Assertions.assertNull(rejectBySchemaIds(incremental, 0, -1, 0, -1));
+            // the same after the same add and drop of a column on both sides
+            Assertions.assertNull(rejectBySchemaIds(incremental, 2, 8, 2, 8));
+            // the local one is behind (the backup went through more schema changes): kept
+            Assertions.assertNull(rejectBySchemaIds(incremental, 1, 8, 3, 8));
+            Assertions.assertNull(rejectBySchemaIds(incremental, 2, 7, 2, 9));
+            Assertions.assertNull(rejectBySchemaIds(incremental, 1, 7, 3, 9));
+            // the local schema version is ahead, which the compaction of a rowset of it with the later ones would
+            // take the schema of
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 2, 8, 0, 8));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 3, 7, 2, 9));
+            // the local max column unique id is ahead: a new column of the table of the backup may get the id of a
+            // column that the local files still have
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    rejectBySchemaIds(incremental, 2, 9, 2, 8));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    rejectBySchemaIds(incremental, 1, 8, 3, 7));
+            // both: the first of them is the reason
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                    rejectBySchemaIds(incremental, 4, 9, 2, 8));
+        }
+    }
+
+    // Each index has its own schema version and max column unique id.
+    @Test
+    public void testAtomicSchemaIdsAreComparedForEveryIndex() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            MaterializedIndexMeta localRollup = tbl2.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID);
+            MaterializedIndexMeta backupRollup = backup.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID);
+            // the base index is ahead of the backup, the rollup index is not
+            setSchemaIds(baseMeta(tbl2), 2, 2);
+            setSchemaIds(baseMeta(backup), 1, 1);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, firstRejectOfChain(in, incremental));
+            // the base index is the same, the rollup index is ahead
+            setSchemaIds(baseMeta(backup), 2, 2);
+            setSchemaIds(localRollup, 5, 3);
+            setSchemaIds(backupRollup, 4, 3);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION, firstRejectOfChain(in, incremental));
+            setSchemaIds(backupRollup, 5, 2);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_MAX_COL_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+            // the rollup index is the same or behind
+            setSchemaIds(backupRollup, 5, 3);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            setSchemaIds(backupRollup, 6, 4);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+        }
+    }
+
+    // The files name a column by its unique id: a column with another one on the table of the backup is read as the
+    // default value, though the digest of the local data is that of the backup. The digest chain has no comparison of
+    // the columns (the token chain has one, see testTokenNeedsTheSameStructure).
+    @Test
+    public void testAtomicColumnUniqueIdsMustBeTheSame() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            // a column of the base index
+            backup.getBaseSchema().get(2).setUniqueId(12345);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+            backup.getBaseSchema().get(2).setUniqueId(tbl2.getBaseSchema().get(2).getUniqueId());
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            // a column of the rollup index
+            backup.getSchemaByIndexId(CatalogMocker.TEST_ROLLUP_ID, true).get(1).setUniqueId(777);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_UNIQUE_ID,
+                    firstRejectOfChain(in, incremental));
+        }
+    }
+
+    // The atomic binding compares the table signature, which has the names and the columns of the indexes, but the
+    // schema ids are read from the index meta of the table of the backup, which may lack the index, its meta, or some
+    // columns that the binding found. That is a reason to reject the partition, as every other difference is, and not
+    // an exception: the exception clears the candidates of the whole job (RestoreJob#selectReuseCandidates).
+    @Test
+    public void testAtomicIndexMetaThatCanNotBeComparedIsRejectedWithAReason() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            // the table of the backup has no index of the name of the rollup of the table being replaced
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            Assertions.assertNull(firstRejectOfChain(in, incremental));
+            Assertions.assertTrue(backup.deleteIndexInfo(CatalogMocker.TEST_ROLLUP_NAME));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_INDEX_UNKNOWN, firstRejectOfChain(in, incremental));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_INDEX_UNKNOWN, RestoreReuseJudge.checkTabletMeta(in));
+
+            // the index is named, and its meta is not there
+            in = chainInput(incremental);
+            backup = atomicBackupOf(in);
+            Map<Long, MaterializedIndexMeta> backupMetas = Deencapsulation.getField(backup, "indexIdToMeta");
+            Assertions.assertNotNull(backupMetas.remove(CatalogMocker.TEST_ROLLUP_ID));
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_INDEX_UNKNOWN, firstRejectOfChain(in, incremental));
+
+            // the meta of the index of the table being replaced is not there
+            in = chainInput(incremental);
+            atomicBackupOf(in);
+            Map<Long, MaterializedIndexMeta> localMetas = Deencapsulation.getField(tbl2, "indexIdToMeta");
+            MaterializedIndexMeta localRollup = localMetas.remove(CatalogMocker.TEST_ROLLUP_ID);
+            Assertions.assertNotNull(localRollup);
+            try {
+                Assertions.assertEquals(RestoreReuseJudge.TABLET_META_INDEX_UNKNOWN,
+                        firstRejectOfChain(in, incremental));
+            } finally {
+                localMetas.put(CatalogMocker.TEST_ROLLUP_ID, localRollup);
+            }
+
+            // the index has another number of columns: the first ids are the same, the files are not
+            in = chainInput(incremental);
+            backup = atomicBackupOf(in);
+            List<Column> backupColumns = baseMeta(backup).getSchema();
+            backupColumns.remove(backupColumns.size() - 1);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_COUNT, firstRejectOfChain(in, incremental));
+            in = chainInput(incremental);
+            backup = atomicBackupOf(in);
+            List<Column> rollupColumns = backup.getIndexMetaByIndexId(CatalogMocker.TEST_ROLLUP_ID).getSchema();
+            rollupColumns.remove(rollupColumns.size() - 1);
+            Assertions.assertEquals(RestoreReuseJudge.TABLET_META_COLUMN_COUNT, firstRejectOfChain(in, incremental));
+        }
+    }
+
+    // The job: the table of the backup that the schema ids are read from lacks an index of the table being replaced.
+    // The binding passed (it is that of the staging table, which the restore made), so both partitions are
+    // rejected by the judge, with the reason counted; the selection is not thrown away with the result of the others.
+    @Test
+    public void testAtomicIndexMetaThatCanNotBeComparedDoesNotClearTheSelectionOfTheJob() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        Assertions.assertNotNull(job.getReuseResult());
+        Map<String, OlapTable> bound = Maps.newHashMap();
+        bound.put(CatalogMocker.TEST_TBL2_NAME, staging(job));
+        Map<Long, RestoreJob.TabletRef> bases = Deencapsulation.getField(job, "atomicTabletBases");
+        Assertions.assertFalse(bases.isEmpty());
+
+        // the table of the backup, as the job captured it, but without the rollup index
+        Map<String, RestoreJob.BackupStamps> stamps = Deencapsulation.getField(job, "backupStamps");
+        RestoreJob.BackupStamps tableStamps = stamps.get(CatalogMocker.TEST_TBL2_NAME);
+        OlapTable backup = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        Assertions.assertTrue(backup.deleteIndexInfo(CatalogMocker.TEST_ROLLUP_NAME));
+        tableStamps.table = backup;
+
+        job.selectReuseCandidates(db, bound, bases);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertNotNull(result, "the exception of the judge cleared the selection of the whole job");
+        Assertions.assertEquals(2L, (long) result.getRejected().get(RestoreReuseJudge.TABLET_META_INDEX_UNKNOWN));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        Assertions.assertTrue(result.getDecisions().isEmpty());
+    }
+
+    // The keys type, and whether the unique keys are merged on write, are in the meta of a tablet and decide how its
+    // rowsets are read and compacted (the delete bitmap of a merge-on-write table), but neither is in the table
+    // signature of the atomic binding, and the digest is that of the logical rows. A unique merge-on-read table and a
+    // unique merge-on-write one (or an aggregate one whose value columns are all REPLACE, as unique ones are in the
+    // signature) are bound and have the same digest, so the kept tablet would be read by the table of the other model.
+    @Test
+    public void testAtomicTableModelMustBeTheSame() {
+        for (boolean incremental : new boolean[] {false, true}) {
+            // unique merge-on-read and merge-on-write: each of them is reused by itself, and not by the other
+            for (boolean localMow : new boolean[] {false, true}) {
+                String what = (incremental ? "incremental" : "digest") + ", local merge-on-write " + localMow;
+                Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);
+                tbl2.setEnableUniqueKeyMergeOnWrite(localMow);
+                digestAlgo = localMow ? 2 : 1;
+                RestoreReuseJudge.Input in = chainInput(incremental);
+                OlapTable backup = atomicBackupOf(in);
+                Assertions.assertNull(firstRejectOfChain(in, incremental), what);
+                backup.setEnableUniqueKeyMergeOnWrite(!localMow);
+                Assertions.assertEquals("TABLET_META_MERGE_ON_WRITE", firstRejectOfChain(in, incremental), what);
+                backup.setEnableUniqueKeyMergeOnWrite(localMow);
+                Assertions.assertNull(firstRejectOfChain(in, incremental), what);
+            }
+
+            // the keys type: the model of the backup is not that of the table being replaced
+            String what = incremental ? "incremental" : "digest";
+            Deencapsulation.setField(tbl2, "keysType", KeysType.UNIQUE_KEYS);
+            tbl2.setEnableUniqueKeyMergeOnWrite(false);
+            digestAlgo = 1;
+            RestoreReuseJudge.Input in = chainInput(incremental);
+            OlapTable backup = atomicBackupOf(in);
+            for (KeysType other : new KeysType[] {KeysType.DUP_KEYS, KeysType.AGG_KEYS}) {
+                Deencapsulation.setField(backup, "keysType", other);
+                Assertions.assertEquals("TABLET_META_KEYS_TYPE", firstRejectOfChain(in, incremental), what + other);
+            }
+            Deencapsulation.setField(backup, "keysType", KeysType.UNIQUE_KEYS);
+            Assertions.assertNull(firstRejectOfChain(in, incremental), what);
+            // the table being replaced is a duplicate one: the backup is a unique one, with the same columns
+            Deencapsulation.setField(tbl2, "keysType", KeysType.DUP_KEYS);
+            Assertions.assertEquals("TABLET_META_KEYS_TYPE", firstRejectOfChain(in, incremental), what);
+            backup.setEnableUniqueKeyMergeOnWrite(true);
+            Assertions.assertEquals("TABLET_META_KEYS_TYPE", firstRejectOfChain(in, incremental), what);
+        }
+    }
+
+    // The job: the table being replaced is ahead of the backup in the schema ids after the table of the backup was
+    // copied, so no partition is a candidate, the reason is counted, and the snapshots are the usual ones.
+    @Test
+    public void testAtomicPartitionsAheadOfTheBackupInSchemaIdsAreNotCandidates() {
+        Config.enable_restore_atomic_reuse = true;
+        RestoreJob job = newAtomicJob(selfBackupJobInfo(), "full");
+        // a column is added and dropped on the table being replaced
+        setSchemaIds(baseMeta(tbl2), 2, 8);
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertNotNull(result);
+        Assertions.assertEquals(2L, (long) result.getRejected().get(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        Assertions.assertTrue(result.getDecisions().isEmpty());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(digestTasks(submitted).isEmpty());
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertFalse(snapshots.isEmpty());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertFalse(task.isRestoreLocalSource());
+            Assertions.assertFalse(task.isRestoreIncremental());
+        }
+    }
+
+    // A non-atomic restore keeps the index meta of the local table, which the local rowsets were written under, and
+    // does not compare the schema ids: they can not be ahead of it.
+    @Test
+    public void testNonAtomicRestoreDoesNotCompareTheSchemaIds() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        in.backupOlapTable = tbl2.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        setSchemaIds(baseMeta(tbl2), 5, 9);
+        setSchemaIds(baseMeta(in.backupOlapTable), 0, 0);
+        in.backupOlapTable.getBaseSchema().get(0).setUniqueId(12345);
+        // they would be a reason, if they were compared
+        Assertions.assertEquals(RestoreReuseJudge.TABLET_META_SCHEMA_VERSION,
+                RestoreReuseJudge.firstSchemaDifference(in));
+        Assertions.assertNull(RestoreReuseJudge.checkTabletMeta(in));
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+    }
+
+    // The unique id of a sub column is part of the schema of the files. The FE gives none to them (they are all -1),
+    // so it never differs today, but sameColumn compares them, for the elements of an array, the key and the value of a
+    // map, the fields of a struct, at any depth.
+    @Test
+    public void testSameColumnComparesTheUniqueIdsOfTheSubColumns() {
+        Type nested = new ArrayType(Type.INT, true);
+        Type[] types = new Type[] {
+                new ArrayType(Type.INT, true),
+                new MapType(Type.INT, nested, true, true),
+                new StructType(new StructField("f1", Type.INT, null, true), new StructField("f2", nested, null, true))
+        };
+        for (Type type : types) {
+            Column local = new Column("c", type, true);
+            Column backup = new Column("c", type, true);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            // the column itself
+            backup.setUniqueId(3);
+            Assertions.assertFalse(RestoreReuseJudge.sameColumn(local, backup));
+            local.setUniqueId(3);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            // each sub column, and the sub columns of them
+            assertSubColumnUniqueIds(local, backup, local.getChildren(), backup.getChildren());
+        }
+    }
+
+    private static void assertSubColumnUniqueIds(Column local, Column backup, List<Column> localSubs,
+            List<Column> backupSubs) {
+        for (int i = 0; i < localSubs.size(); i++) {
+            backupSubs.get(i).setUniqueId(7);
+            Assertions.assertFalse(RestoreReuseJudge.sameColumn(local, backup));
+            localSubs.get(i).setUniqueId(7);
+            Assertions.assertTrue(RestoreReuseJudge.sameColumn(local, backup));
+            assertSubColumnUniqueIds(local, backup, localSubs.get(i).getChildren(), backupSubs.get(i).getChildren());
+        }
     }
 
     @Test
@@ -3992,22 +4644,29 @@ public class RestoreReuseTest {
     }
 
     @Test
-    public void testTheFailureOfANonAtomicIncrementalAppendIsNotConverged() {
+    public void testTheFailureOfANonAtomicIncrementalAppendConvergesOnNotRetryableOnly() {
         newHandler();
         int origMax = Config.restore_local_source_task_max_retry;
         Config.restore_local_source_task_max_retry = 1;
         try {
             RestoreJob job = atomicIncrementalJob(Maps.newHashMap());
             toCommitting(job);
-            // an incremental append of a tablet which was not loaded from a local source (the non atomic restore)
+            // An incremental append of a tablet which was not loaded from a local source (non-atomic restore):
+            // transient failures still retry without converging on max_retry, while an explicit
+            // RESTORE_NOT_RETRYABLE from the backend cancels the job immediately instead of waiting until timeout.
             DirMoveTask append = new DirMoveTask(null, CatalogMocker.BACKEND1_ID, 777002L, job.getJobId(), db.getId(),
                     tbl2.getId(), p1().getId(), p1().getBaseIndex().getId(), tabletOf(p1()), "/path/snapshot", 1, true);
             append.setIncrementalRange(V1, V2);
             Assertions.assertFalse(append.isLocalSourceLoaded());
             failed(append, 100);
-            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR,
-                    RestoreJob.RESTORE_NOT_RETRYABLE + " not for this task")));
+            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR, "transient")));
             Assertions.assertEquals(RestoreJobState.COMMITTING, job.getState());
+
+            Assertions.assertFalse(job.finishDirMoveTask(append, failure(TStatusCode.INTERNAL_ERROR,
+                    RestoreJob.RESTORE_NOT_RETRYABLE + " tablet version mismatch")));
+            Assertions.assertEquals(RestoreJobState.CANCELLED, job.getState());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains("tablet version mismatch"),
+                    job.getStatus().getErrMsg());
         } finally {
             Config.restore_local_source_task_max_retry = origMax;
         }
@@ -4156,10 +4815,304 @@ public class RestoreReuseTest {
     // a rolling upgrade from a version with the state token only keeps reusing by the latter.
     @Test
     public void testConstantsOfTheCapability() {
-        Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(5, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Assertions.assertEquals(1, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
         Assertions.assertEquals(3, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
         Assertions.assertEquals(4, RestoreJob.RESTORE_REUSE_CAPABILITY_BINLOG_GC_EPOCH);
+        Assertions.assertEquals(5, RestoreJob.RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // atomic restore: the backends of the replicas of the table being replaced
+    // ---------------------------------------------------------------------------------------------
+
+    // The check of the nodes above skips the backends that are not alive, and is made once at the start of the job.
+    // The snapshot task of the local source is sent to the backend of each replica of the table being replaced, so a
+    // partition with a replica on a backend that is not alive, or is not of a version that knows the task, is
+    // downloaded: when it is judged, and again when the decisions are fixed.
+
+    // the backend of the replicas on it, as the cluster knows it now
+    private void replicaBackend(long id, boolean alive, int capability) {
+        Backend be = new Backend(id, "be" + id, 9050);
+        be.setRestoreReuseCapability(capability);
+        be.setAlive(alive);
+        Mockito.when(systemInfo.getBackend(id)).thenReturn(be);
+    }
+
+    // no partition keeps its data or appends the increment: the usual snapshots are made, for the download
+    private void assertAtomicDownloadsAll(RestoreJob job) {
+        Assertions.assertEquals(0, job.getReuseResult().getKeptPartitions());
+        Assertions.assertEquals(0, job.getReuseResult().getIncrementalPartitions());
+        Assertions.assertTrue(job.getLocalSourceStagingPartitions().isEmpty());
+        Assertions.assertFalse(snapshotTasks(submitted).isEmpty());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertFalse(task.isRestoreLocalSource());
+            Assertions.assertFalse(task.isRestoreIncremental());
+            Assertions.assertFalse(task.toThrift().isSetVersion());
+        }
+    }
+
+    @Test
+    public void testReplicaBackendsAreAConditionOfTheChains() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in.replicaBackendReject = RestoreJob.REPLICA_BACKEND_DOWN;
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreReuseJudge.firstReject(in));
+        // the conditions before it give the reason of a partition that fails more than one
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstReject(in));
+
+        in = incrementalInput(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectIncremental(in));
+        in.replicaBackendReject = RestoreJob.MIXED_VERSIONS;
+        Assertions.assertEquals(RestoreJob.MIXED_VERSIONS, RestoreReuseJudge.firstRejectIncremental(in));
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstRejectIncremental(in));
+    }
+
+    @Test
+    public void testAtomicPartitionsWithAReplicaOnABackendThatIsNotAliveAreDownloaded() {
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2L, (long) result.getRejected().get(RestoreJob.REPLICA_BACKEND_DOWN));
+        Assertions.assertTrue(result.getDecisions().isEmpty());
+        // no digest is asked for: the usual snapshots, as when the partitions are not candidates
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        Assertions.assertTrue(digestTasks(submitted).isEmpty());
+        assertAtomicDownloadsAll(job);
+    }
+
+    @Test
+    public void testAtomicPartitionsWithAReplicaOnABackendWithoutTheCapabilityAreDownloaded() {
+        // alive, and started again as a version that does not know the task: the check of the nodes at the start of
+        // the job could not see it
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, 0);
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        Assertions.assertEquals(2L, (long) job.getReuseResult().getRejected().get(RestoreJob.MIXED_VERSIONS));
+        Assertions.assertTrue(job.getReuseResult().getDecisions().isEmpty());
+        Deencapsulation.invoke(job, "allReplicasCreated");
+        Assertions.assertTrue(digestTasks(submitted).isEmpty());
+        assertAtomicDownloadsAll(job);
+    }
+
+    // what the local source needs is the capability 1, the digest needs more: that is checked for all the nodes
+    @Test
+    public void testAtomicCandidatesNeedTheCapabilityOfTheLocalSourceOfTheBackends() {
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
+        toVerifying(job);
+        Assertions.assertFalse(newDigestTasks().isEmpty());
+    }
+
+    @Test
+    public void testAtomicCapabilityOfTheBackendsIsNotCheckedIfNotRequired() {
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, 0);
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
+    }
+
+    // a backend that is not alive can not make the snapshot, the capability is not what it is about
+    @Test
+    public void testAtomicBackendThatIsNotAliveIsNotAskedEvenIfTheCapabilityIsNotRequired() {
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        Assertions.assertEquals(2L, (long) job.getReuseResult().getRejected().get(RestoreJob.REPLICA_BACKEND_DOWN));
+    }
+
+    // the non-atomic keep sends no task to the backends of the replicas: they are not looked at
+    @Test
+    public void testNonAtomicReuseDoesNotLookAtTheBackendsOfTheReplicas() {
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        RestoreJob job = prepareJob("full");
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
+    }
+
+    @Test
+    public void testFindReplicaBackendReject() {
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p2()));
+        // not alive: both partitions have a replica on the backend
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p2()));
+        // gone from the cluster
+        Mockito.when(systemInfo.getBackend(CatalogMocker.BACKEND1_ID)).thenReturn(null);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+        // the capability: the first of the local source is enough
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED - 1);
+        Assertions.assertEquals(RestoreJob.MIXED_VERSIONS, RestoreJob.findReplicaBackendReject(p1()));
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        // appending the increment needs the capability of the digest
+        Assertions.assertEquals(RestoreJob.MIXED_VERSIONS,
+                RestoreJob.findReplicaBackendReject(p1(), RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST));
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1(), RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST));
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        // not required: the backend must be alive still
+        Config.restore_reuse_require_capability = false;
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, 0);
+        Assertions.assertNull(RestoreJob.findReplicaBackendReject(p1()));
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, 0);
+        Assertions.assertEquals(RestoreJob.REPLICA_BACKEND_DOWN, RestoreJob.findReplicaBackendReject(p1()));
+    }
+
+    @Test
+    public void testAtomicKeepIsDownloadedWhenABackendIsNotAliveAnyMoreWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // the digests are those of the backup, then a backend goes down before the snapshots are asked for
+        replicaBackend(CatalogMocker.BACKEND1_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        assertAtomicDownloadsAll(job);
+        // shown with the other reasons of a partition that is downloaded after it was judged
+        String estimate = job.getReuseShadowStats().toJson(result);
+        Assertions.assertTrue(estimate.contains("\"download_other\":2"), estimate);
+    }
+
+    @Test
+    public void testAtomicKeepIsDownloadedWhenABackendIsOfAnOldVersionWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // started again as an old version
+        replicaBackend(CatalogMocker.BACKEND3_ID, true, 0);
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        for (RestoreReuseResult.Decision decision : job.getReuseResult().getDecisions()) {
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        assertAtomicDownloadsAll(job);
+    }
+
+    @Test
+    public void testAtomicIncrementalIsDownloadedWhenABackendIsNotAliveAnyMoreWhenTheDecisionsAreFixed() {
+        Config.enable_restore_incremental_append = true;
+        RestoreJob job = prepareAtomicJob(incrementalJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        replicaBackend(CatalogMocker.BACKEND2_ID, false, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.incremental);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        assertAtomicDownloadsAll(job);
+    }
+
+    // The increment is appended by what only the capability of the digest (3) understands, while the snapshot of the
+    // local source of a partition that is kept needs the capability 1: a backend that reports 1 when the decisions are
+    // fixed, as it was started again as the version that only keeps by the state token after it was asked for the
+    // digest (the digests are in), downgrades the partition that appends the increment, not the one that is kept.
+    @Test
+    public void testAtomicIncrementalIsDownloadedWhenABackendLostTheCapabilityOfTheDigestWhenTheDecisionsAreFixed() {
+        Config.enable_restore_incremental_append = true;
+        RestoreJob job = prepareAtomicJob(incrementalJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // the capability of the backend goes from 3 to 1 after the digests of the increment were asked for
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        Assertions.assertEquals(0, result.getIncrementalPartitions());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.incremental);
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        assertAtomicDownloadsAll(job);
+    }
+
+    @Test
+    public void testNonAtomicIncrementalIsDownloadedWhenABackendLostTheCapabilityOfTheDigestWhenTheDecisionsAreFixed() {
+        Config.enable_restore_incremental_append = true;
+        RestoreJob job = newJob(incrementalJobInfo(), "full");
+        Deencapsulation.invoke(job, "checkAndPrepareMeta");
+        Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // BE2 downgrades from capability 3 to 1 while digest tasks are in flight.
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getDecisions().size());
+        Assertions.assertEquals(2, result.getDownloadedPartitions());
+        Assertions.assertEquals(0, result.getIncrementalPartitions());
+        for (RestoreReuseResult.Decision decision : result.getDecisions()) {
+            Assertions.assertFalse(decision.incremental);
+            Assertions.assertFalse(decision.kept);
+            Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_BACKEND, decision.reason);
+        }
+        Assertions.assertEquals(2, versionInfo(job).size());
+        Assertions.assertEquals(replicasOf(p1()) + replicasOf(p2()), snapshotTasks(submitted).size());
+        Assertions.assertTrue(submitted.stream().noneMatch(t -> t instanceof SnapshotTask
+                && ((SnapshotTask) t).isRestoreIncremental()));
+    }
+
+    // the same backend, the capability of the digest not lost: the increment is appended, as the digests said
+    @Test
+    public void testAtomicIncrementalStandsWhenTheBackendsKeepTheCapabilityOfTheDigestWhenTheDecisionsAreFixed() {
+        Config.enable_restore_incremental_append = true;
+        RestoreJob job = prepareAtomicJob(incrementalJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_DIGEST);
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(2, result.getIncrementalPartitions());
+        Assertions.assertEquals(0, result.getDownloadedPartitions());
+    }
+
+    // the partition that is kept needs the capability of the local source only, the one of the digest is not asked
+    @Test
+    public void testAtomicKeepStandsWhenABackendHasTheCapabilityOfTheLocalSourceOnlyWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        replicaBackend(CatalogMocker.BACKEND2_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_MIN_REQUIRED);
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptAtomicPartitions());
+        Assertions.assertEquals(0, job.getReuseResult().getDownloadedPartitions());
+    }
+
+    // a partition whose backends are fine is not touched by the one of another
+    @Test
+    public void testAtomicKeepStandsWhenTheBackendsAreFineWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        replicaBackend(CatalogMocker.BACKEND1_ID, true, RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptAtomicPartitions());
+        Assertions.assertEquals(0, job.getReuseResult().getDownloadedPartitions());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -5471,5 +6424,762 @@ public class RestoreReuseTest {
             Assertions.assertTrue(PartitionStateToken.isTainted(p1()), state.name());
             Assertions.assertTrue(PartitionStateToken.isTainted(p2()), state.name());
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // the inverted index jobs of the local partitions
+    // ---------------------------------------------------------------------------------------------
+
+    // The tasks of an inverted index job (BUILD INDEX, DROP INDEX) change the index files of the replicas of its
+    // partition in place, one after the other, whatever the digest of the data or the state token says. A partition
+    // that has a job which is not done is downloaded, not kept and not appended to: when it is judged, and again when
+    // the decisions are fixed.
+
+    // the partitions of test_tbl2 that have an inverted index job that is not done, as the schema change handler tells
+    private void unfinishedIndexJobOn(Partition... partitions) {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        for (Partition partition : partitions) {
+            partitionIds.computeIfAbsent(tbl2.getId(), id -> Sets.newHashSet()).add(partition.getId());
+        }
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+    }
+
+    @Test
+    public void testIndexChangeJobIsAConditionOfTheChains() {
+        RestoreReuseJudge.Input in = input(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstReject(in));
+        in.indexChangeJobUnfinished = true;
+        Assertions.assertEquals(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED, RestoreReuseJudge.firstReject(in));
+        // the conditions before it give the reason of a partition that fails more than one
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstReject(in));
+
+        in = incrementalInput(CheckLevel.FULL);
+        Assertions.assertNull(RestoreReuseJudge.firstRejectIncremental(in));
+        in.indexChangeJobUnfinished = true;
+        Assertions.assertEquals(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED,
+                RestoreReuseJudge.firstRejectIncremental(in));
+        in.minPartitionBytes = 1000000;
+        Assertions.assertEquals("TOO_SMALL", RestoreReuseJudge.firstRejectIncremental(in));
+    }
+
+    @Test
+    public void testHasUnfinishedIndexChangeJob() {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 2L));
+        partitionIds.put(1L, Sets.newHashSet(2L, 3L));
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 2L));
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 3L));
+        // another partition of the table, or the partition with that id of another table
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 1L, 4L));
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(partitionIds, 2L, 2L));
+    }
+
+    // What is left of a job that a restart of the frontend lost: the jobs are in its memory and not in its image, and
+    // the id of the job is pending in the state token of the partition, which is.
+    @Test
+    public void testHasUnfinishedIndexChangeJobOfAPartitionThatHasTheJobPendingInItsToken() {
+        Map<Long, Set<Long>> noJob = Maps.newHashMap();
+        Partition part = p1();
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), part));
+        PartitionStateToken.addPendingIndexJob(part, 99L);
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), part));
+        // the job ends, or is cancelled (and the partition is tainted, which is not a job that is not done)
+        PartitionStateToken.invalidateAfterIndexJob(part, 99L);
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), part));
+        PartitionStateToken.addPendingIndexJob(part, 99L);
+        PartitionStateToken.taintAfterIndexJob(part, 99L);
+        Assertions.assertTrue(PartitionStateToken.isTainted(part));
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), part));
+        // the jobs that the frontend has are asked as well
+        noJob.put(tbl2.getId(), Sets.newHashSet(part.getId()));
+        Assertions.assertTrue(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), part));
+        // the job of the other partition of the table, and the partition with that id of another table
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId(), p2()));
+        Assertions.assertFalse(RestoreReuseJudge.hasUnfinishedIndexChangeJob(noJob, tbl2.getId() + 1, part));
+    }
+
+    @Test
+    public void testPartitionWithAnIndexChangeJobThatTheFrontendLostIsDownloaded() {
+        PartitionStateToken.addPendingIndexJob(p1(), 99L);
+        assertPartitionWithAnIndexChangeJobIsDownloaded();
+    }
+
+    @Test
+    public void testPartitionWithAnIndexChangeJobIsDownloaded() {
+        unfinishedIndexJobOn(p1());
+        assertPartitionWithAnIndexChangeJobIsDownloaded();
+    }
+
+    // p1 has an inverted index job that is not done, p2 does not: p2 is the only candidate, and p1 is restored
+    private void assertPartitionWithAnIndexChangeJobIsDownloaded() {
+        RestoreJob job = prepareJob("full");
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1L,
+                (long) result.getRejected().get(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // only p2 is a candidate: the digest of p1 is not asked for
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+        // p1 is restored as it is without the reuse
+        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+        Assertions.assertEquals(replicasOf(p1()), snapshots.size());
+        for (SnapshotTask task : snapshots) {
+            Assertions.assertEquals(p1().getId(), task.getPartitionId());
+        }
+    }
+
+    // the job of the other partition of the table, and the job of the partition with that id of another table, are
+    // not the job of the partition
+    @Test
+    public void testPartitionIsKeptWhenTheIndexChangeJobsAreOfOtherPartitions() {
+        Map<Long, Set<Long>> partitionIds = Maps.newHashMap();
+        partitionIds.put(tbl2.getId() + 1, Sets.newHashSet(p1().getId(), p2().getId()));
+        partitionIds.put(tbl2.getId(), Sets.newHashSet(p1().getId() + 1000, p2().getId() + 1000));
+        Mockito.when(schemaChangeHandler.getPartitionIdsOfUnfinishedIndexChangeJobs()).thenReturn(partitionIds);
+        RestoreJob job = prepareJob("full");
+        Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(), job.getReuseResult().toString());
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(2, job.getReuseResult().getKeptPartitions());
+        Assertions.assertTrue(versionInfo(job).isEmpty());
+    }
+
+    // the job ends after the partition was judged: it was downloaded, as the decision was made
+    @Test
+    public void testPartitionIsStillDownloadedWhenTheIndexChangeJobEndsWhileVerifying() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        unfinishedIndexJobOn();
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(1, job.getReuseResult().getKeptPartitions());
+        Assertions.assertFalse(job.getReuseResult().isKept(tbl2.getId(), p1().getId()));
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    // the job is created after the partition was judged: the table is held in the RESTORE state, which no job can be
+    // created for, so this is a guard that is asked again as the replicas are
+    @Test
+    public void testIndexChangeJobWhileVerifyingChangesTheCandidate() {
+        RestoreJob job = prepareJob("full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        Assertions.assertNull(changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+        unfinishedIndexJobOn(p1());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, changeOf(job, p1()));
+        Assertions.assertNull(changeOf(job, p2()));
+
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptPartitions());
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+        Assertions.assertTrue(versionInfo(job).contains(tbl2.getId(), p1().getId()));
+        Assertions.assertFalse(versionInfo(job).contains(tbl2.getId(), p2().getId()));
+    }
+
+    @Test
+    public void testPartitionWithAnIndexChangeJobIsNotAppendedTo() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareIncrementalJob("full");
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        // only p2 is a candidate of the append
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportPrefix(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getIncrementalPartitions());
+        Assertions.assertNotNull(result.getIncremental(tbl2.getId(), p2().getId()));
+        Assertions.assertNull(result.getIncremental(tbl2.getId(), p1().getId()));
+        // p1 is restored whole: its snapshot is not the empty directory for an increment
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(task.getPartitionId() == p2().getId(), task.isRestoreIncremental());
+        }
+    }
+
+    @Test
+    public void testIncrementalAppendIsDownloadedWhenAnIndexChangeJobIsNotDoneWhenTheDecisionsAreFixed() {
+        RestoreJob job = prepareIncrementalJob("full");
+        toVerifying(job);
+        reportPrefix(job, newDigestTasks(), Maps.newHashMap());
+        unfinishedIndexJobOn(p1());
+        waitDigests(job);
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getIncrementalPartitions());
+        Assertions.assertNotNull(result.getIncremental(tbl2.getId(), p2().getId()));
+        Assertions.assertNull(result.getIncremental(tbl2.getId(), p1().getId()));
+        Assertions.assertEquals(RestoreReuseResult.DOWNLOAD_CHANGED, result.getDecisions().stream()
+                .filter(d -> d.partitionId == p1().getId()).findFirst().get().reason);
+    }
+
+    @Test
+    public void testAtomicPartitionWithAnIndexChangeJobIsDownloaded() {
+        unfinishedIndexJobOn(p1());
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        RestoreReuseResult result = job.getReuseResult();
+        Assertions.assertEquals(1L,
+                (long) result.getRejected().get(RestoreReuseJudge.INDEX_CHANGE_JOB_UNFINISHED));
+        Assertions.assertEquals(1, result.getRejected().size(), result.getRejected().toString());
+        toVerifying(job);
+        List<RestoreDigestTask> tasks = newDigestTasks();
+        Assertions.assertEquals(replicasOf(p2()), tasks.size());
+        for (RestoreDigestTask task : tasks) {
+            Assertions.assertEquals(p2().getId(), task.getPartitionId());
+        }
+        reportAll(job, tasks, Maps.newHashMap());
+        waitDigests(job);
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState());
+        result = job.getReuseResult();
+        Assertions.assertEquals(1, result.getKeptAtomicPartitions());
+        Assertions.assertTrue(result.isKept(tbl2.getId(), p2().getId()));
+        Assertions.assertFalse(result.isKept(tbl2.getId(), p1().getId()));
+        // only the staging partition of p2 is protected and loaded from the local source
+        Partition stagingP2 = staging(job).getPartition(p2().getName());
+        Assertions.assertEquals(Sets.newHashSet(stagingP2.getId()), job.getLocalSourceStagingPartitions());
+        for (SnapshotTask task : snapshotTasks(submitted)) {
+            Assertions.assertEquals(task.getPartitionId() == stagingP2.getId(), task.isRestoreLocalSource());
+        }
+    }
+
+    @Test
+    public void testAtomicIndexChangeJobWhileVerifyingDownloadsThePartition() {
+        RestoreJob job = prepareAtomicJob(selfBackupJobInfo(), "full");
+        toVerifying(job);
+        reportAll(job, newDigestTasks(), Maps.newHashMap());
+        unfinishedIndexJobOn(p1());
+        assertOnlyP1IsDownloadedWhenTheBindingChanged(job);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // the tables and the partitions of a restore are fixed by id when the job is prepared
+    // ---------------------------------------------------------------------------------------------
+
+    private static final String TOKEN_OF_SINGLE = "token-of-the-only-partition";
+
+    // test_tbl has no partitioning: its only partition has the name of the table, and is renamed with the table
+    private OlapTable singleTbl() {
+        return (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_NAME);
+    }
+
+    // A backup of test_tbl taken in this cluster, with the state token of its only partition, restored as the alias
+    // if there is one.
+    private BackupJobInfo singleTblBackupJobInfo(String alias) {
+        OlapTable single = singleTbl();
+        BackupJobInfo info = new BackupJobInfo();
+        info.name = "snapshot_single";
+        info.backupTime = BACKUP_TIME;
+        info.dbId = db.getId();
+        info.dbName = db.getFullName();
+        info.success = true;
+        info.srcClusterId = SRC_CLUSTER;
+        info.tableCommitSeqMap = Maps.newHashMap();
+        info.tableCommitSeqMap.put(single.getId(), COMMIT_SEQ);
+        BackupOlapTableInfo tblInfo = new BackupOlapTableInfo();
+        tblInfo.id = single.getId();
+        Partition part = single.getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        BackupPartitionInfo partInfo = new BackupPartitionInfo();
+        partInfo.id = part.getId();
+        partInfo.version = part.getVisibleVersion();
+        partInfo.stateToken = TOKEN_OF_SINGLE;
+        for (MaterializedIndex index : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            BackupIndexInfo idxInfo = new BackupIndexInfo();
+            idxInfo.id = index.getId();
+            idxInfo.schemaHash = single.getSchemaHashByIndexId(index.getId());
+            partInfo.indexes.put(single.getIndexNameById(index.getId()), idxInfo);
+            for (Tablet tablet : index.getTablets()) {
+                idxInfo.sortedTabletInfoList.add(new BackupTabletInfo(tablet.getId(), Lists.newArrayList()));
+                idxInfo.tablets.put(tablet.getId(), Lists.newArrayList());
+                idxInfo.tabletsOrder.add(tablet.getId());
+            }
+        }
+        tblInfo.partitions.put(part.getName(), partInfo);
+        info.backupOlapTableObjects.put(single.getName(), tblInfo);
+        if (alias != null) {
+            info.setAlias(single.getName(), alias);
+        }
+        return info;
+    }
+
+    private RestoreJob newSingleTblJob(BackupJobInfo info, boolean atomic) {
+        OlapTable remoteTbl = singleTbl().selectiveCopy(null, IndexExtState.VISIBLE, true);
+        return new RestoreJob("restore_label", "2024-01-01 00:00:00", db.getId(), db.getFullName(), info, false,
+                new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false, false, atomic, false, env,
+                Repository.KEEP_ON_LOCAL_REPO_ID,
+                new BackupMeta(Lists.newArrayList(remoteTbl), Lists.<Resource>newArrayList()));
+    }
+
+    private static void assertSingleTblStamped(OlapTable formal, BackupJobInfo info, long restoreTime) {
+        Assertions.assertEquals(1, formal.getPartitions().size());
+        Partition only = formal.getPartitions().iterator().next();
+        BackupOlapTableInfo tblInfo = info.getOlapTableInfo(CatalogMocker.TEST_TBL_NAME);
+        Assertions.assertEquals(RestoreJob.buildRestoreLineage(info, tblInfo,
+                tblInfo.getPartInfo(CatalogMocker.TEST_SINGLE_PARTITION_NAME), restoreTime),
+                only.getRestoreLineage());
+        Assertions.assertEquals(TOKEN_OF_SINGLE, PartitionStateToken.effective(only));
+        Assertions.assertTrue(formal.getRestoreSource().isSameSource(info.dbId, tblInfo.id));
+    }
+
+    private static void forgetStamps(OlapTable table) {
+        table.setRestoreSource(null);
+        for (Partition part : table.getPartitions()) {
+            part.setRestoreLineage(null);
+            part.setStateToken(null);
+        }
+    }
+
+    /**
+     * Restore test_tbl, atomically or not, as itself or as an alias: the table of the backup is a table that is new
+     * (as the alias) or replaced (as itself), and the name that is set to the table also renames its only partition. The
+     * partition is fixed where the job is prepared, by the name that it has in the backup, and is found by that id where
+     * the job is committed, and replayed.
+     */
+    private void restoreSingleTblAndCheckTheStamps(boolean atomic, String alias) throws Exception {
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_state_token_track = true;
+        try {
+            OlapTable origin = singleTbl();
+            String name = alias == null ? origin.getName() : alias;
+            BackupJobInfo info = singleTblBackupJobInfo(alias);
+            RestoreJob job = newSingleTblJob(info, atomic);
+            Deencapsulation.invoke(job, "checkAndPrepareMeta");
+            Assertions.assertTrue(job.getStatus().ok(), job.getStatus().toString());
+
+            // the new table, which is the staging table of an atomic restore, under the temp name that the job gave it
+            OlapTable newTbl = staging(job);
+            String tempName = atomic ? RestoreJob.tableAliasWithAtomicRestore(name) : name;
+            Assertions.assertEquals(tempName, newTbl.getName());
+            Assertions.assertNotEquals(origin.getId(), newTbl.getId());
+            // its only partition was renamed with it, and is the partition that the job fixed by its backup name
+            Partition newPart = newTbl.getPartitions().iterator().next();
+            Assertions.assertEquals(tempName, newPart.getName());
+            Map<String, RestoreJob.RestoredOlapTable> fixed = Deencapsulation.getField(job, "restoredOlapTables");
+            Assertions.assertEquals(1, fixed.size());
+            RestoreJob.RestoredOlapTable restored = fixed.get(CatalogMocker.TEST_TBL_NAME);
+            Assertions.assertEquals(newTbl.getId(), restored.getTableId());
+            Assertions.assertEquals(1, restored.getPartitionIds().size());
+            Assertions.assertEquals(newPart.getId(),
+                    (long) restored.getPartitionIds().get(CatalogMocker.TEST_SINGLE_PARTITION_NAME));
+
+            // the job commits: the staging table replaces the table of the name, or the new table is the one of the alias
+            Assertions.assertTrue(db.registerTable(newTbl));
+            Status st = job.allTabletCommitted(false /* not replay */);
+            Assertions.assertTrue(st.ok(), st.toString());
+            long restoreTime = job.getFinishedTime();
+            OlapTable formal = (OlapTable) db.getTableNullable(name);
+            Assertions.assertSame(newTbl, formal);
+            Assertions.assertSame(newPart, formal.getPartitions().iterator().next());
+            Assertions.assertEquals(name, newPart.getName());
+            assertSingleTblStamped(formal, info, restoreTime);
+            if (alias != null) {
+                // the table that has the name of the table in the backup is not what the job restored
+                Assertions.assertSame(origin, singleTbl());
+                Assertions.assertNull(origin.getRestoreSource());
+                Assertions.assertNull(origin.getPartitions().iterator().next().getRestoreLineage());
+            }
+
+            // the follower replays the finished job, from the state before the replace, and stamps the same partition
+            RestoreJob finished = writeAndRead(job);
+            finished.setEnv(env);
+            Assertions.assertNotNull(Deencapsulation.getField(finished, "restoredOlapTables"));
+            if (atomic) {
+                db.unregisterTable(name);
+                formal.setName(tempName);
+                Assertions.assertTrue(db.registerTable(formal));
+                if (alias == null) {
+                    Assertions.assertTrue(db.registerTable(origin));
+                }
+            }
+            forgetStamps(formal);
+            finished.replayRun();
+            Assertions.assertSame(formal, db.getTableNullable(name));
+            assertSingleTblStamped(formal, info, restoreTime);
+        } finally {
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testAtomicRestoreOfAnUnpartitionedTableStampsItsOnlyPartition() throws Exception {
+        restoreSingleTblAndCheckTheStamps(true, null);
+    }
+
+    @Test
+    public void testAtomicRestoreOfAnUnpartitionedTableAsAnAliasStampsItsOnlyPartition() throws Exception {
+        restoreSingleTblAndCheckTheStamps(true, "test_tbl_alias");
+    }
+
+    @Test
+    public void testRestoreOfAnUnpartitionedTableAsAnAliasStampsItsOnlyPartition() throws Exception {
+        restoreSingleTblAndCheckTheStamps(false, "test_tbl_alias");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // unpartitioned (SinglePartitionInfo) table reuse: state token, logical digest (L0_TABLE),
+    // and incremental append, across DUP_KEYS / UNIQUE_KEYS (MoW) and non-atomic / atomic restore
+    // ---------------------------------------------------------------------------------------------
+
+    private Partition configureSingleTblForReuse(KeysType keysType, boolean mow, long version) {
+        OlapTable single = singleTbl();
+        // remove any staging table left by an earlier atomic sub-case
+        String atomicName = RestoreJob.tableAliasWithAtomicRestore(single.getName());
+        if (db.getTableNullable(atomicName) != null) {
+            db.unregisterTable(atomicName);
+        }
+        Deencapsulation.setField(single, "keysType", keysType);
+        single.setEnableUniqueKeyMergeOnWrite(mow);
+        single.setState(OlapTableState.NORMAL);
+        single.setRestoreSource(null);
+        digestAlgo = mow ? 2 : 1;
+
+        Partition part = single.getPartition(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        part.updateVersionForRestore(version);
+        part.setRestoreLineage(null);
+        part.setStateToken(null);
+        for (MaterializedIndex index : part.getMaterializedIndices(IndexExtState.VISIBLE)) {
+            for (Tablet tablet : index.getTablets()) {
+                for (Replica replica : tablet.getReplicas()) {
+                    replica.updateVersionForRestore(version);
+                    replica.setDataSize(1000);
+                }
+            }
+        }
+        submitted.clear();
+        return part;
+    }
+
+    private BackupJobInfo singleTblReuseBackupJobInfo(long version, boolean withToken, boolean withDigest,
+            boolean withIncremental) {
+        OlapTable single = singleTbl();
+        BackupJobInfo info = singleTblBackupJobInfo(null);
+        BackupOlapTableInfo tblInfo = info.getOlapTableInfo(single.getName());
+        BackupPartitionInfo partInfo = tblInfo.getPartInfo(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+        partInfo.version = version;
+        partInfo.stateToken = withToken ? TOKEN_OF_SINGLE : null;
+        if (withDigest) {
+            for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                for (int pos = 0; pos < idxInfo.tabletsOrder.size(); pos++) {
+                    idxInfo.putLogicalDigestAt(pos, LogicalDigestInfo.of(digestAlgo, SIG, ROOT_P1));
+                }
+            }
+        }
+        if (withIncremental) {
+            info.manifestVersion = BackupJobInfo.MANIFEST_VERSION;
+            info.extraInfo = new BackupJobInfo.ExtraInfo();
+            info.extraInfo.token = "token";
+            BackupJobInfo.ExtraInfo.NetworkAddrss addr = new BackupJobInfo.ExtraInfo.NetworkAddrss();
+            addr.ip = "127.0.0.1";
+            addr.port = 8040;
+            info.extraInfo.beNetworkMap.put(1L, addr);
+            for (BackupIndexInfo idxInfo : partInfo.indexes.values()) {
+                idxInfo.manifestRootArray = Lists.newArrayList();
+                StringBuilder present = new StringBuilder();
+                for (BackupTabletInfo tablet : idxInfo.sortedTabletInfoList) {
+                    idxInfo.manifestRootArray.add("m" + tablet.id);
+                    present.append('1');
+                    info.tabletBeMap.put(tablet.id, 1L);
+                    info.tabletSnapshotPathMap.put(tablet.id, "/snapshot/ss");
+                }
+                idxInfo.prefixDigestPresent = present.toString();
+            }
+        }
+        return info;
+    }
+
+    @Test
+    public void testUnpartitionedTableKeptByStateTokenNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        boolean oldTrack = Config.restore_state_token_track;
+        Config.restore_reuse_trust_state_token = true;
+        Config.restore_state_token_track = true;
+        Config.enable_restore_atomic_reuse = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    localPart.setStateToken(new PartitionStateToken(TOKEN_OF_SINGLE, V1,
+                            localPart.getVisibleVersionTime()));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V1, true /* token */, false /* digest */, false);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertEquals(RestoreJobState.CREATING, job.getState(), tag);
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    // Finalize decisions: no digest tasks needed, enters SNAPSHOTING directly with KEPT_STATE_TOKEN.
+                    submitted.clear();
+                    Deencapsulation.invoke(job, "allReplicasCreated");
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+                    Assertions.assertTrue(digestTasks(submitted).isEmpty(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getKeptPartitions(), tag);
+                    Assertions.assertEquals(1, result.getDecisions().size(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.kept, tag);
+                    Assertions.assertEquals(RestoreReuseResult.KEPT_STATE_TOKEN, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TOKEN, decision.l0Path, tag);
+                    Assertions.assertEquals(single.getId(), decision.tableId, tag);
+                    Assertions.assertEquals(localPart.getId(), decision.partitionId, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertFalse(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertEquals(0, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertTrue(versionInfo(job).isEmpty(), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+            Config.restore_state_token_track = oldTrack;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableReuseByLogicalDigestAndTableLineageNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        Config.restore_reuse_trust_state_token = false;
+        Config.enable_restore_atomic_reuse = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    // Only table-level RestoreSource (no partition RestoreLineage, no state token):
+                    // forces L0_TABLE -> RestoreReuseJudge.sameRange() on SinglePartitionInfo.
+                    single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V1, false, true /* digest */, false);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    submitted.clear();
+                    toVerifying(job);
+                    List<RestoreDigestTask> tasks = newDigestTasks();
+                    Assertions.assertEquals(replicasOf(localPart), tasks.size(), tag);
+                    for (RestoreDigestTask task : tasks) {
+                        Assertions.assertTrue(job.finishRestoreDigestTask(task, okReport(ROOT_P1, SIG, digestAlgo)),
+                                tag);
+                    }
+                    waitDigests(job);
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getKeptPartitions(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.kept, tag);
+                    Assertions.assertEquals(RestoreReuseResult.KEPT_DIGEST_VERIFIED, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TABLE, decision.l0Path, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getKeptAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertFalse(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertTrue(versionInfo(job).isEmpty(), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableIncrementalAppendNonAtomicAndAtomic() {
+        boolean oldTrust = Config.restore_reuse_trust_state_token;
+        Config.restore_reuse_trust_state_token = false;
+        Config.enable_restore_atomic_reuse = true;
+        Config.enable_restore_incremental_append = true;
+        try {
+            for (boolean mow : new boolean[] {false, true}) {
+                KeysType keysType = mow ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+                for (boolean atomic : new boolean[] {false, true}) {
+                    String tag = (mow ? "mow-" : "dup-") + (atomic ? "atomic" : "non-atomic");
+                    OlapTable single = singleTbl();
+                    Partition localPart = configureSingleTblForReuse(keysType, mow, V1);
+                    // Table-level relation only, local at V1, backup at V2: exercises L0_TABLE + incremental append.
+                    single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+                    BackupJobInfo info = singleTblReuseBackupJobInfo(V2, false, true /* digest */,
+                            true /* incremental */);
+                    RestoreJob job = newSingleTblJob(info, atomic);
+                    job.setReuseCheckLevel("full");
+
+                    Deencapsulation.invoke(job, "checkAndPrepareMeta");
+                    Assertions.assertTrue(job.getStatus().ok(), tag + ": " + job.getStatus());
+                    Assertions.assertTrue(job.getReuseResult().getRejected().isEmpty(),
+                            tag + ": " + job.getReuseResult().getRejected());
+
+                    submitted.clear();
+                    toVerifying(job);
+                    List<RestoreDigestTask> tasks = newDigestTasks();
+                    Assertions.assertEquals(replicasOf(localPart), tasks.size(), tag);
+                    for (RestoreDigestTask task : tasks) {
+                        Assertions.assertNotNull(task.getPrefixSource(), tag);
+                        Assertions.assertTrue(job.finishRestoreDigestTask(task, prefixReport("OK")), tag);
+                    }
+                    waitDigests(job);
+                    Assertions.assertEquals(RestoreJobState.SNAPSHOTING, job.getState(), tag);
+
+                    RestoreReuseResult result = job.getReuseResult();
+                    Assertions.assertEquals(1, result.getIncrementalPartitions(), tag);
+                    RestoreReuseResult.Decision decision = result.getDecisions().get(0);
+                    Assertions.assertTrue(decision.incremental, tag);
+                    Assertions.assertEquals(RestoreReuseResult.INCREMENTAL_VERIFIED, decision.reason, tag);
+                    Assertions.assertEquals(RestoreReuseJudge.L0_TABLE, decision.l0Path, tag);
+                    if (atomic) {
+                        OlapTable stagingTbl = staging(job);
+                        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+                        Assertions.assertEquals(1, result.getIncrementalAtomicPartitions(), tag);
+                        Assertions.assertEquals(stagingTbl.getId(), decision.stagingTableId, tag);
+                        Assertions.assertEquals(stagingPart.getId(), decision.stagingPartitionId, tag);
+                        List<SnapshotTask> snapshots = snapshotTasks(submitted);
+                        Assertions.assertEquals(replicasOf(stagingPart), snapshots.size(), tag);
+                        for (SnapshotTask task : snapshots) {
+                            Assertions.assertTrue(task.isRestoreLocalSource(), tag);
+                            Assertions.assertTrue(task.isRestoreIncremental(), tag);
+                            Assertions.assertEquals(stagingPart.getId(), task.getPartitionId(), tag);
+                        }
+                    } else {
+                        Assertions.assertNotNull(result.getIncremental(single.getId(), localPart.getId()), tag);
+                    }
+                }
+            }
+        } finally {
+            Config.restore_reuse_trust_state_token = oldTrust;
+        }
+    }
+
+    @Test
+    public void testUnpartitionedJudgeChecksStructureDistributionPartitionTypeAndAtomicBinding() {
+        OlapTable single = singleTbl();
+        Partition localPart = configureSingleTblForReuse(KeysType.DUP_KEYS, false, V1);
+        localPart.setStateToken(new PartitionStateToken(TOKEN_OF_SINGLE, V1, localPart.getVisibleVersionTime()));
+        single.setRestoreSource(new RestoreSource(db.getId(), single.getId(), SRC_CLUSTER));
+
+        BackupJobInfo info = singleTblReuseBackupJobInfo(V1, true, true, false);
+        BackupOlapTableInfo tblInfo = info.getOlapTableInfo(single.getName());
+        BackupPartitionInfo partInfo = tblInfo.getPartInfo(CatalogMocker.TEST_SINGLE_PARTITION_NAME);
+
+        // Renamed staging/backup UNPARTITIONED table matches sameRange and checkSameStructure.
+        OlapTable renamedBackup = single.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        renamedBackup.setName(RestoreJob.tableAliasWithAtomicRestore(single.getName()));
+        Assertions.assertNull(renamedBackup.getPartition(localPart.getName(), false));
+
+        RestoreReuseJudge.Input in = new RestoreReuseJudge.Input();
+        in.atomicRestore = false;
+        in.level = CheckLevel.FULL;
+        in.jobInfo = info;
+        in.backupTable = tblInfo;
+        in.backupPartition = partInfo;
+        in.localDbId = db.getId();
+        in.localClusterId = LOCAL_CLUSTER;
+        in.localTable = single;
+        in.localPartition = localPart;
+        in.backupOlapTable = renamedBackup;
+        in.localStateToken = TOKEN_OF_SINGLE;
+        in.backupStateToken = TOKEN_OF_SINGLE;
+        in.minPartitionBytes = 100;
+        single.setState(OlapTableState.RESTORE);
+
+        Assertions.assertNull(RestoreReuseJudge.firstRejectByToken(in));
+        Assertions.assertEquals(RestoreReuseJudge.L0_TOKEN, in.l0Path);
+        Assertions.assertEquals(RestoreReuseShadowStats.L0Verdict.REUSABLE, RestoreReuseJudge.TABLE_L0.check(in));
+
+        // Different distribution (bucket num) on the sole partition is still caught by checkSameStructure.
+        Partition backupPart = renamedBackup.getPartitions().iterator().next();
+        Deencapsulation.setField(backupPart, "distributionInfo", new RandomDistributionInfo(16));
+        Assertions.assertEquals("STRUCTURE_DISTRIBUTION", RestoreReuseJudge.firstRejectByToken(in));
+
+        // Partitioned backup table vs unpartitioned local table is rejected by sameRange.
+        in.backupOlapTable = tbl2;
+        Assertions.assertEquals("STRUCTURE_RANGE", RestoreReuseJudge.firstRejectByToken(in));
+        Assertions.assertEquals(RestoreReuseShadowStats.L0Verdict.PARTITION_MISMATCH,
+                RestoreReuseJudge.TABLE_L0.check(in));
+
+        // checkAtomicBinding matches renamed UNPARTITIONED staging table when tablets and replicas are bound,
+        // and rejects when staging table has no formal partition.
+        OlapTable stagingTbl = single.selectiveCopy(null, IndexExtState.VISIBLE, true);
+        stagingTbl.setName(RestoreJob.tableAliasWithAtomicRestore(single.getName()));
+        Partition stagingPart = stagingTbl.getPartitions().iterator().next();
+        Map<Long, RestoreJob.TabletRef> bases = Maps.newHashMap();
+        List<Tablet> localTablets = localPart.getBaseIndex().getTablets();
+        List<Tablet> stagingTablets = stagingPart.getBaseIndex().getTablets();
+        int schemaHash = single.getSchemaHashByIndexId(single.getBaseIndexId());
+        for (int i = 0; i < localTablets.size(); i++) {
+            Tablet localTablet = localTablets.get(i);
+            Tablet stagingTablet = stagingTablets.get(i);
+            List<Replica> localReplicas = localTablet.getReplicas();
+            List<Replica> stagingReplicas = stagingTablet.getReplicas();
+            for (int j = 0; j < localReplicas.size(); j++) {
+                if (j < stagingReplicas.size()) {
+                    stagingReplicas.get(j).setBackendId(localReplicas.get(j).getBackendIdWithoutException());
+                } else {
+                    stagingTablet.addReplica(new Replica(80000L + i * 10L + j,
+                            localReplicas.get(j).getBackendIdWithoutException(), schemaHash, ReplicaState.NORMAL));
+                }
+            }
+            bases.put(stagingTablet.getId(), new RestoreJob.TabletRef(localTablet.getId(), schemaHash));
+        }
+        Assertions.assertNull(RestoreJob.checkAtomicBinding(single, localPart, stagingTbl, bases));
+        stagingTbl.dropPartitionAndReserveTablet(stagingPart.getName());
+        Assertions.assertEquals("ATOMIC_NOT_BOUND_PARTITION",
+                RestoreJob.checkAtomicBinding(single, localPart, stagingTbl, bases));
     }
 }

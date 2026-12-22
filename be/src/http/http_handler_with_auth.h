@@ -43,6 +43,11 @@ public:
     // return 0 if auth pass, otherwise -1.
     int on_header(HttpRequest* req) override;
 
+    // Whether on_header() checks the auth of the request: by default every request of every handler is checked
+    // if the BE config enable_all_http_auth is set, and none is otherwise. A handler which must not be left
+    // open overrides it.
+    virtual bool auth_required() const;
+
     // return true if fill privilege success, otherwise false.
     virtual bool on_privilege(const HttpRequest& req, TCheckAuthRequest& auth_request) {
         TPrivilegeCtrl priv_ctrl;

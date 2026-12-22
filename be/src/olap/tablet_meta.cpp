@@ -1257,6 +1257,7 @@ DeleteBitmap::DeleteBitmap(const DeleteBitmap& o) {
     std::shared_lock l1(o.lock);
     delete_bitmap = o.delete_bitmap;
     _tablet_id = o._tablet_id;
+    _use_agg_cache = o._use_agg_cache;
 }
 
 DeleteBitmap& DeleteBitmap::operator=(const DeleteBitmap& o) {
@@ -1266,11 +1267,13 @@ DeleteBitmap& DeleteBitmap::operator=(const DeleteBitmap& o) {
         std::shared_lock l2(o.lock);
         delete_bitmap = o.delete_bitmap;
         _tablet_id = o._tablet_id;
+        _use_agg_cache = o._use_agg_cache;
     } else {
         std::shared_lock l2(o.lock);
         std::unique_lock l1(lock);
         delete_bitmap = o.delete_bitmap;
         _tablet_id = o._tablet_id;
+        _use_agg_cache = o._use_agg_cache;
     }
     return *this;
 }
@@ -1279,6 +1282,7 @@ DeleteBitmap::DeleteBitmap(DeleteBitmap&& o) noexcept {
     std::scoped_lock l(o.lock, o._rowset_cache_version_lock);
     delete_bitmap = std::move(o.delete_bitmap);
     _tablet_id = std::move(o._tablet_id);
+    _use_agg_cache = o._use_agg_cache;
     o._rowset_cache_version.clear();
 }
 
@@ -1287,6 +1291,7 @@ DeleteBitmap& DeleteBitmap::operator=(DeleteBitmap&& o) noexcept {
     std::scoped_lock l(lock, o.lock, o._rowset_cache_version_lock);
     delete_bitmap = std::move(o.delete_bitmap);
     _tablet_id = std::move(o._tablet_id);
+    _use_agg_cache = o._use_agg_cache;
     o._rowset_cache_version.clear();
     return *this;
 }
@@ -1622,7 +1627,14 @@ void DeleteBitmap::set_tablet_id(int64_t tablet_id) {
     _tablet_id = tablet_id;
 }
 
+void DeleteBitmap::disable_agg_cache() {
+    _use_agg_cache = false;
+}
+
 std::shared_ptr<roaring::Roaring> DeleteBitmap::get_agg(const BitmapKey& bmk) const {
+    if (!_use_agg_cache) {
+        return get_agg_without_cache(bmk);
+    }
     std::string key_str = agg_cache_key(_tablet_id, bmk); // Cache key container
     CacheKey key(key_str);
     Cache::Handle* handle = DeleteBitmapAggCache::instance()->lookup(key);

@@ -1216,7 +1216,8 @@ public class DatabaseTransactionMgr {
      * has now adopts the token of the source after the write; any other write gets a new token. The tokens are
      * logged with the partition commit infos and applied by updateCatalogAfterVisible, on the master and on replay.
      * A transaction of sub transactions gets no token: the partitions lose the binding of their token. A tainted
-     * partition gets none either, and stays tainted.
+     * partition gets none either, and stays tainted, and nor does a partition that has an inverted index job that is
+     * not done (see PartitionStateToken): the job stays pending.
      */
     private void assignStateTokens(TransactionState transactionState, Database db) {
         if (!Config.restore_state_token_track || !transactionState.getSubTxnIdToTableCommitInfo().isEmpty()) {
@@ -1234,11 +1235,14 @@ public class DatabaseTransactionMgr {
                 if (partition == null || info.isTempPartition()) {
                     continue;
                 }
-                if (PartitionStateToken.isTainted(partition)) {
-                    // the replicas may not agree: the write gives no name and the partition stays tainted
+                if (PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
+                    // the replicas may not agree, or the index files of the replicas are being changed by an
+                    // inverted index job that is not done: the write gives no name, the partition stays tainted, and
+                    // the job stays pending
                     if (LOG.isDebugEnabled()) {
-                        LOG.debug("partition {} v{} is tainted, no content state, txn: {}", partition.getId(),
-                                info.getVersion(), transactionState.getTransactionId());
+                        LOG.debug("partition {} v{} is tainted or has an inverted index job that is not done ({}), "
+                                + "no content state, txn: {}", partition.getId(), info.getVersion(),
+                                partition.getStateToken(), transactionState.getTransactionId());
                     }
                     continue;
                 }
@@ -2376,7 +2380,8 @@ public class DatabaseTransactionMgr {
             Partition partition = entry.getValue().getRight();
             partition.updateVisibleVersionAndTime(version, versionTime);
             Pair<Long, String> token = partitionTokens.isEmpty() ? null : partitionTokens.get(partition.getId());
-            if (token != null && token.first == version) {
+            if (token != null && token.first == version
+                    && !PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
                 partition.setStateToken(new PartitionStateToken(token.second, version, versionTime));
             }
             partitionVisibleVersions.put(partition.getId(), version);

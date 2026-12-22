@@ -26,7 +26,7 @@ import groovy.json.JsonSlurper
 //   4. A full compaction on the target does not change the token: the partitions are still kept.
 //   5. A write into p1 of the source: p1 has another token in the backup and is downloaded, the others are kept.
 // The ReuseEstimate column of SHOW RESTORE has the counts. Single replica.
-suite("test_backup_restore_token_partition_reuse", "backup_restore") {
+suite("test_backup_restore_token_partition_reuse", "backup_restore,nonConcurrent") {
     setFeConfigTemporary([enable_restore_partition_reuse: true, restore_reuse_min_partition_bytes: 0,
             restore_reuse_allow_hidden_state_models: false, restore_reuse_mow: true,
             restore_state_token_track: true, restore_reuse_trust_state_token: true,

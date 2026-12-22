@@ -367,9 +367,8 @@ public abstract class BaseAnalysisTask {
         ColStatsMeta columnStatsMeta = tableStatsStatus == null
                 ? null : tableStatsStatus.findColumnStatsMeta(idxName, col.getName());
         boolean forceFullAutoAnalyze = info.isForcedFullAutoAnalyze();
-        // A legacy snapshot may contain update counters for partitions it never analyzed.
         boolean canReusePartitionStats = columnStatsMeta != null
-                && (!info.requiresFullPartitionCoverage() || columnStatsMeta.fullPartitionSnapshot);
+                && (!info.requiresFullPartitionCoverage() || columnStatsMeta.canReusePartitionStats(jobInfo));
         boolean hasHughPartition = false;
         long hugePartitionThreshold = StatisticsUtil.getHugePartitionLowerBoundRows();
         int partitionBatchSize = StatisticsUtil.getPartitionAnalyzeBatchSize();
@@ -484,10 +483,6 @@ public abstract class BaseAnalysisTask {
     }
 
     protected void runQuery(String sql) {
-        runQuery(sql, false);
-    }
-
-    protected void runQuery(String sql, boolean sampled) {
         long startTime = System.currentTimeMillis();
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
@@ -508,7 +503,7 @@ public abstract class BaseAnalysisTask {
                 jobInfo.addIndexRowCount(indexId, colStatsData.count);
             }
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());
-            job.appendColumnStats(this, colStatsData, sampled);
+            job.appendColumnStats(this, colStatsData);
         } catch (Exception e) {
             LOG.warn("Failed to execute sql {}", sql);
             throw e;

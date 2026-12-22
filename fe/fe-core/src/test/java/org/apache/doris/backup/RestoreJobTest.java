@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.Alter;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
@@ -202,6 +203,8 @@ public class RestoreJobTest {
         repoMgr = new MockRepositoryMgr();
 
         Deencapsulation.setField(env, "backupHandler", backupHandler);
+        Deencapsulation.setField(env, "alter", new Alter());
+        Deencapsulation.setField(env, "frontends", Maps.newConcurrentMap());
 
         // partial on env, as in BackupJobTest: what is not recorded (getBackupHandler()) runs the real code, so that
         // the nudge of a job reaches the handler above (Thread is unmockable, it can not be cascaded)
@@ -1448,9 +1451,10 @@ public class RestoreJobTest {
         prepareDownloadOfRestoredTable();
         logCancelledJob();
 
-        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal. The FEs remove the
-        // table by name, as older FEs do when they replay the cancel. This removes the new table, which is a bug of
-        // older FEs that is kept so that the FEs of different versions do not differ during an upgrade.
+        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal on a legacy job
+        // prepared without restoredOlapTables (rot == null). Followers upgraded before the master still remove
+        // by name for such legacy jobs so they stay consistent with the older master. Jobs with rot remove by id
+        // (see RestoreLineageTest#testCancelOfNewTableAfterDownloadKeepsReplacedTableOnMasterAndReplay).
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(expectedRestoreTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL2_ID);
@@ -1488,7 +1492,7 @@ public class RestoreJobTest {
         OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
         logCancelledJob();
 
-        // as older FEs do when they replay the cancel
+        // Legacy job prepared without restoredOlapTables (rot == null): removes partition by name to match older FEs.
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(localTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL_ID);
