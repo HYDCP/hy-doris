@@ -20,6 +20,7 @@ package org.apache.doris.mtmv;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.StatementContext.MvRowCountDependencies;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -58,24 +59,39 @@ public class MTMVCache {
     private final Statistics statistics;
     private final StructInfo structInfo;
     private final boolean statementOnly;
+    private final MvRowCountDependencies rowCounts;
 
     public MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
             Statistics statistics, StructInfo structInfo) {
-        this(logicalPlan, originalPlan, analyzedPlan, statistics, structInfo, false);
+        this(logicalPlan, originalPlan, analyzedPlan, statistics, structInfo, false, null);
     }
 
     private MTMVCache(Plan logicalPlan, Plan originalPlan, Plan analyzedPlan,
-            Statistics statistics, StructInfo structInfo, boolean statementOnly) {
+            Statistics statistics, StructInfo structInfo, boolean statementOnly, MvRowCountDependencies rowCounts) {
         this.logicalPlan = logicalPlan;
         this.originalPlan = originalPlan;
         this.analyzedPlan = analyzedPlan;
         this.statistics = statistics;
         this.structInfo = structInfo;
         this.statementOnly = statementOnly;
+        this.rowCounts = rowCounts;
     }
 
     public boolean isStatementOnly() {
         return statementOnly;
+    }
+
+    /** Rebuild changed estimates only when the outer statement can supply their row counts without I/O. */
+    public MTMVCache forStatement(StatementContext statement) {
+        if (rowCounts == null || rowCounts.matches(statement)) {
+            return this;
+        }
+        if (rowCounts.canRebuild(statement)) {
+            return null;
+        }
+        // A direct MV query may not reference the external table. Keep the plan for property derivation
+        // and let the optimizer use the MV's own statistics instead of reloading under the outer locks.
+        return new MTMVCache(logicalPlan, originalPlan, analyzedPlan, null, structInfo, true, null);
     }
 
     public Plan getLogicalPlan() {
@@ -112,6 +128,7 @@ public class MTMVCache {
             ConnectContext currentContext) throws AnalysisException {
         StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
                 new OriginStatement(defSql, 0));
+        MvRowCountDependencies rowCounts = mvSqlStatementContext.trackMvRowCounts();
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
             if (currentContext != null) {
@@ -173,6 +190,6 @@ public class MTMVCache {
         }
         return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), needCost
                 ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null,
-                structInfoOptional.orElse(null), mvSqlStatementContext.hasUsedIncompleteRowCount());
+                structInfoOptional.orElse(null), rowCounts.isStatementOnly(), rowCounts);
     }
 }

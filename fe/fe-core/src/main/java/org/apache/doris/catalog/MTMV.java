@@ -324,32 +324,33 @@ public class MTMV extends OlapTable {
         if (local != null) {
             return local;
         }
+        MTMVCache shared;
         readMvLock();
         try {
-            if (cache != null) {
-                return cache;
-            }
+            shared = cache;
         } finally {
             readMvUnlock();
         }
-        // Concurrent situations may result in duplicate cache generation,
-        // but we tolerate this in order to prevent nested use of readLock and write MvLock for the table
-        MTMVCache mtmvCache = MTMVCache.from(this.getQuerySql(), MTMVPlanUtil.createMTMVContext(this), true,
-                false, connectionContext);
-        // An estimate from an unfinished or failed preload must not outlive the outer statement.
-        if (mtmvCache.isStatementOnly()) {
-            if (statement != null) {
-                statement.putStatementOnlyMvCache(this, mtmvCache);
+        MTMVCache candidate = shared == null ? null : shared.forStatement(statement);
+        if (candidate == null) {
+            // Plan outside the MV lock. A concurrent query or refresh may replace the cache meanwhile.
+            candidate = MTMVCache.from(getQuerySql(), MTMVPlanUtil.createMTMVContext(this), true,
+                    false, connectionContext);
+            if (!candidate.isStatementOnly()) {
+                writeMvLock();
+                try {
+                    if (cache == shared) {
+                        cache = candidate;
+                    }
+                } finally {
+                    writeMvUnlock();
+                }
             }
-            return mtmvCache;
         }
-        writeMvLock();
-        try {
-            this.cache = mtmvCache;
-            return cache;
-        } finally {
-            writeMvUnlock();
+        if (candidate.isStatementOnly() && statement != null) {
+            statement.putStatementOnlyMvCache(this, candidate);
         }
+        return candidate;
     }
 
     public Map<String, String> getMvProperties() {

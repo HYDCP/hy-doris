@@ -214,9 +214,11 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             case FROM_SNAPSHOT:
             case FROM_SNAPSHOT_FULL:
                 break;
+            case COMPACTED_FULL:
+                // Paimon's scanner selects the compacted snapshot, which need not be the latest.
+                return fetchRowCountFromSplits(rawTable);
             default:
-                // Incremental, file-creation-time and compacted scans do not necessarily read
-                // a complete snapshot.
+                // Incremental and file-creation-time scans do not necessarily read a complete snapshot.
                 return UNKNOWN_ROW_COUNT;
         }
         if (hasFallbackBranch(rawTable, unwrapped) || isBatchScanSkippingLevel0(unwrapped, options)) {
@@ -226,6 +228,10 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         }
         FileStoreTable authorizedTable = authorizeAndUnwrap(rawTable);
         Snapshot snapshot = resolveRowCountSnapshot(authorizedTable, options);
+        // Older snapshots may have manifests but no record counter. An empty table still returns unknown.
+        if (snapshot != null && snapshot.totalRecordCount() == null) {
+            return fetchRowCountFromSplits(rawTable);
+        }
         return extractRowCountFromSnapshot(snapshot);
     }
 
@@ -262,7 +268,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         if (!presetSnapshot) {
             OptionalLong completed = rowCountCache.getCompletedCachedRowCount(catalogId, resolvedDbId, id);
             if (completed.isPresent()) {
-                statementContext.putPreloadedRowCount(this, completed.getAsLong());
+                statementContext.putPreloadedRowCount(this, completed, false);
                 return;
             }
         }
@@ -278,9 +284,10 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 try {
                     OptionalLong reused = tryReuseLatestSnapshotRowCount(paimonMvcc);
                     if (reused.isPresent()) {
-                        // Even an ordinary snapshot may predate an in-flight metadata refresh.
-                        // Keep its count local to this statement instead of extending its lifetime in the global cache.
-                        statementContext.putPreloadedRowCount(this, reused.getAsLong(), presetSnapshot);
+                        // An ordinary snapshot can predate a metadata refresh. Never seed the global row
+                        // count cache, and preserve its identity when an MV plan inherits the estimate.
+                        long snapshotId = paimonMvcc.getSnapshotCacheValue().getSnapshot().getSnapshotId();
+                        statementContext.putSnapshotRowCount(this, reused.getAsLong(), presetSnapshot, snapshotId);
                         return;
                     }
                 } catch (Exception e) {
@@ -335,7 +342,9 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             snapshot = pinned.getSnapshot();
         }
         if (snapshot != null) {
-            return OptionalLong.of(extractRowCountFromSnapshot(snapshot));
+            // A missing counter must go through the normal sync/async loader, not pin a completed -1.
+            return snapshot.totalRecordCount() == null
+                    ? OptionalLong.empty() : OptionalLong.of(extractRowCountFromSnapshot(snapshot));
         }
         if (pinned.getSnapshotId() == PaimonSnapshot.INVALID_SNAPSHOT_ID) {
             return OptionalLong.of(UNKNOWN_ROW_COUNT);

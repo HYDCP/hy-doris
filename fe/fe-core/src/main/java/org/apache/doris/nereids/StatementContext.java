@@ -35,6 +35,7 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -242,12 +243,9 @@ public class StatementContext implements Closeable {
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     // A missing key permits normal lookup. An empty value pins a failed load without retrying under locks.
-    private final Map<PreloadedRowCountKey, OptionalLong> preloadedRowCounts = new HashMap<>();
-    // MTMVCache.from examines this after planWithLock releases planner resources. Keep it for the
-    // lifetime of the child statement, even if a later lookup already sees a completed load.
-    private boolean usedIncompleteRowCount;
+    private final Map<PreloadedRowCountKey, PreloadedRowCount> preloadedRowCounts = new HashMap<>();
+    private MvRowCountDependencies mvRowCounts;
     private Map<MTMV, MTMVCache> statementOnlyMvCaches;
-    private final Set<PreloadedRowCountKey> presetPreloadedRowCounts = new HashSet<>();
     private final Set<PreloadedRowCountKey> asyncPreloadedRowCounts = new HashSet<>();
     private Map<UnboundRelation, LogicalPlan> preloadViewPlans;
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
@@ -748,7 +746,7 @@ public class StatementContext implements Closeable {
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
         statementOnlyMvCaches = null;
-        presetPreloadedRowCounts.clear();
+        mvRowCounts = null;
         asyncPreloadedRowCounts.clear();
         preloadViewPlans = null;
         fetchHiveRowCountSyncHintCount = 0;
@@ -992,28 +990,22 @@ public class StatementContext implements Closeable {
         return prepareStage;
     }
 
-    /** Pin a row count resolved before table locks so optimization does not synchronously reload inside locks. */
-    public void putPreloadedRowCount(ExternalTable table, long rowCount) {
-        putPreloadedRowCount(table, rowCount, false);
+    /** A snapshot count may be shared only with a plan using the same snapshot. */
+    public void putSnapshotRowCount(ExternalTable table, long count, boolean preset, long snapshotId) {
+        putPreloadedRowCount(table, new PreloadedRowCount(OptionalLong.of(count), preset, snapshotId));
     }
 
-    /** Pin a row count resolved before table locks, tracking whether it came from a statement-local preset snapshot. */
-    public void putPreloadedRowCount(ExternalTable table, long rowCount, boolean presetSnapshot) {
-        putPreloadedRowCount(table, OptionalLong.of(rowCount), presetSnapshot);
+    /** Pin the result of a load, including failures. A preset snapshot belongs to the outer query only. */
+    public void putPreloadedRowCount(ExternalTable table, OptionalLong count, boolean preset) {
+        putPreloadedRowCount(table, new PreloadedRowCount(count, preset, null));
     }
 
-    /** Pin the result of a synchronous load, including failures. */
-    public void putPreloadedRowCount(ExternalTable table, OptionalLong rowCount, boolean presetSnapshot) {
+    private void putPreloadedRowCount(ExternalTable table, PreloadedRowCount rowCount) {
         if (table == null || table.getCatalog() == null) {
             return;
         }
         PreloadedRowCountKey key = preloadedRowCountKey(table);
         preloadedRowCounts.put(key, rowCount);
-        if (presetSnapshot) {
-            presetPreloadedRowCounts.add(key);
-        } else {
-            presetPreloadedRowCounts.remove(key);
-        }
         asyncPreloadedRowCounts.remove(key);
     }
 
@@ -1022,8 +1014,9 @@ public class StatementContext implements Closeable {
         if (table == null || table.getCatalog() == null || preloadedRowCounts.isEmpty()) {
             return OptionalLong.empty();
         }
-        OptionalLong rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
-        return rowCount == null ? OptionalLong.empty() : OptionalLong.of(rowCount.orElse(TableIf.UNKNOWN_ROW_COUNT));
+        PreloadedRowCount rowCount = preloadedRowCounts.get(preloadedRowCountKey(table));
+        return rowCount == null ? OptionalLong.empty()
+                : OptionalLong.of(rowCount.count.orElse(TableIf.UNKNOWN_ROW_COUNT));
     }
 
     /** Record the value actually used by the plan, even if an async load completes later during planning. */
@@ -1033,22 +1026,27 @@ public class StatementContext implements Closeable {
             return OptionalLong.empty();
         }
         PreloadedRowCountKey key = preloadedRowCountKey(table);
-        OptionalLong rowCount = preloadedRowCounts.get(key);
-        if (rowCount == null) {
-            if (!asyncPreloadedRowCounts.contains(key)) {
-                return OptionalLong.empty();
+        PreloadedRowCount pinned = preloadedRowCounts.get(key);
+        if (pinned == null && !asyncPreloadedRowCounts.contains(key)) {
+            return OptionalLong.empty();
+        }
+        OptionalLong count = pinned == null ? table.peekCachedRowCount() : pinned.count;
+        if (!count.isPresent()) {
+            if (mvRowCounts != null) {
+                mvRowCounts.statementOnly = true;
             }
-            rowCount = table.peekCachedRowCount();
+            return OptionalLong.of(TableIf.UNKNOWN_ROW_COUNT);
         }
-        if (rowCount.isPresent()) {
-            return rowCount;
+        if (mvRowCounts != null && pinned != null && pinned.snapshotId != null) {
+            mvRowCounts.recordSnapshot(key, pinned, getSnapshot(table).orElse(null));
         }
-        usedIncompleteRowCount = true;
-        return OptionalLong.of(TableIf.UNKNOWN_ROW_COUNT);
+        return count;
     }
 
-    public boolean hasUsedIncompleteRowCount() {
-        return usedIncompleteRowCount;
+    /** MTMVCache retains only the dependencies actually used, after planWithLock releases this context. */
+    public MvRowCountDependencies trackMvRowCounts() {
+        mvRowCounts = new MvRowCountDependencies();
+        return mvRowCounts;
     }
 
     public MTMVCache getStatementOnlyMvCache(MTMV mv) {
@@ -1084,8 +1082,8 @@ public class StatementContext implements Closeable {
         if (parent == null) {
             return;
         }
-        for (Map.Entry<PreloadedRowCountKey, OptionalLong> entry : parent.preloadedRowCounts.entrySet()) {
-            if (!parent.presetPreloadedRowCounts.contains(entry.getKey())) {
+        for (Map.Entry<PreloadedRowCountKey, PreloadedRowCount> entry : parent.preloadedRowCounts.entrySet()) {
+            if (!entry.getValue().preset) {
                 preloadedRowCounts.put(entry.getKey(), entry.getValue());
             }
         }
@@ -1140,6 +1138,61 @@ public class StatementContext implements Closeable {
             return action.get();
         } finally {
             skipPaimonSnapshotValidation = previous;
+        }
+    }
+
+    private static final class PreloadedRowCount {
+        private final OptionalLong count;
+        private final boolean preset;
+        private final Long snapshotId;
+
+        private PreloadedRowCount(OptionalLong count, boolean preset, Long snapshotId) {
+            this.count = count;
+            this.preset = preset;
+            this.snapshotId = snapshotId;
+        }
+    }
+
+    /** Only stable table and snapshot IDs escape the child planner, never tables or statement contexts. */
+    public static final class MvRowCountDependencies {
+        private final Map<PreloadedRowCountKey, Long> snapshots = new HashMap<>();
+        private boolean statementOnly;
+
+        public boolean isStatementOnly() {
+            return statementOnly;
+        }
+
+        private void recordSnapshot(PreloadedRowCountKey key, PreloadedRowCount pinned, MvccSnapshot snapshot) {
+            // A metadata refresh can complete between the outer preload and the MV's BindRelation.
+            if (pinned.preset || !(snapshot instanceof PaimonMvccSnapshot)
+                    || ((PaimonMvccSnapshot) snapshot).getSnapshotCacheValue().getSnapshot().getSnapshotId()
+                            != pinned.snapshotId) {
+                statementOnly = true;
+                return;
+            }
+            snapshots.put(key, pinned.snapshotId);
+        }
+
+        /** Match only counts derived from ordinary snapshots of the same tables. */
+        public boolean matches(StatementContext statement) {
+            for (Map.Entry<PreloadedRowCountKey, Long> entry : snapshots.entrySet()) {
+                PreloadedRowCount pinned = statement == null ? null : statement.preloadedRowCounts.get(entry.getKey());
+                if (pinned == null || pinned.preset || !entry.getValue().equals(pinned.snapshotId)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** Check that all previous snapshot dependencies have inheritable, completed counts. */
+        public boolean canRebuild(StatementContext statement) {
+            for (PreloadedRowCountKey key : snapshots.keySet()) {
+                PreloadedRowCount pinned = statement == null ? null : statement.preloadedRowCounts.get(key);
+                if (pinned == null || pinned.preset || !pinned.count.isPresent()) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

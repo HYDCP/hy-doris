@@ -60,7 +60,7 @@ public class PaimonRowCountTest {
         writeSnapshot(appendTable, 1L, 0L, 1000L, null);
         Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(appendTable));
 
-        writeSnapshot(appendTable, 2L, null, 2000L, null);
+        writeSnapshot(appendTable, 2L, -1L, 2000L, null);
         Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, rowCount(appendTable));
 
         writeSnapshot(appendTable, 3L, 120L, 3000L, 300L);
@@ -91,7 +91,6 @@ public class PaimonRowCountTest {
         writeSnapshot(table, 2L, 20L, 2000L, null);
 
         String[][] unsupportedOptions = {
-                {"scan.mode", "compacted-full"},
                 {"scan.file-creation-time-millis", "1500"},
                 {"incremental-between", "1,2"},
                 {"incremental-between-timestamp", "1000,2000"}
