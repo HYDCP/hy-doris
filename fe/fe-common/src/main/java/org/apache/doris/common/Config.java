@@ -3147,7 +3147,7 @@ public class Config extends ConfigBase {
                     + "它的线程池每个 BE 只有一个线程；两种方式下，保留分区的移动失败都最多重试 "
                     + "restore_local_source_task_max_retry 次。不认识它的 BE 仍由移动任务装载；"
                     + "连本地来源快照任务也不认识的 BE（例如作业决定复用后被回滚成旧版本）回的是普通快照，"
-                    + "作业会因此被取消，并说明原因。在发送快照任务时读取，修改不影响正在运行的作业。",
+                    + "作业会因此被取消，并说明原因。在选择复用候选分区时固定，后续修改仅影响尚未选择候选分区的作业。",
             "Atomic restore with partition level reuse (enable_restore_atomic_reuse): whether the snapshot task loads "
                     + "the local data of a kept partition into the staging tablet at once (on the snapshot worker pool "
                     + "of the backend), so that the move task of the commit only checks it. If false the move task "
@@ -3155,8 +3155,8 @@ public class Config extends ConfigBase {
                     + "up to restore_local_source_task_max_retry times either way. A backend that does not know it "
                     + "still loads by the move; a backend that does not know the local source snapshot task either "
                     + "(e.g. rolled back to an old version after the job decided the reuse) answers with an ordinary "
-                    + "snapshot, and the job is cancelled with the reason. Read when the snapshot tasks are sent, a "
-                    + "running job is not affected by a change."})
+                    + "snapshot, and the job is cancelled with the reason. The value is fixed when reuse candidates "
+                    + "are selected. Changes affect only jobs that have not yet selected their candidates."})
     public static boolean restore_reuse_kept_load_at_snapshot = true;
 
     @ConfField(mutable = true, masterOnly = true, description = {

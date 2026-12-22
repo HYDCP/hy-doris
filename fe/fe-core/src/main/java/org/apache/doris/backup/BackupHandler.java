@@ -200,6 +200,10 @@ public class BackupHandler extends MasterDaemon implements Writable {
 
     public void setEnv(Env env) {
         this.env = env;
+        // After image load, DDL can check restore protection before the first scheduler tick.
+        for (AbstractJob job : getAllCurrentJobs()) {
+            job.setEnv(env);
+        }
     }
 
     @Override

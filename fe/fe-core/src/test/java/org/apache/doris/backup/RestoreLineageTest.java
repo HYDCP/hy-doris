@@ -78,6 +78,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
@@ -2307,7 +2309,7 @@ public class RestoreLineageTest {
         // old or offline). Instead:
         // 1) Active DOWNLOAD/COMMIT jobs expose loggedRestoredTableIds (rebuilt on failover in gsonPostProcess),
         //    so BackupHandler#isTableProtectedByMixedVersionRestore blocks dropping those tables while an old/dead FE
-        //    exists (and allows dropping unrelated tables or once all other FEs report capability >= 4).
+        //    exists (and allows dropping unrelated tables or once all other FEs report capability >= 5).
         // 2) cancelInternal holds db.writeLock() across cleanMetaObjects(false) and logging CANCELLED so no
         //    concurrent CREATE/RENAME/ADD PARTITION can be logged between master cleanup and CANCELLED.
         // 3) Master and new followers always clean strictly by id, never touching a business replacement table.
@@ -2338,11 +2340,19 @@ public class RestoreLineageTest {
         Deencapsulation.setField(master, "state", RestoreJobState.DOWNLOAD);
         master.refreshLoggedRestoredTableIds();
 
-        // Protection survives serialization/failover via gsonPostProcess() and distinguishes owned vs unrelated tables.
-        RestoreJob failoverMaster = writeAndRead(master);
-        failoverMaster.setEnv(env);
-        BackupHandler handler = new BackupHandler(env);
-        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), failoverMaster);
+        // Load the handler image as Env.loadBackupHandler does. DDL can run before the scheduler binds each job.
+        BackupHandler original = new BackupHandler(env);
+        Deencapsulation.invoke(original, "addBackupOrRestoreJob", db.getId(), master);
+        ByteArrayOutputStream image = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(image)) {
+            original.write(out);
+        }
+        BackupHandler handler = new BackupHandler();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(image.toByteArray()))) {
+            handler.readFields(in);
+        }
+        handler.setEnv(env);
+        RestoreJob failoverMaster = (RestoreJob) handler.getJob(db.getId());
         Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
         Assertions.assertFalse(handler.isTableProtectedByMixedVersionRestore(db.getId(), unrelatedTbl.getId()));
 
