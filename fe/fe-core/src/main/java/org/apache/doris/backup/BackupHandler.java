@@ -1442,7 +1442,11 @@ public class BackupHandler extends MasterDaemon implements Writable {
                 return;
             }
             existingJob.setEnv(env);
-            existingJob.replayCancel();
+            if (job instanceof RestoreJob) {
+                ((RestoreJob) existingJob).replayCancel((RestoreJob) job);
+            } else {
+                existingJob.replayCancel();
+            }
         } else if (!job.isPending()) {
             AbstractJob existingJob = getCurrentJob(job.getDbId());
             if (existingJob == null || existingJob.isDone()) {

@@ -268,6 +268,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     @SerializedName("ctp")
     private Set<Long> taintClearedPartitionIds = Sets.newHashSet();
 
+    // Only the master that finished downloading knows no MOVE has been submitted. A replayed
+    // COMMIT may already have sent MOVE because the transition to COMMITTING is not logged.
+    private transient boolean beforeFirstMove;
+    // Persist only the cancellation decision. Older CANCELLED records keep the conservative default.
+    @SerializedName("cbm")
+    private boolean cancelledBeforeMove;
+
     // The ids of the staging partitions of an atomic restore whose data is loaded from a local source (kept or
     // incrementally appended partitions): the tablet scheduler must not repair their replicas by clone while the job
     // runs, a clone would replace the data the job loaded. Immutable, only replaced as a whole, so the tablet
@@ -712,13 +719,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         return true;
     }
 
-    private void submitBatchTask(AgentBoundedBatchTask batchTask) {
+    private boolean submitBatchTask(AgentBoundedBatchTask batchTask) {
         releaseStoppedBatchTasks();
         // A rejected batch task never runs, so it never registers any task and never stops, do not keep it.
         // It is kept after it is submitted, cancel() can not run in between because the job lock is held.
         if (AgentTaskExecutor.submit(batchTask)) {
             submittedBatchTasks.add(batchTask);
+            return true;
         }
+        return false;
     }
 
     // Only keep the batch tasks which may still register tasks, release the stopped ones (e.g. those of the
@@ -811,6 +820,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             default:
                 break;
         }
+    }
+
+    synchronized void replayCancel(RestoreJob cancelledJob) {
+        cancelledBeforeMove = cancelledJob.cancelledBeforeMove;
+        replayCancel();
     }
 
     @Override
@@ -2884,6 +2898,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         if (unfinishedSignatureToId.isEmpty()) {
             downloadFinishedTime = System.currentTimeMillis();
             state = RestoreJobState.COMMIT;
+            beforeFirstMove = true;
 
             // backupMeta is useless now
             backupMeta = null;
@@ -3040,7 +3055,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             unfinishedSignatureToId.put(signature, info.getTabletId());
         }
 
-        submitBatchTask(batchTask);
+        if (submitBatchTask(batchTask) && !snapshotInfos.isEmpty()) {
+            beforeFirstMove = false;
+        }
 
         state = RestoreJobState.COMMITTING;
 
@@ -5053,7 +5070,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             if (db != null) {
                 taintOverwrittenPartitions(db);
                 if (!isAtomicRestore && (state == RestoreJobState.COMMIT || state == RestoreJobState.COMMITTING)) {
-                    advanceRestoreBoundaryOnCancel(db, isReplay);
+                    if (!isReplay) {
+                        cancelledBeforeMove = beforeFirstMove;
+                    }
+                    if (!cancelledBeforeMove) {
+                        advanceRestoreBoundaryOnCancel(db, isReplay);
+                    }
                 }
             }
         }

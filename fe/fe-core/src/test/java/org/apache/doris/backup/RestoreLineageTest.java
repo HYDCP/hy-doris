@@ -550,6 +550,83 @@ public class RestoreLineageTest {
         Assertions.assertFalse(plainTask.toThrift().isSetRestoreEpoch());
     }
 
+    private void replayCancellation(RestoreJob commit, RestoreJob cancelled) throws Exception {
+        BackupHandler handler = new BackupHandler(env);
+        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), commit);
+        handler.replayAddJob(writeAndRead(cancelled));
+        AbstractJob current = Deencapsulation.invoke(handler, "getCurrentJob", db.getId());
+        Assertions.assertTrue(current.isCancelled());
+    }
+
+    private RestoreJob finishDownload(RestoreJob restoreJob) throws Exception {
+        Deencapsulation.setField(restoreJob, "state", RestoreJobState.DOWNLOADING);
+        Deencapsulation.invoke(restoreJob, "waitingAllDownloadFinished");
+        Assertions.assertEquals(RestoreJobState.COMMIT, restoreJob.getState());
+        return writeAndRead(restoreJob);
+    }
+
+    @Test
+    public void testCancelBeforeFirstMoveKeepsColdPartitionGcAndReplayMatches() throws Exception {
+        com.google.common.collect.Table<Long, Long, Long> versions =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        versions.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+        p2().updateVisibleVersion(25L);
+        p2().setVersionResetCommitSeq(100L);
+        p2().setRestoreEpoch(50L);
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(900L);
+        Mockito.when(env.getReplayedJournalId()).thenReturn(920L);
+        RestoreJob commit = finishDownload(job);
+        Assertions.assertTrue(job.cancel().ok());
+        Assertions.assertEquals(100L, p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(50L, p2().getRestoreEpoch());
+        replayCancellation(commit, job);
+        Assertions.assertEquals(100L, p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(50L, p2().getRestoreEpoch());
+
+        TBinlog upsert = BinlogTestUtils.newUpsertBinlog(db.getId(), tbl2.getId(), 800L, 800L, p2().getId(), 25L);
+        TableBinlog tb = new TableBinlog(
+                BinlogTestUtils.newMockBinlogConfigCache(Maps.newHashMap()), upsert, db.getId(), tbl2.getId());
+        tb.addBinlog(new TBinlog(upsert));
+        BinlogTombstone tombstone = tb.commitSeqGc(800L);
+        Map<Long, BinlogGcTask> tasks = Maps.newHashMap();
+        Deencapsulation.invoke(new BinlogGcer(), "sendTableGcInfoToBe",
+                tasks, tbl2, tombstone.getTableVersionMap().get(tbl2.getId()), tombstone.getPartitionCommitSeqMap());
+        Assertions.assertEquals(3, tasks.size());
+    }
+
+    @Test
+    public void testCancelAfterFailoverFromCommitAssumesMoveMayHaveRun() throws Exception {
+        com.google.common.collect.Table<Long, Long, Long> versions =
+                Deencapsulation.getField(job, "restoredVersionInfo");
+        versions.put(tbl2.getId(), p2().getId(), SRC_P2_VERSION);
+        Deencapsulation.setField(job, "jobId", 5000L);
+        com.google.common.collect.Table<Long, Long, SnapshotInfo> snapshots =
+                Deencapsulation.getField(job, "snapshotInfos");
+        snapshots.put(10002L, 9002L, new SnapshotInfo(db.getId(), tbl2.getId(), p2().getId(),
+                1L, 10002L, 9002L, 123, "/path", Lists.newArrayList()));
+        RestoreJob promoted = finishDownload(job);
+        RestoreJob follower = writeAndRead(promoted);
+        // The old master submitted MOVE after logging COMMIT. Neither subscriber saw COMMITTING.
+        try (MockedStatic<AgentTaskExecutor> executor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            executor.when(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class))).thenReturn(true);
+            job.commit();
+            Assertions.assertEquals(RestoreJobState.COMMITTING, job.getState());
+            executor.verify(() -> AgentTaskExecutor.submit(Mockito.any(AgentBatchTask.class)));
+            Assertions.assertFalse((boolean) Deencapsulation.getField(job, "beforeFirstMove"));
+        }
+        promoted.setEnv(env);
+        Mockito.when(env.getLastKnownJournalId()).thenReturn(900L);
+        Assertions.assertTrue(promoted.cancel().ok());
+        Assertions.assertEquals(900L, p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(job.getJobId(), p2().getRestoreEpoch());
+        p2().setVersionResetCommitSeq(100L);
+        p2().setRestoreEpoch(50L);
+        Mockito.when(env.getReplayedJournalId()).thenReturn(920L);
+        replayCancellation(follower, promoted);
+        Assertions.assertEquals(920L, p2().getVersionResetCommitSeq());
+        Assertions.assertEquals(job.getJobId(), p2().getRestoreEpoch());
+    }
+
     @Test
     public void testCancelInCommittingAdvancesBoundaryAndRestoreEpochAndReplayMatches() throws Exception {
         // p1 is incrementally appended (no restore_epoch sent on MOVE), p2 is non-atomic overwritten
@@ -756,7 +833,7 @@ public class RestoreLineageTest {
     }
 
     @Test
-    public void testCommitDefersBeforeFirstHeartbeatAfterFailoverThenProceedsOrFails() {
+    public void testCommitDefersBeforeFirstHeartbeatAfterFailoverThenProceedsOrFails() throws Exception {
         boolean oldBinlog = Config.enable_feature_binlog;
         boolean oldRequireCap = Config.restore_reuse_require_capability;
         BinlogConfig oldTblBinlog = tbl2.getBinlogConfig();
@@ -824,7 +901,7 @@ public class RestoreLineageTest {
                     Deencapsulation.getField(oldBeJob, "snapshotInfos");
             snapInfos2.put(10002L, beId, new SnapshotInfo(db.getId(), tbl2.getId(), p1().getId(),
                     1L, 10002L, beId, 123, "/path", Lists.newArrayList()));
-            Deencapsulation.setField(oldBeJob, "state", RestoreJobState.COMMIT);
+            RestoreJob commit = finishDownload(oldBeJob);
             Deencapsulation.setField(oldBeJob, "repo", Mockito.mock(Repository.class));
 
             be.handleHbResponse(new BackendHbResponse(beId, 9060, 8040, 8060, System.currentTimeMillis(), 1L,
@@ -833,6 +910,11 @@ public class RestoreLineageTest {
             Assertions.assertEquals(RestoreJobState.CANCELLED, oldBeJob.getState());
             Assertions.assertFalse(oldBeJob.getStatus().ok());
             Assertions.assertTrue(oldBeJob.getStatus().getErrMsg().contains("restore_epoch"));
+            Assertions.assertNull(p1().getVersionResetCommitSeq());
+            Assertions.assertNull(p1().getRestoreEpoch());
+            replayCancellation(commit, oldBeJob);
+            Assertions.assertNull(p1().getVersionResetCommitSeq());
+            Assertions.assertNull(p1().getRestoreEpoch());
             Assertions.assertTrue(submittedTasks.stream().noneMatch(t -> t.getTaskType() == TTaskType.MOVE));
         } finally {
             tbl2.setBinlogConfig(oldTblBinlog);

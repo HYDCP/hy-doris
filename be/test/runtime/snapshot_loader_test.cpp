@@ -1823,8 +1823,11 @@ TEST_F(SnapshotLoaderTest, MoveSetsAndClearsRestoreEpoch) {
         Status st = engine_ref->snapshot_mgr()->make_snapshot(req, &snapshot_path,
                                                               &allow_incremental_clone);
         ASSERT_TRUE(st.ok()) << st;
-        *out_tablet_dir = fmt::format("{}/{}/{}", snapshot_path, src_tablet_id, schema_hash);
-        // Download renames <src_tablet_id>.hdr to <dst_tablet_id>.hdr before convert/move.
+        // Match the downloaded snapshot layout: MOVE checks the directory as well as the header.
+        const auto src_dir = fmt::format("{}/{}", snapshot_path, src_tablet_id);
+        const auto dst_dir = fmt::format("{}/{}", snapshot_path, dst_tablet_id);
+        ASSERT_TRUE(io::global_local_filesystem()->rename(src_dir, dst_dir).ok());
+        *out_tablet_dir = fmt::format("{}/{}", dst_dir, schema_hash);
         std::string src_hdr = fmt::format("{}/{}.hdr", *out_tablet_dir, src_tablet_id);
         std::string dst_hdr = fmt::format("{}/{}.hdr", *out_tablet_dir, dst_tablet_id);
         ASSERT_TRUE(io::global_local_filesystem()->rename(src_hdr, dst_hdr).ok());
