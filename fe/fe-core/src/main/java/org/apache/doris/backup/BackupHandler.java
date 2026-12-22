@@ -1431,6 +1431,18 @@ public class BackupHandler extends MasterDaemon implements Writable {
         }
     }
 
+    private static boolean matchesCancellation(AbstractJob current, AbstractJob cancelled) {
+        if (current.getType() != cancelled.getType()) {
+            return false;
+        }
+        // The leader can assign a job ID after logging PENDING and cancel before logging the next state.
+        if (current.isPending()) {
+            return current.getCreateTime() == cancelled.getCreateTime()
+                    && current.getLabel().equals(cancelled.getLabel());
+        }
+        return current.getJobId() == cancelled.getJobId();
+    }
+
     private void replayAddJobInternal(AbstractJob job) {
         LOG.info("replay backup/restore job: {}", job);
 
@@ -1439,6 +1451,11 @@ public class BackupHandler extends MasterDaemon implements Writable {
             if (existingJob == null || existingJob.isDone()) {
                 LOG.error("invalid existing job: {}. current replay job is: {}",
                         existingJob, job);
+                return;
+            }
+            // A newer job in the same database can be logged before the old job's cancellation.
+            if (!matchesCancellation(existingJob, job)) {
+                LOG.warn("skip stale cancellation for {}, current job: {}", job, existingJob);
                 return;
             }
             existingJob.setEnv(env);

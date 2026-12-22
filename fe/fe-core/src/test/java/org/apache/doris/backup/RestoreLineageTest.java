@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.ShowRestoreStmt;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
@@ -563,6 +564,44 @@ public class RestoreLineageTest {
         Deencapsulation.invoke(restoreJob, "waitingAllDownloadFinished");
         Assertions.assertEquals(RestoreJobState.COMMIT, restoreJob.getState());
         return writeAndRead(restoreJob);
+    }
+
+    @Test
+    public void testReplayLateRestoreCancellationPreservesNewBackup() throws Exception {
+        job.jobId = 5000L;
+        BackupHandler handler = new BackupHandler(env);
+        Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), finishDownload(job));
+        Assertions.assertTrue(job.cancel().ok());
+
+        BackupJob backup = new BackupJob("new_backup", db.getId(), db.getFullName(), Lists.newArrayList(),
+                100000L, BackupContent.ALL, env, Repository.KEEP_ON_LOCAL_REPO_ID, 0L);
+        handler.replayAddJob(backup);
+        handler.replayAddJob(writeAndRead(job));
+        Assertions.assertSame(backup, handler.getJob(db.getId()));
+        Assertions.assertTrue(backup.isPending());
+    }
+
+    @Test
+    public void testReplayLateCancellationPreservesNewRestore() throws Exception {
+        job.jobId = 5000L;
+        finishDownload(job);
+        Assertions.assertTrue(job.cancel().ok());
+
+        BackupHandler handler = new BackupHandler(env);
+        RestoreJob next = newJob(jobInfo, null, false);
+        next.createTime = job.getCreateTime() + 1;
+        handler.replayAddJob(next);
+        handler.replayAddJob(writeAndRead(job));
+        Assertions.assertSame(next, handler.getJob(db.getId()));
+        Assertions.assertTrue(next.isPending());
+    }
+
+    @Test
+    public void testReplayCancelAfterIdAssignedOnLeader() throws Exception {
+        RestoreJob pending = writeAndRead(job);
+        job.jobId = 5000L;
+        Assertions.assertTrue(job.cancel().ok());
+        replayCancellation(pending, job);
     }
 
     @Test
