@@ -314,9 +314,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     public static final String RESTORE_NOT_RETRYABLE = "[RESTORE_NOT_RETRYABLE]";
     // The version of the restore reuse protocol of this build, reported in the heartbeat of the frontend. A node of
     // an old version reports none (0), a node which keeps a partition by its state token only (the local source
-    // snapshot and the load of a kept partition by the snapshot task) reports 1, a node with digest + incremental
-    // append reports 3, and this FE build (which also supports cancel-by-id and id-based lineage stamping) reports 4.
-    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 4;
+    // snapshot and the load of a kept partition by the snapshot task) reports 1, version 3 adds digest + incremental
+    // append, version 4 is reserved for BE restore_epoch binlog GC validation, and this FE build (which adds
+    // cancel-by-id and id-based lineage stamping) reports 5.
+    public static final int RESTORE_REUSE_CAPABILITY_REPORTED = 5;
     // What partition level reuse needs of every node: 1, the local source snapshot and the load of a kept partition,
     // enough to keep a partition by its state token.
     public static final int RESTORE_REUSE_CAPABILITY_MIN_REQUIRED = 1;
@@ -324,9 +325,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable, Clon
     // algorithm version 2 for a unique merge-on-write table) and the incremental download and append. A node of
     // version 1 does not understand them: while one is in the cluster, partitions are kept by their state token only.
     public static final int RESTORE_REUSE_CAPABILITY_DIGEST = 3;
-    // FE capability required on every follower and observer before the master may clean cancelled restored objects
-    // by id (instead of by name) after DOWNLOAD is logged.
-    public static final int RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID = 4;
+    // FE capability required on every follower and observer before mixed-version cancel DDL protection and aliased
+    // unpartitioned lineage skipping may be lifted: 5 (distinct from capability 4 used for BE binlog GC epoch).
+    public static final int RESTORE_REUSE_CAPABILITY_CANCEL_BY_ID = 5;
     // The reason of downloading all the data when a node does not have the capability.
     public static final String MIXED_VERSIONS = "MIXED_VERSIONS";
     // The reason of downloading a partition of an atomic restore when the backend of a replica of it is not alive.

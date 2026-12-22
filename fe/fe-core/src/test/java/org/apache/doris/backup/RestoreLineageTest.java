@@ -2346,11 +2346,15 @@ public class RestoreLineageTest {
         Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
         Assertions.assertFalse(handler.isTableProtectedByMixedVersionRestore(db.getId(), unrelatedTbl.getId()));
 
-        // Also check dead observer keeps protection active, while all alive cap >= 4 FEs (even with stale self entry)
-        // lift the mixed-version drop restriction.
+        // Also check dead observer and an intermediate cap-4 FE (PR #190 without cancel-by-id) both keep protection
+        // active, while all alive cap >= 5 FEs (even with stale self entry) lift the mixed-version DDL restriction.
         Frontend deadObserverFe = makeFrontend(FrontendNodeType.OBSERVER, "fe_obs", "127.0.0.4", 9010, false,
                 RestoreJob.RESTORE_REUSE_CAPABILITY_REPORTED);
         Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, newFollowerFe, deadObserverFe));
+        Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
+
+        Frontend cap4IntermediateFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_cap4", "127.0.0.5", 9010, true, 4);
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, newFollowerFe, cap4IntermediateFe));
         Assertions.assertTrue(handler.isTableProtectedByMixedVersionRestore(db.getId(), restoredTblId));
 
         Frontend staleSelfFe = makeFrontend(FrontendNodeType.FOLLOWER, "fe_self", "127.0.0.1", 9010, false, 0);
@@ -2379,20 +2383,54 @@ public class RestoreLineageTest {
             Mockito.reset(editLog);
         }
 
-        // Even if an FE is offline or old, cancel MUST strictly delete by id and never drop a business replacement
-        // table under the same name (Constraint #1 & #4).
+        // Even if all FEs are upgraded with an Observer offline, or an old Follower is present, cancel MUST strictly
+        // delete by id and keep both a replacement table and a replacement partition under the same name intact.
         OlapTable foreign = newForeignTbl2(tbl2.getId() + 200);
         Assertions.assertTrue(db.registerTable(foreign));
-        RestoreJob masterWithOfflineFe = newJob(selfBackupJobInfo(V2), null, false);
-        masterWithOfflineFe.restoredTbls.add(restoredNewTbl);
-        fixRestoredOlapTable(masterWithOfflineFe, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
-        Deencapsulation.setField(masterWithOfflineFe, "state", RestoreJobState.DOWNLOAD);
-        Assertions.assertTrue(masterWithOfflineFe.cancel().ok());
-        Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
-        Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+        Partition foreignPart = foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
+        Assertions.assertNotNull(foreignPart);
+        long foreignPartId = foreignPart.getId();
+        long foreignPartVersion = foreignPart.getVisibleVersion();
+
+        for (List<Frontend> cluster : Lists.newArrayList(
+                Lists.newArrayList(selfFe, newFollowerFe, deadObserverFe),
+                Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe),
+                Lists.newArrayList(selfFe, cap4IntermediateFe, newFollowerFe))) {
+            Mockito.when(env.getFrontends(null)).thenReturn(cluster);
+            // Table replacement under same name survives cancel.
+            RestoreJob tblCancelJob = newJob(selfBackupJobInfo(V2), null, false);
+            tblCancelJob.restoredTbls.add(restoredNewTbl);
+            fixRestoredOlapTable(tblCancelJob, CatalogMocker.TEST_TBL2_NAME, restoredNewTbl);
+            Deencapsulation.setField(tblCancelJob, "state", RestoreJobState.DOWNLOAD);
+            Assertions.assertTrue(tblCancelJob.cancel().ok());
+            Assertions.assertSame(foreign, db.getTableNullable(CatalogMocker.TEST_TBL2_NAME));
+            Assertions.assertSame(foreign, db.getTableNullable(foreign.getId()));
+
+            // Same-name replacement partition (with different partition id) survives cancel.
+            Partition originalRestoredPart = p2();
+            long originalRestoredPartId = foreignPartId + 777;
+            Partition copiedPart = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(originalRestoredPart),
+                    Partition.class);
+            Deencapsulation.setField(copiedPart, "id", originalRestoredPartId);
+            RestoreJob partCancelJob = newJob(selfBackupJobInfo(V2), null, false);
+            partCancelJob.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL2_NAME, copiedPart));
+            RestoreJob.RestoredOlapTable fixedForPart = new RestoreJob.RestoredOlapTable(foreign.getId());
+            fixedForPart.getPartitionIds().put(copiedPart.getName(), originalRestoredPartId);
+            Map<String, RestoreJob.RestoredOlapTable> partRotMap = Maps.newHashMap();
+            partRotMap.put(CatalogMocker.TEST_TBL2_NAME, fixedForPart);
+            Deencapsulation.setField(partCancelJob, "restoredOlapTables", partRotMap);
+            Deencapsulation.setField(partCancelJob, "state", RestoreJobState.DOWNLOAD);
+            Assertions.assertTrue(partCancelJob.cancel().ok());
+            Partition survivingPart = foreign.getPartition(CatalogMocker.TEST_PARTITION2_NAME);
+            Assertions.assertNotNull(survivingPart);
+            Assertions.assertEquals(foreignPartId, survivingPart.getId());
+            Assertions.assertEquals(foreignPartVersion, survivingPart.getVisibleVersion());
+        }
 
         // Restored partitions on an existing table survive full Gson serialization + BackupHandler.replayAddJob
-        // failover (without any manual refreshLoggedRestoredTableIds call) and remain protected in mixed-version clusters.
+        // failover (without any manual refreshLoggedRestoredTableIds call) and remain protected in mixed-version
+        // clusters.
+        Mockito.when(env.getFrontends(null)).thenReturn(Lists.newArrayList(selfFe, oldFollowerFe, newFollowerFe));
         RestoreJob pendingPartJob = newJob(selfBackupJobInfo(V2), null, false);
         Deencapsulation.invoke(handler, "addBackupOrRestoreJob", db.getId(), pendingPartJob);
 
