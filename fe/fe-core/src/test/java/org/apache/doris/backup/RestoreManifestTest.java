@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.BackupStmt.BackupContent;
 import org.apache.doris.analysis.ShowRestoreStmt;
 import org.apache.doris.analysis.StorageBackend;
@@ -32,6 +33,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.DownloadTask;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TDownloadReq;
@@ -81,6 +83,7 @@ public class RestoreManifestTest {
         mockedEnvStatic.when(Env::getCurrentEnv).thenReturn(env);
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(env.getSchemaChangeHandler()).thenReturn(Mockito.mock(SchemaChangeHandler.class));
         Mockito.when(catalog.getDbNullable(Mockito.anyLong())).thenReturn(db);
     }
 
@@ -510,6 +513,75 @@ public class RestoreManifestTest {
         Assertions.assertTrue(job.finishTabletDownloadTask(task,
                 downloadFailed(TStatusCode.INTERNAL_ERROR, errMsg)));
         Assertions.assertEquals(RestoreJob.RestoreJobState.CANCELLED, job.getState());
+    }
+
+    // The backend says that retrying the download task can not succeed, e.g. the incremental download of a tablet that
+    // has no manifest root in the request: it is not the manifest of the backup that is broken (the backup may have
+    // none), but the task is resent without end until the job times out if it is not cancelled. The job is cancelled at
+    // once, as the failure of the tasks of the local source the backend says so of, and the download tasks of the job
+    // are removed from AgentTaskQueue.
+    @Test
+    public void testNotRetryableDownloadFailureCancelsTheJobAtOnce() {
+        String errMsg = "(127.0.0.1)[INTERNAL_ERROR]" + RestoreJob.RESTORE_NOT_RETRYABLE + " the incremental restore "
+                + "of tablet 201 needs the manifest root of the backup in the request";
+        AgentTaskQueue.clearAllTasks();
+        try {
+            // a backup without a manifest: not a mismatch of it
+            RestoreJob job = newRestoreJob(newJobInfo(TABLET_1));
+            Assertions.assertFalse(job.jobInfo.hasManifest());
+            Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
+            DownloadTask failed = new DownloadTask(null, 10001, 1, job.getJobId(), db.getId(), Lists.newArrayList());
+            DownloadTask other = new DownloadTask(null, 10002, 2, job.getJobId(), db.getId(), Lists.newArrayList());
+            Map<Long, Long> unfinished = Deencapsulation.getField(job, "unfinishedSignatureToId");
+            unfinished.put(failed.getSignature(), failed.getBackendId());
+            unfinished.put(other.getSignature(), other.getBackendId());
+            Assertions.assertTrue(AgentTaskQueue.addTask(failed));
+            Assertions.assertTrue(AgentTaskQueue.addTask(other));
+
+            Assertions.assertFalse(job.finishTabletDownloadTask(failed,
+                    downloadFailed(TStatusCode.INTERNAL_ERROR, errMsg)));
+            Assertions.assertEquals(RestoreJob.RestoreJobState.CANCELLED, job.getState());
+            Assertions.assertEquals(Status.ErrCode.COMMON_ERROR, job.getStatus().getErrCode());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains("backend 10001"), job.getStatus().getErrMsg());
+            Assertions.assertTrue(job.getStatus().getErrMsg().contains(errMsg), job.getStatus().getErrMsg());
+            // the error is shown by SHOW RESTORE, and no download task of the job is left to be resent
+            Map<Long, String> taskErrMsg = Deencapsulation.getField(job, "taskErrMsg");
+            Assertions.assertEquals(errMsg, taskErrMsg.get(failed.getSignature()));
+            Assertions.assertNull(AgentTaskQueue.getTask(10001, TTaskType.DOWNLOAD, 1));
+            Assertions.assertNull(AgentTaskQueue.getTask(10002, TTaskType.DOWNLOAD, 2));
+            Assertions.assertEquals(0, AgentTaskQueue.getTask(TTaskType.DOWNLOAD).size());
+            // a late report after the job is done changes nothing, and is removed from AgentTaskQueue
+            Assertions.assertTrue(job.finishTabletDownloadTask(failed,
+                    downloadFailed(TStatusCode.INTERNAL_ERROR, errMsg)));
+            Assertions.assertEquals(RestoreJob.RestoreJobState.CANCELLED, job.getState());
+
+            // the other failures of a download task are resent as before, whether or not the job has a manifest
+            for (BackupJobInfo info : new BackupJobInfo[] {newJobInfo(TABLET_1), jobInfoWithManifest(TABLET_1)}) {
+                RestoreJob retried = newRestoreJob(info);
+                Deencapsulation.setField(retried, "state", RestoreJob.RestoreJobState.DOWNLOADING);
+                DownloadTask retriedTask = new DownloadTask(null, 10003, 3, retried.getJobId(), db.getId(),
+                        Lists.newArrayList());
+                Assertions.assertTrue(AgentTaskQueue.addTask(retriedTask));
+                Assertions.assertFalse(retried.finishTabletDownloadTask(retriedTask,
+                        downloadFailed(TStatusCode.INTERNAL_ERROR, "failed to download")));
+                Assertions.assertEquals(RestoreJob.RestoreJobState.DOWNLOADING, retried.getState());
+                Assertions.assertTrue(retried.getStatus().ok());
+                Assertions.assertNotNull(AgentTaskQueue.getTask(10003, TTaskType.DOWNLOAD, 3));
+                AgentTaskQueue.removeTask(10003, TTaskType.DOWNLOAD, 3);
+            }
+
+            // not in the state of the download: the report is not what the job waits for, it is only recorded
+            RestoreJob committing = newRestoreJob(newJobInfo(TABLET_1));
+            Deencapsulation.setField(committing, "state", RestoreJob.RestoreJobState.COMMIT);
+            DownloadTask lateTask = new DownloadTask(null, 10004, 4, committing.getJobId(), db.getId(),
+                    Lists.newArrayList());
+            Assertions.assertFalse(committing.finishTabletDownloadTask(lateTask,
+                    downloadFailed(TStatusCode.INTERNAL_ERROR, errMsg)));
+            Assertions.assertEquals(RestoreJob.RestoreJobState.COMMIT, committing.getState());
+            Assertions.assertTrue(committing.getStatus().ok());
+        } finally {
+            AgentTaskQueue.clearAllTasks();
+        }
     }
 
     private static RestoreJob writeAndRead(RestoreJob job) throws Exception {

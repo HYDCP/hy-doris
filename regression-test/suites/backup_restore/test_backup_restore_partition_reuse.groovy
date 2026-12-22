@@ -21,7 +21,7 @@ import groovy.json.JsonSlurper
 // restored from it keeps the local partitions that are logically equal to the backup, and does not download them.
 // What is downloaded is read from the DownloadStats column of SHOW RESTORE; the result is compared with a full
 // download of the same backup (rows, partition versions).
-suite("test_backup_restore_partition_reuse", "backup_restore") {
+suite("test_backup_restore_partition_reuse", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The other switches of the reuse that change
     // what the case checks are set to their defaults, so the case does not depend on the config of the cluster.

@@ -17,17 +17,18 @@
 
 import groovy.json.JsonSlurper
 
-// Incremental append for unique merge-on-read tables (with a sequence column, which needs the experiment switch of the
-// hidden state models) and merge-on-write tables without a sequence column (the version 2 digest, with the switch
+// Incremental append for unique merge-on-read tables (which needs the experiment switch of the hidden state models;
+// one with a sequence column is never reused, its base may be compacted in another way than the base of the backup)
+// and merge-on-write tables without a sequence column (the version 2 digest, with the switch
 // restore_reuse_mow), by the non atomic and by the atomic restore. A is backed up and restored to B,
-// then A writes into p1 (updates, a stale update that loses by the sequence column of the merge-on-read table, a
+// then A writes into p1 (updates, an update with a smaller value of the ordinary column seq, a
 // DELETE, which is a row with a delete sign in the merge-on-write table) and is backed
 // up again. Restoring that onto B keeps p2 and p3 and only appends the rowsets after the version of p1 to the local
 // tablets. For merge-on-read the backup holds whole digests at its most recent boundaries only: when B stands at an
 // older version, that partition is downloaded as a whole. The data of B equals the data of A row by row. Auto
 // compaction is off: a compaction of A could merge the rowsets across the version of B, and the partition would be
 // downloaded whole, which is correct but not what this test is about.
-suite("test_backup_restore_incremental_append_unique", "backup_restore") {
+suite("test_backup_restore_incremental_append_unique", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The body is not indented, to keep the diff small.
     setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,
@@ -67,7 +68,7 @@ suite("test_backup_restore_incremental_append_unique", "backup_restore") {
         }
         for (String tbl : [morTable, mowTable]) {
             String props = tbl == morTable
-                    ? ", \"enable_unique_key_merge_on_write\" = \"false\", \"function_column.sequence_col\" = \"seq\""
+                    ? ", \"enable_unique_key_merge_on_write\" = \"false\""
                     : ", \"enable_unique_key_merge_on_write\" = \"true\""
             sql """
                 CREATE TABLE ${dbA}.${tbl} (
@@ -165,7 +166,7 @@ suite("test_backup_restore_incremental_append_unique", "backup_restore") {
         def writeP1 = { int round ->
             for (String tbl : [morTable, mowTable]) {
                 sql "INSERT INTO ${dbA}.${tbl} VALUES (5, 'updated in p1 round ${round}', ${10 + round}), (${900 + round}, 'new row of p1 round ${round}', 1)"
-                // a stale update: the sequence column of the merge-on-read table rejects it
+                // an update with a smaller seq: seq is an ordinary column, the later write wins
                 sql "INSERT INTO ${dbA}.${tbl} VALUES (6, 'stale update round ${round}', 0)"
                 sql "DELETE FROM ${dbA}.${tbl} WHERE id = ${7 + round}"
             }
@@ -200,13 +201,8 @@ suite("test_backup_restore_incremental_append_unique", "backup_restore") {
         assertSame(dbA, dbB)
         for (String tbl : [morTable, mowTable]) {
             assertEquals("updated in p1 round 1", (sql "SELECT value FROM ${dbB}.${tbl} WHERE id = 5")[0][0])
-            // the stale update lost by the sequence column of the merge-on-read table, the merge-on-write table
-            // has none (its seq is an ordinary column)
-            if (tbl == morTable) {
-                assertTrue(((sql "SELECT value FROM ${dbB}.${tbl} WHERE id = 6")[0][0] as String).startsWith("value of 6 "))
-            } else {
-                assertEquals("stale update round 1", (sql "SELECT value FROM ${dbB}.${tbl} WHERE id = 6")[0][0])
-            }
+            // seq is an ordinary column of both tables: the later write wins
+            assertEquals("stale update round 1", (sql "SELECT value FROM ${dbB}.${tbl} WHERE id = 6")[0][0])
             // the DELETE
             assertEquals(0, (sql "SELECT COUNT(*) FROM ${dbB}.${tbl} WHERE id = 8")[0][0])
             assertEquals(1, (sql "SELECT COUNT(*) FROM ${dbB}.${tbl} WHERE id = 901")[0][0])
