@@ -70,6 +70,16 @@ suite("test_paimon_incr_read", "p0,external,doris,external_docker,external_docke
                 // #207 tracks OLAP-first binding pinning the latest snapshot before AS OF is bound.
                 checkJoin("${paimon('FOR VERSION AS OF 1')} join paimon_preload_keys k", [[1, 1]])
             }
+
+            // Only a top-level LIMIT 0 eliminates the entire source of the overwrite.
+            sql "set enable_preload_external_metadata = true, fetch_hive_row_count_sync = true"
+            String source = "${catalog_name}.test_paimon_incr_read_db.paimon_incr"
+            sql "insert overwrite table paimon_preload_keys select id from ${source} limit 0"
+            assertTrue(sql("select id from paimon_preload_keys").isEmpty())
+            sql """insert overwrite table paimon_preload_keys
+                   select id from (select id from ${source} limit 0) empty_branch
+                   union all select id from ${source}"""
+            assertEquals([[1], [2], [3]], sql("select id from paimon_preload_keys order by id"))
         }
 
         sql """switch `${catalog_name}`"""

@@ -28,6 +28,7 @@ import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
@@ -89,7 +90,8 @@ public class PreloadExternalMetadata {
 
     private static boolean willEliminateTopLevelLimit(Plan plan, StatementContext statementContext) {
         // Only unwrap the outer query. An empty subquery or UNION input does not eliminate other scans.
-        while (plan instanceof UnboundResultSink || plan instanceof LogicalSelectHint || plan instanceof LogicalCTE) {
+        while (plan instanceof UnboundResultSink || plan instanceof UnboundTableSink
+                || plan instanceof LogicalSelectHint || plan instanceof LogicalCTE) {
             plan = plan.child(0);
         }
         return plan instanceof LogicalLimit && ((LogicalLimit<?>) plan).getLimit() == 0

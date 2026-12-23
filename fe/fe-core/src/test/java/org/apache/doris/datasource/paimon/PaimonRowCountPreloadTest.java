@@ -20,6 +20,7 @@ package org.apache.doris.datasource.paimon;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -27,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalRowCountCache.RowCountCacheLoader;
@@ -46,7 +48,9 @@ import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertOverwriteTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -615,31 +619,37 @@ public class PaimonRowCountPreloadTest {
         }
     }
 
-    @Test
-    public void testTopLevelLimitZeroSkipsOnlyRowCountPreload() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {MIXED_QUERY, "insert overwrite table internal.db.keys_tbl (id) select id from catalog.db.t"})
+    public void testTopLevelLimitZeroSkipsOnlyRowCountPreload(String query) throws Exception {
         FileStoreTable table = createCompactedPrimaryKeyTable(new CountingFileIO(), "limit_zero",
                 ImmutableMap.of("merge-engine", "first-row", "file.format", "avro"), 10);
         Snapshot latest = table.latestSnapshot().orElseThrow(AssertionError::new);
         PaimonMvccSnapshot pinned = new PaimonMvccSnapshot(new PaimonSnapshotCacheValue(
                 PaimonPartitionInfo.EMPTY, new PaimonSnapshot(latest.id(), 0L, table)));
         ExecutorService pool = Executors.newSingleThreadExecutor();
-        try {
+        try (MockedStatic<RelationUtil> relations = Mockito.mockStatic(RelationUtil.class)) {
             AtomicReference<TableIf> tableRef = new AtomicReference<>();
             ExternalRowCountCache cache = newRowCountCache(pool, tableRef);
             PaimonExternalTable external = createSpyPaimonTable(table, pinned, cache);
             tableRef.set(external);
             OlapTable olapTable = newOlapTable();
-            Plan empty = planMixedQuery(MIXED_QUERY + " limit 0", olapTable, external,
+            mockMixedQueryTables(relations, olapTable, external);
+            relations.when(() -> RelationUtil.getDbAndTable(Mockito.eq(Arrays.asList("internal", "db", "keys_tbl")),
+                    Mockito.any())).thenReturn(Pair.of(new Database(99L, "db"), olapTable));
+            Plan empty = planMixedQuery(query + " limit 0", olapTable, external,
                     true, false, true, ExplainLevel.NONE);
             Assertions.assertTrue(empty.collectToList(PhysicalFileScan.class::isInstance).isEmpty());
             Mockito.verify(external, Mockito.atLeastOnce()).loadSnapshot(Optional.empty(), Optional.empty());
             Mockito.verify(external, Mockito.atLeastOnce()).getBaseSchema();
+            Mockito.verify(external, Mockito.never()).preloadRowCount(Mockito.any(), Mockito.anyBoolean());
             Mockito.verify(external, Mockito.never()).fetchRowCount();
             Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, cache.getCachedRowCountIfPresent(100L, 200L, 300L));
 
-            PhysicalPlan nonEmpty = (PhysicalPlan) planMixedQuery(MIXED_QUERY + " limit 1", olapTable, external,
+            PhysicalPlan nonEmpty = (PhysicalPlan) planMixedQuery(query + " limit 1", olapTable, external,
                     true, false, true, ExplainLevel.NONE);
             Assertions.assertEquals(10.0, findPaimonScan(nonEmpty).getStats().getRowCount(), 0.01);
+            Mockito.verify(external).preloadRowCount(Mockito.any(), Mockito.eq(true));
             Mockito.verify(external).fetchRowCount();
         } finally {
             pool.shutdownNow();
@@ -1582,10 +1592,14 @@ public class PaimonRowCountPreloadTest {
             variables.setEnablePreloadExternalMetadata(enablePreload);
             variables.setEnablePaimonSnapshotPreload(enableSnapshotPreload);
             variables.fetchHiveRowCountSync = fetchSync;
-            statement.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
-            statement.getTables().put(Arrays.asList("catalog", "db", "t"), external);
-            return new NereidsPlanner(statement).planWithLock(
-                    MemoTestUtils.parse(sql), PhysicalProperties.ANY, level);
+            LogicalPlan plan = MemoTestUtils.parse(sql);
+            if (plan instanceof InsertOverwriteTableCommand) {
+                plan = ((InsertOverwriteTableCommand) plan).getLogicalQuery();
+            } else {
+                statement.getTables().put(Arrays.asList("internal", "db", "keys_tbl"), olapTable);
+                statement.getTables().put(Arrays.asList("catalog", "db", "t"), external);
+            }
+            return new NereidsPlanner(statement).planWithLock(plan, PhysicalProperties.ANY, level);
         } finally {
             ConnectContext.remove();
             if (previous != null) {
