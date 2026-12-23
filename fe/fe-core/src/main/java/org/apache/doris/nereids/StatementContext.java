@@ -36,7 +36,6 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
-import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.memo.Group;
@@ -173,10 +172,9 @@ public class StatementContext implements Closeable {
     private final List<Hint> hints = new ArrayList<>();
     private boolean hintForcePreAggOn = false;
     private boolean hasDistributePlannerHint;
-    private boolean externalMetadataPreloadDisabledByHint;
+    // Statement-wide: a second planning pass may reuse the parsed plan after releasing planner resources.
+    private boolean hasSetVarHint;
     private boolean paimonSnapshotPreloadDisabledByHint;
-    private boolean limitEliminationDisabledByHint;
-    private int fetchHiveRowCountSyncHintCount;
 
     // the columns in Plan.getExpressions(), such as columns in join condition or filter condition, group by expression
     private final Set<SlotReference> keySlots = Sets.newHashSet();
@@ -244,7 +242,6 @@ public class StatementContext implements Closeable {
     private final Map<PreloadedRowCountKey, OptionalLong> preloadedRowCounts = new HashMap<>();
     // MTMVCache.from reads this after planWithLock has released the per-table state.
     private boolean usedPreloadedRowCount;
-    private Map<UnboundRelation, LogicalPlan> preloadViewPlans;
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
     // if greater than 0 means the duration has used
@@ -297,6 +294,14 @@ public class StatementContext implements Closeable {
         this.needLockTables = needLockTables;
     }
 
+    public void markSetVarHint() {
+        hasSetVarHint = true;
+    }
+
+    public boolean hasSetVarHint() {
+        return hasSetVarHint;
+    }
+
     /** Observe SET_VAR before preload. Analysis still applies the hints and reports invalid values. */
     public void collectPreloadHint(String key, Optional<String> value) {
         VariableMgr.VarContext variable = VariableMgr.getVarContext(key);
@@ -306,34 +311,15 @@ public class StatementContext implements Closeable {
         String name = variable.getName();
         if (SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER.equals(name)) {
             hasDistributePlannerHint = true;
-        } else if (SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equals(name)) {
-            boolean disabled = VariableMgr.isFalseValue(value.get());
-            externalMetadataPreloadDisabledByHint |= disabled;
-            paimonSnapshotPreloadDisabledByHint |= disabled;
-        } else if (SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD.equals(name)) {
+        } else if (SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA.equals(name)
+                || SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD.equals(name)) {
             // A disabling hint in any query block is enough to leave validation to the native scan.
             paimonSnapshotPreloadDisabledByHint |= VariableMgr.isFalseValue(value.get());
-        } else if (SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC.equals(name)) {
-            fetchHiveRowCountSyncHintCount++;
-        } else if (SessionVariable.DISABLE_NEREIDS_RULES.equals(name)) {
-            // SET_VAR takes effect after preloading. A surviving scan still needs its count before table locks.
-            for (String rule : value.get().split(",")) {
-                limitEliminationDisabledByHint |= RuleType.ELIMINATE_LIMIT.name().equalsIgnoreCase(rule.trim());
-            }
         }
     }
 
     public boolean isLimitEliminationDisabled() {
-        return limitEliminationDisabledByHint
-                || getOrCacheDisableRules(connectContext.getSessionVariable()).get(RuleType.ELIMINATE_LIMIT.type());
-    }
-
-    public int getFetchHiveRowCountSyncHintCount() {
-        return fetchHiveRowCountSyncHintCount;
-    }
-
-    public boolean isExternalMetadataPreloadDisabledByHint() {
-        return externalMetadataPreloadDisabledByHint;
+        return getOrCacheDisableRules(connectContext.getSessionVariable()).get(RuleType.ELIMINATE_LIMIT.type());
     }
 
     public boolean isPaimonSnapshotPreloadDisabledByHint() {
@@ -742,11 +728,7 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         preloadedRowCounts.clear();
-        preloadViewPlans = null;
-        fetchHiveRowCountSyncHintCount = 0;
-        externalMetadataPreloadDisabledByHint = false;
         paimonSnapshotPreloadDisabledByHint = false;
-        limitEliminationDisabledByHint = false;
         hasDistributePlannerHint = false;
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
@@ -1019,22 +1001,6 @@ public class StatementContext implements Closeable {
     private static PreloadedRowCountKey preloadedRowCountKey(ExternalTable table) {
         long resolvedDbId = table.getDatabase() != null ? table.getDatabase().getId() : table.getDbId();
         return new PreloadedRowCountKey(table.getCatalog().getId(), resolvedDbId, table.getId());
-    }
-
-    /** Only follow references bound to views by the collector. A CTE can shadow a view of the same name. */
-    public void putPreloadViewPlan(UnboundRelation reference, LogicalPlan plan) {
-        if (preloadViewPlans == null) {
-            preloadViewPlans = Maps.newIdentityHashMap();
-        }
-        preloadViewPlans.put(reference, plan);
-    }
-
-    public boolean hasPreloadViewPlans() {
-        return preloadViewPlans != null;
-    }
-
-    public LogicalPlan getPreloadViewPlan(UnboundRelation reference) {
-        return preloadViewPlans == null ? null : preloadViewPlans.get(reference);
     }
 
     public boolean shouldSkipRowCountPreload() {

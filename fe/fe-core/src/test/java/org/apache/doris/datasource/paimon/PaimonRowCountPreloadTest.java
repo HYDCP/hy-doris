@@ -83,7 +83,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -909,15 +908,11 @@ public class PaimonRowCountPreloadTest {
             Future<Plan> planFuture = plannerPool.submit(() -> planMixedQuery(sql,
                     olapTable, external, true, false, initialSessionSync, ExplainLevel.NONE));
             Assertions.assertTrue(loadStarted.await(10, TimeUnit.SECONDS),
-                    "Row count load should start before acquiring OLAP table read lock");
-            ArgumentCaptor<StatementContext> statement = ArgumentCaptor.forClass(StatementContext.class);
-            Mockito.verify(external).preloadRowCount(statement.capture(), Mockito.eq(expectedSync));
-            Assertions.assertTrue(olapTable.tryWriteLock(5, TimeUnit.SECONDS),
-                    "OLAP write lock must succeed while waiting for or skipping row count load");
-            olapTable.writeUnlock();
+                    "The normal statistics path should still load the row count");
+            Mockito.verify(external, Mockito.never()).preloadRowCount(Mockito.any(), Mockito.anyBoolean());
 
             if (expectedSync) {
-                // Synchronous effective hint waits before lock, then optimizes with 1,000 rows.
+                // Analysis applies the synchronous hint before the normal statistics lookup.
                 releaseLoad.countDown();
                 PhysicalPlan plan = (PhysicalPlan) planFuture.get(15, TimeUnit.SECONDS);
                 Assertions.assertEquals(1000.0, findPaimonScan(plan).getStats().getRowCount(), 0.01);
@@ -929,9 +924,6 @@ public class PaimonRowCountPreloadTest {
                 Assertions.assertEquals(1, fetchCalls.get());
                 releaseLoad.countDown();
             }
-            Assertions.assertEquals(expectedSync,
-                    statement.getValue().getConnectContext().getSessionVariable().fetchHiveRowCountSync,
-                    "Row count preload and expression analysis must agree on the effective hint");
         } finally {
             releaseLoad.countDown();
             plannerPool.shutdownNow();

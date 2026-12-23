@@ -3158,6 +3158,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                     parameters.put(parameterName, value);
                                 }
                             }
+                            // GROUP BY subqueries are not necessarily visited by the table collector.
+                            ConnectContext context = ConnectContext.get();
+                            if (context != null && context.getStatementContext() != null) {
+                                context.getStatementContext().markSetVarHint();
+                            }
                             hints.put(hintName, new SelectHintSetVar(hintName, parameters));
                             break;
                         case "leading":

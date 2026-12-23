@@ -30,6 +30,7 @@ import org.apache.doris.datasource.hive.HMSExternalTable.DLAType;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.PreloadExternalMetadata;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -170,7 +171,7 @@ public class ExternalMetadataPreloadTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testNestedViewHintWithShadowingCte(boolean viewSync) {
-        String sql = "SELECT /*+ SET_VAR(fetch_hive_row_count_sync=" + !viewSync + ") */ p.id "
+        String sql = "SELECT p.id "
                 + "FROM catalog.db.t p JOIN internal.db.wrapper w ON p.id = w.id";
         ConnectContext previous = ConnectContext.get();
         try (StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
@@ -188,10 +189,9 @@ public class ExternalMetadataPreloadTest {
                     stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
             context.newTableCollector().collect();
             new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
-            Mockito.verify(table).preloadRowCount(stmt, viewSync);
-            stmt.releasePlannerResources();
-            Assertions.assertFalse(stmt.hasPreloadViewPlans());
-            Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
+            Assertions.assertTrue(stmt.hasSetVarHint());
+            Mockito.verify(table, Mockito.never()).preloadRowCount(Mockito.any(), Mockito.anyBoolean());
+            Mockito.verify(table).getBaseSchema();
         } finally {
             ConnectContext.remove();
             if (previous != null) {
@@ -206,22 +206,13 @@ public class ExternalMetadataPreloadTest {
         stmt.collectPreloadHint(SessionVariable.ENABLE_PRELOAD_EXTERNAL_METADATA, Optional.of("false"));
         stmt.collectPreloadHint(SessionVariable.ENABLE_PAIMON_SNAPSHOT_PRELOAD, Optional.of("false"));
         stmt.collectPreloadHint(SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER, Optional.of("true"));
-        stmt.collectPreloadHint(SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC, Optional.of("false"));
-        stmt.collectPreloadHint(SessionVariable.DISABLE_NEREIDS_RULES, Optional.of("MERGE_LIMITS, eliminate_limit"));
-
-        Assertions.assertTrue(stmt.isExternalMetadataPreloadDisabledByHint());
         Assertions.assertTrue(stmt.isPaimonSnapshotPreloadDisabledByHint());
         Assertions.assertTrue(stmt.hasDistributePlannerHint());
-        Assertions.assertTrue(stmt.isLimitEliminationDisabled());
-        Assertions.assertEquals(1, stmt.getFetchHiveRowCountSyncHintCount());
 
         stmt.releasePlannerResources();
 
-        Assertions.assertFalse(stmt.isExternalMetadataPreloadDisabledByHint());
         Assertions.assertFalse(stmt.isPaimonSnapshotPreloadDisabledByHint());
         Assertions.assertFalse(stmt.hasDistributePlannerHint());
-        Assertions.assertFalse(stmt.isLimitEliminationDisabled());
-        Assertions.assertEquals(0, stmt.getFetchHiveRowCountSyncHintCount());
     }
 
     @ParameterizedTest
@@ -241,9 +232,57 @@ public class ExternalMetadataPreloadTest {
             CascadesContext context = CascadesContext.initContext(
                     stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
             context.newTableCollector().collect();
-            Assertions.assertTrue(stmt.isLimitEliminationDisabled());
             new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
-            Mockito.verify(table).preloadRowCount(stmt, true);
+            Mockito.verify(table, Mockito.times(byHint ? 0 : 1)).preloadRowCount(stmt, true);
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SELECT /*+ SET_VAR(insert_timeout=60) */ p.id FROM ",
+            "SELECT /*+ SET_VAR(enable_preload_external_metadata=true) */ p.id FROM ",
+            "SELECT /*+ SET_VAR(fetch_hive_row_count_sync=false) */ p.id FROM ",
+            "SELECT /*+ ORDERED */ p.id FROM ", "SELECT /*+ LEADING(p k) */ p.id FROM ",
+            "SELECT 'SET_VAR(insert_timeout=60)', p.id FROM "})
+    public void testOnlySetVarSkipsRowCountPreload(String prefix) {
+        checkHintPreload(prefix + "catalog.db.t p JOIN internal.db.tbl k ON p.id = k.id",
+                prefix.startsWith("SELECT /*+ SET_VAR"));
+    }
+
+    @Test
+    public void testGroupingKeyHintWithoutCollectingAdditionalTables() {
+        checkHintPreload("SELECT count(*) FROM catalog.db.t p JOIN internal.db.tbl k ON p.id = k.id "
+                + "GROUP BY (SELECT /*+ SET_VAR(query_timeout=60) */ 1)", true);
+    }
+
+    private void checkHintPreload(String sql, boolean hasSetVar) {
+        ConnectContext previous = ConnectContext.get();
+        try (StatementContext stmt = MemoTestUtils.createStatementContext(sql)) {
+            stmt.getConnectContext().getSessionVariable().setEnablePreloadExternalMetadata(true);
+            addInternalTable(stmt, true);
+            PaimonExternalTable table = mockPaimonTable(stmt);
+            Mockito.when(table.supportInternalPartitionPruned()).thenReturn(true);
+            Mockito.when(table.supportsLatestSnapshotPreload()).thenReturn(true);
+            Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty()))
+                    .thenReturn(Mockito.mock(PaimonMvccSnapshot.class));
+            stmt.getConnectContext().getSessionVariable().setEnablePaimonSnapshotPreload(false);
+            CascadesContext context = CascadesContext.initContext(
+                    stmt, MemoTestUtils.parse(sql), PhysicalProperties.ANY);
+            context.newTableCollector().collect();
+            new PreloadExternalMetadata().executePreload(stmt, context.getRewritePlan());
+            Assertions.assertEquals(hasSetVar, stmt.hasSetVarHint());
+            Mockito.verify(table, Mockito.times(hasSetVar ? 0 : 1))
+                    .preloadRowCount(Mockito.eq(stmt), Mockito.anyBoolean());
+            Mockito.verify(table).getBaseSchema();
+            Mockito.verify(table).loadSnapshot(Optional.empty(), Optional.empty());
+            Optional<MvccSnapshot> snapshot = stmt.getSnapshot(table);
+            Mockito.verify(table).initSelectedPartitions(snapshot);
+            stmt.releasePlannerResources();
+            Assertions.assertEquals(hasSetVar, stmt.hasSetVarHint());
         } finally {
             ConnectContext.remove();
             if (previous != null) {
@@ -281,7 +320,7 @@ public class ExternalMetadataPreloadTest {
     public void testSkipHintTraversalWithoutPaimonRowCountPreload() {
         StatementContext stmt = createStatementContext(true);
         addInternalTable(stmt, true);
-        stmt.collectPreloadHint(SessionVariable.FETCH_HIVE_ROW_COUNT_SYNC, Optional.of("true"));
+        stmt.markSetVarHint();
         ExternalTable external = mockExternalTable(7L, false);
         stmt.registerExternalTableForPreload(external, Optional.empty(), Optional.empty());
         Plan plan = Mockito.mock(Plan.class);

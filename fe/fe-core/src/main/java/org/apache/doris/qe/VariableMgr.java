@@ -157,10 +157,6 @@ public class VariableMgr {
         return defaultSessionVariable;
     }
 
-    public static boolean isTrueValue(String value) {
-        return value.equalsIgnoreCase("ON") || value.equalsIgnoreCase("TRUE") || value.equals("1");
-    }
-
     public static boolean isFalseValue(String value) {
         return value.equalsIgnoreCase("OFF") || value.equalsIgnoreCase("FALSE") || value.equals("0");
     }
