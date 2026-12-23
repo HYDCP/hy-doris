@@ -1,0 +1,59 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
+    sql "DROP TABLE IF EXISTS test_iot_cancel_before_write"
+    sql """
+        CREATE TABLE test_iot_cancel_before_write (id INT NOT NULL)
+        DUPLICATE KEY(id)
+        PARTITION BY RANGE(id) (
+            PARTITION p1 VALUES LESS THAN (10),
+            PARTITION p2 VALUES LESS THAN (20)
+        )
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO test_iot_cancel_before_write VALUES (1), (11)"
+
+    def checkCancellation = { String stage, String partition ->
+        String point = "InsertOverwriteTableCommand.cancelBefore." + stage
+        try {
+            GetDebugPoint().enableDebugPointForAllFEs(point, [table_name: "test_iot_cancel_before_write"])
+            test {
+                sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write ${partition} SELECT 2"
+                exception "insert overwrite is cancelled before ${stage},"
+            }
+        } finally {
+            GetDebugPoint().disableDebugPointForAllFEs(point)
+        }
+        assertEquals([[1], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+        assertTrue(sql("SHOW TEMPORARY PARTITIONS FROM test_iot_cancel_before_write").isEmpty())
+    }
+
+    checkCancellation("registerTask", "")
+    checkCancellation("addTempPartitions", "PARTITION(p1)")
+    checkCancellation("insertInto", "")
+    checkCancellation("insertInto", "PARTITION(p1)")
+    checkCancellation("registerTaskGroup", "PARTITION(*)")
+    checkCancellation("insertInto", "PARTITION(*)")
+
+    // The running-table record must be released even if cancellation preceded registration.
+    sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write PARTITION(*) SELECT 2"
+    assertEquals([[2], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+    sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write SELECT 3"
+    assertEquals([[3]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+}
