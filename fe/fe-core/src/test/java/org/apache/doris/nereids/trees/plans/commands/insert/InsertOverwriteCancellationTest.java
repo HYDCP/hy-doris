@@ -43,7 +43,12 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabaseAndUse("overwrite_cancel");
-        createTable("CREATE TABLE dst (id INT) DUPLICATE KEY(id) "
+        createTarget("dst");
+        createTarget("dst_inner");
+    }
+
+    private void createTarget(String name) throws Exception {
+        createTable("CREATE TABLE " + name + " (id INT) DUPLICATE KEY(id) "
                 + "PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10)) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
     }
@@ -85,7 +90,51 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
     }
 
     private StmtExecutor createExecutor(String partition) throws Exception {
-        String sql = "INSERT OVERWRITE TABLE dst " + partition + " SELECT 1";
+        return createExecutorForSql("INSERT OVERWRITE TABLE dst " + partition + " SELECT 1");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'', beginTransaction, false", "PARTITION(p1), beginTransaction, false",
+            "PARTITION(*), beginTransaction, false", "PARTITION(p1), beginTransaction, true",
+            "'', publishEmpty, true", "PARTITION(p1), publishEmpty, true", "PARTITION(*), publishEmpty, true"})
+    public void testCancelDuringInnerInsert(String partition, String stage, boolean empty) throws Exception {
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("overwrite_cancel")
+                .getTableNullable("dst_inner");
+        Partition original = table.getPartition("p1");
+        StmtExecutor executor = createExecutorForSql("INSERT OVERWRITE TABLE dst_inner " + partition
+                + " SELECT 1" + (empty ? " WHERE 1 = 0" : ""));
+        String point = "InsertOverwriteTableCommand.cancelBefore." + stage;
+        boolean oldEnableDebugPoints = Config.enable_debug_points;
+        try {
+            Config.enable_debug_points = true;
+            DebugPointUtil.addDebugPointWithParams(point, Collections.singletonMap("table_name", "dst_inner"));
+            executor.execute();
+        } finally {
+            DebugPointUtil.removeDebugPoint(point);
+            Config.enable_debug_points = oldEnableDebugPoints;
+        }
+        assertCancelled(stage);
+        Assertions.assertSame(original, table.getPartition("p1"));
+        Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+        if (stage.equals("beginTransaction")) {
+            Assertions.assertNull(executor.getCoord());
+        } else {
+            Assertions.assertEquals(-1, executor.getCoord().getTxnId());
+        }
+    }
+
+    @Test
+    public void testEmptyInsertStillReplacesPartition() throws Exception {
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("overwrite_cancel")
+                .getTableNullable("dst_inner");
+        long oldId = table.getPartition("p1").getId();
+        createExecutorForSql("INSERT OVERWRITE TABLE dst_inner PARTITION(p1) SELECT 1 WHERE 1 = 0").execute();
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+        Assertions.assertNotEquals(oldId, table.getPartition("p1").getId());
+        Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+    }
+
+    private StmtExecutor createExecutorForSql(String sql) throws Exception {
         StatementBase stmt = new NereidsParser().parseSQL(sql).get(0);
         stmt.setOrigStmt(new OriginStatement(sql, 0));
         StmtExecutor executor = new StmtExecutor(connectContext, stmt);

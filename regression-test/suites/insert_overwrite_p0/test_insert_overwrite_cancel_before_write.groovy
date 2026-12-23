@@ -29,12 +29,12 @@ suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
     """
     sql "INSERT INTO test_iot_cancel_before_write VALUES (1), (11)"
 
-    def checkCancellation = { String stage, String partition ->
+    def checkCancellation = { String stage, String partition, String source = "SELECT 2" ->
         String point = "InsertOverwriteTableCommand.cancelBefore." + stage
         try {
             GetDebugPoint().enableDebugPointForAllFEs(point, [table_name: "test_iot_cancel_before_write"])
             test {
-                sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write ${partition} SELECT 2"
+                sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write ${partition} ${source}"
                 exception "insert overwrite is cancelled before ${stage},"
             }
         } finally {
@@ -51,11 +51,21 @@ suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
     checkCancellation("registerTaskGroup", "PARTITION(*)")
     checkCancellation("insertInto", "PARTITION(*)")
 
-    // The running-table record must be released even if cancellation preceded registration.
+    ["", "PARTITION(p1)", "PARTITION(*)"].each { partition ->
+        checkCancellation("beginTransaction", partition)
+        checkCancellation("beginTransaction", partition, "SELECT 2 WHERE 1 = 0")
+        checkCancellation("publishEmpty", partition, "SELECT 2 WHERE 1 = 0")
+    }
+
+    // A subsequent overwrite must still succeed.
     sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write PARTITION(*) SELECT 2"
     assertEquals([[2], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
     sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write SELECT 3"
     assertEquals([[3]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+
+    sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write PARTITION(p1) SELECT 2 WHERE 1 = 0"
+    assertTrue(sql("SELECT id FROM test_iot_cancel_before_write").isEmpty())
+    sql "INSERT INTO test_iot_cancel_before_write VALUES (3)"
 
     // Creating the second temporary partition fails after the first one has been created.
     sql "ALTER TABLE test_iot_cancel_before_write ADD TEMPORARY PARTITION keep_p2 VALUES [(10), (20))"

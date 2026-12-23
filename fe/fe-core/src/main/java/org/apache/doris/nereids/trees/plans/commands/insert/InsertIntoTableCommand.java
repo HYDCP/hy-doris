@@ -213,6 +213,14 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                     newestTargetTableIf.readUnlock();
                     continue;
                 }
+                // The coordinator is not published yet, so a cancellation during planning only reached the overwrite.
+                if (insertCtx.orElse(null) instanceof OlapInsertCommandContext) {
+                    InsertOverwriteTableCommand overwrite = ((OlapInsertCommandContext) insertCtx.get())
+                            .getOverwriteCommand();
+                    if (overwrite != null) {
+                        overwrite.beforeTransaction(ctx, newestTargetTableIf, insertExecutor.isEmptyInsert());
+                    }
+                }
                 if (!insertExecutor.isEmptyInsert()) {
                     insertExecutor.beginTransaction();
                     insertExecutor.finalizeSink(

@@ -93,6 +93,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
     private Optional<String> labelName;
     private final Optional<LogicalPlan> cte;
     private AtomicBoolean isCancelled = new AtomicBoolean(false);
+    private boolean emptyInsert;
     private AtomicBoolean isRunning = new AtomicBoolean(false);
     private Optional<String> branchName;
 
@@ -212,6 +213,9 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
                 // i.e. `insertInto` finished. then we call taskGroupSuccess to make replacement.
                 checkCancelledBeforeWrite(ctx, targetTable, "insertInto");
                 insertIntoAutoDetect(ctx, executor, taskId);
+                if (emptyInsert) {
+                    checkCancelledBeforeWrite(ctx, targetTable, "publishEmpty");
+                }
                 insertOverwriteManager.taskGroupSuccess(taskId, (OlapTable) targetTable);
             } else {
                 // it's overwrite table(as all partitions) or specific partition(s)
@@ -225,7 +229,9 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
                 InsertOverwriteUtil.addTempPartitions(targetTable, partitionNames, tempPartitionNames);
                 checkCancelledBeforeWrite(ctx, targetTable, "insertInto");
                 insertIntoPartitions(ctx, executor, tempPartitionNames, wholeTable);
-                if (isCancelled.get()) {
+                if (emptyInsert) {
+                    checkCancelledBeforeWrite(ctx, targetTable, "publishEmpty");
+                } else if (isCancelled.get()) {
                     LOG.info("insert overwrite is cancelled before replacePartition, queryId: {}",
                             ctx.getQueryIdentifier());
                     insertOverwriteManager.taskFail(taskId);
@@ -261,7 +267,13 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
         }
     }
 
-    // Only valid before the inner insert starts. Once rows may have committed, cancellation
+    void beforeTransaction(ConnectContext ctx, TableIf targetTable, boolean emptyInsert) throws UserException {
+        // An empty plan skips the transaction but may still replace partitions when the inner insert returns.
+        this.emptyInsert = emptyInsert;
+        checkCancelledBeforeWrite(ctx, targetTable, "beginTransaction");
+    }
+
+    // Only valid before the inner insert can write. Once rows may have committed, cancellation
     // alone cannot tell us whether the temporary partitions can be discarded.
     private void checkCancelledBeforeWrite(ConnectContext ctx, TableIf targetTable, String stage)
             throws UserException {
@@ -345,7 +357,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             // 1. when overwrite table, allow auto partition or not is controlled by session variable.
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = wholeTable && ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
-            insertCtx = new OlapInsertCommandContext(allowAutoPartition, true);
+            insertCtx = new OlapInsertCommandContext(allowAutoPartition, false, 0, this);
         } else if (logicalQuery instanceof UnboundHiveTableSink) {
             UnboundHiveTableSink<?> sink = (UnboundHiveTableSink<?>) logicalQuery;
             copySink = (UnboundLogicalSink<?>) UnboundTableSinkCreator.createUnboundTableSink(
@@ -395,7 +407,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
             insertCtx = new OlapInsertCommandContext(allowAutoPartition,
-                    ((UnboundTableSink<?>) logicalQuery).isAutoDetectPartition(), groupId, true);
+                    ((UnboundTableSink<?>) logicalQuery).isAutoDetectPartition(), groupId, this);
         } else if (logicalQuery instanceof UnboundHiveTableSink) {
             insertCtx = new HiveInsertCommandContext();
             ((HiveInsertCommandContext) insertCtx).setOverwrite(true);
