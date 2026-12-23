@@ -110,6 +110,11 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
         this.branchName = branchName;
     }
 
+    /** Reuse the parsed query, but keep the normalized plan and cancellation state local to each EXECUTE. */
+    public InsertOverwriteTableCommand copyForExecution() {
+        return new InsertOverwriteTableCommand(originLogicalQuery, labelName, cte, branchName);
+    }
+
     public void setLabelName(Optional<String> labelName) {
         this.labelName = labelName;
     }

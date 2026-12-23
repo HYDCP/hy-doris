@@ -25,8 +25,12 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlErrPacket;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
+import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
@@ -45,6 +49,7 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
         createDatabaseAndUse("overwrite_cancel");
         createTarget("dst");
         createTarget("dst_inner");
+        createTarget("dst_prepared");
     }
 
     private void createTarget(String name) throws Exception {
@@ -61,6 +66,60 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
         executor.cancel(Status.TIMEOUT);
         executor.execute();
         assertCancelled(stage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'', registerTask", "PARTITION(p1), registerTask", "PARTITION(*), registerTaskGroup"})
+    public void testPreparedOverwriteRetryAfterCancellation(String partition, String stage) throws Exception {
+        String sql = "INSERT OVERWRITE TABLE dst_prepared " + partition + " SELECT 1 WHERE 1 = 0";
+        StmtExecutor prepareExecutor = createExecutorForSql(sql);
+        LogicalPlanAdapter parsed = (LogicalPlanAdapter) prepareExecutor.getParsedStmt();
+        PrepareCommand prepare = new PrepareCommand("42", parsed.getLogicalPlan(), Collections.emptyList(),
+                parsed.getOrigStmt());
+        MysqlCommand previous = connectContext.getCommand();
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("overwrite_cancel")
+                .getTableNullable("dst_prepared");
+        try {
+            prepare.run(connectContext, prepareExecutor);
+            connectContext.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+            long original = table.getPartition("p1").getId();
+            executePrepared(prepare, true);
+            assertCancelled(stage);
+            Assertions.assertEquals(original, table.getPartition("p1").getId());
+            for (int i = 0; i < 2; i++) {
+                long before = table.getPartition("p1").getId();
+                executePrepared(prepare, false);
+                Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType(),
+                        connectContext.getState().getErrorMessage());
+                // An empty auto-detect insert has no affected partitions.
+                if (!partition.equals("PARTITION(*)")) {
+                    Assertions.assertNotEquals(before, table.getPartition("p1").getId());
+                }
+                Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+            }
+        } finally {
+            connectContext.removePrepareStmt(prepare.getName());
+            connectContext.setCommand(previous);
+        }
+    }
+
+    private void executePrepared(PrepareCommand prepare, boolean timeout) throws Exception {
+        connectContext.getState().reset();
+        ExecuteCommand execute = new ExecuteCommand(prepare.getName(), prepare, connectContext.getStatementContext());
+        LogicalPlanAdapter adapter = new LogicalPlanAdapter(execute, connectContext.getStatementContext());
+        adapter.setOrigStmt(prepare.getOriginalStmt());
+        StmtExecutor executor = new StmtExecutor(connectContext, adapter, true) {
+            @Override
+            public void execute() throws Exception {
+                // ExecuteCommand has published the overwrite, but its run() has not started yet.
+                if (timeout) {
+                    cancel(Status.TIMEOUT, false);
+                }
+                super.execute();
+            }
+        };
+        connectContext.setExecutor(executor);
+        execute.run(connectContext, executor);
     }
 
     @Test

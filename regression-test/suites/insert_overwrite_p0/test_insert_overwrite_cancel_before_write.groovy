@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import com.mysql.cj.jdbc.ServerPreparedStatement
+
+import java.sql.PreparedStatement
+import java.sql.SQLException
+
 suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
     sql "DROP TABLE IF EXISTS test_iot_cancel_before_write"
     sql """
@@ -55,6 +60,36 @@ suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
         checkCancellation("beginTransaction", partition)
         checkCancellation("beginTransaction", partition, "SELECT 2 WHERE 1 = 0")
         checkCancellation("publishEmpty", partition, "SELECT 2 WHERE 1 = 0")
+    }
+
+    // Reuse the same server handle. A new SQL string would not exercise prepared statement retries.
+    String url = getServerPrepareJdbcUrl(context.config.jdbcUrl, context.dbName)
+    connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
+        ["PARTITION(p1)", "PARTITION(*)"].each { partition ->
+            String query = "INSERT OVERWRITE TABLE test_iot_cancel_before_write ${partition} SELECT ?"
+            try (PreparedStatement stmt = prepareStatement(query)) {
+                assertTrue(stmt instanceof ServerPreparedStatement)
+                long handle = stmt.getQuery().getServerStatementId()
+                String point = "InsertOverwriteTableCommand.cancelBefore.beginTransaction"
+                stmt.setInt(1, 2)
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs(point, [table_name: "test_iot_cancel_before_write"])
+                    def error = assertThrows(SQLException.class, { stmt.execute() })
+                    assertTrue(error.message.contains("insert overwrite is cancelled before beginTransaction,"))
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs(point)
+                }
+                assertEquals([[1], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+                assertTrue(sql("SHOW TEMPORARY PARTITIONS FROM test_iot_cancel_before_write").isEmpty())
+                [2, 1].each { value ->
+                    stmt.setInt(1, value)
+                    stmt.execute()
+                    assertEquals(handle, stmt.getQuery().getServerStatementId())
+                    assertEquals([[value], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+                    assertTrue(sql("SHOW TEMPORARY PARTITIONS FROM test_iot_cancel_before_write").isEmpty())
+                }
+            }
+        }
     }
 
     // A subsequent overwrite must still succeed.
