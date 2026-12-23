@@ -36,6 +36,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
@@ -45,6 +46,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Arrays;
@@ -112,11 +115,15 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
         }
     }
 
-    @Test
-    public void testPreparedOverwriteBindsNewSnapshotOnRetry() throws Exception {
-        // Keep the source in analysis, but eliminate the scan before execution so no BE is needed.
-        StmtExecutor executor = createExecutorForSql(
-                "INSERT OVERWRITE TABLE dst_prepared SELECT id FROM catalog.db.src WHERE 1 = 0");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPreparedOverwriteBindsSnapshotOnRetry(boolean historical) throws Exception {
+        // Only analysis sees the source, so no BE is needed. The group key is bound after the OLAP table.
+        String query = historical
+                ? "SELECT count(*) FROM dst_inner k WHERE 1 = 0 GROUP BY k.id % "
+                        + "((SELECT id FROM catalog.db.src FOR VERSION AS OF 1 ORDER BY id DESC LIMIT 1) + 1)"
+                : "SELECT id FROM catalog.db.src WHERE 1 = 0";
+        StmtExecutor executor = createExecutorForSql("INSERT OVERWRITE TABLE dst_prepared " + query);
         LogicalPlanAdapter parsed = (LogicalPlanAdapter) executor.getParsedStmt();
         PrepareCommand prepare = new PrepareCommand("43", parsed.getLogicalPlan(), Collections.emptyList(),
                 parsed.getOrigStmt());
@@ -128,12 +135,20 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
         List<Column> schema = Collections.singletonList(new Column("id", Type.INT));
         Mockito.when(source.getBaseSchema()).thenReturn(schema);
         Mockito.when(source.getFullSchema()).thenReturn(schema);
-        parsed.getStatementContext().getTables().put(Arrays.asList("catalog", "db", "src"), source);
         PaimonMvccSnapshot first = Mockito.mock(PaimonMvccSnapshot.class);
         PaimonMvccSnapshot latest = Mockito.mock(PaimonMvccSnapshot.class);
-        Mockito.when(source.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(first, latest);
+        if (historical) {
+            Mockito.when(source.loadSnapshot(Mockito.argThat(s -> s.isPresent() && "1".equals(s.get().getValue())),
+                    Mockito.eq(Optional.empty()))).thenReturn(first);
+            Mockito.when(source.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(latest);
+        } else {
+            Mockito.when(source.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(first, latest);
+        }
         MysqlCommand previous = connectContext.getCommand();
-        try {
+        try (MockedStatic<RelationUtil> relations =
+                Mockito.mockStatic(RelationUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            relations.when(() -> RelationUtil.getTable(Arrays.asList("catalog", "db", "src"), connectContext.getEnv()))
+                    .thenReturn(source);
             prepare.run(connectContext, executor);
             connectContext.setCommand(MysqlCommand.COM_STMT_EXECUTE);
             executePrepared(prepare, true);
@@ -143,9 +158,9 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
             executePrepared(prepare, false);
             Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType(),
                     connectContext.getState().getErrorMessage());
-            Assertions.assertSame(latest, parsed.getStatementContext().getSnapshot(source).get());
+            Assertions.assertSame(historical ? first : latest, parsed.getStatementContext().getSnapshot(source).get());
             // The outer overwrite and the inner INSERT must share the retry's snapshot.
-            Mockito.verify(source, Mockito.times(2)).loadSnapshot(Optional.empty(), Optional.empty());
+            Mockito.verify(source, Mockito.times(2)).loadSnapshot(Mockito.any(), Mockito.any());
         } finally {
             connectContext.removePrepareStmt(prepare.getName());
             connectContext.setCommand(previous);

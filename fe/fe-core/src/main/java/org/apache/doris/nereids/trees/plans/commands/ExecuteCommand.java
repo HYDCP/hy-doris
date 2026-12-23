@@ -79,8 +79,8 @@ public class ExecuteCommand extends Command {
             throw new AnalysisException("Unsupported sql cache for server prepared statement");
         }
         if (logicalPlan instanceof InsertOverwriteTableCommand) {
-            // The prepared handle reuses its StatementContext, but each EXECUTE must bind its own snapshots.
-            statementContext.clearSnapshotsForNewExecution();
+            // The prepared handle reuses its StatementContext across executions.
+            statementContext.clearQueryTablesAndSnapshots();
             // Isolate cancellation before setParsedStmt exposes this execution to StmtExecutor.cancel().
             logicalPlan = ((InsertOverwriteTableCommand) logicalPlan).copyForExecution();
         }
