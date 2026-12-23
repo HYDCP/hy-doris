@@ -761,6 +761,15 @@ public class StatementContext implements Closeable {
         this.plannerHooks.add(plannerHook);
     }
 
+    /** Reset between executions only. The overwrite and its inner INSERT must share the same snapshots. */
+    public void clearQueryTablesAndSnapshots() {
+        // loadSnapshots visits all cached query tables. A table discovered late in the previous execution
+        // must not inherit an earlier relation's snapshot specification before its own relation is bound.
+        tables.clear();
+        externalTablePreloadInfos.clear();
+        snapshots.clear();
+    }
+
     /**
      * Load snapshot information of mvcc
      */
