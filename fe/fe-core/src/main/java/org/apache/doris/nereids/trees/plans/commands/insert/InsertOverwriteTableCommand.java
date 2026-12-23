@@ -201,6 +201,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
         isRunning.set(true);
         long taskId = 0;
         boolean autoDetect = isAutoDetectOverwrite(logicalQuery);
+        boolean tempPartitionCreationStarted = false;
         try {
             if (autoDetect) {
                 checkCancelledBeforeWrite(ctx, targetTable, "registerTaskGroup");
@@ -219,6 +220,8 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
                 taskId = insertOverwriteManager
                         .registerTask(targetTable.getDatabase().getId(), targetTable.getId(), tempPartitionNames);
                 checkCancelledBeforeWrite(ctx, targetTable, "addTempPartitions");
+                // A later partition may fail after earlier ones have already been created.
+                tempPartitionCreationStarted = true;
                 InsertOverwriteUtil.addTempPartitions(targetTable, partitionNames, tempPartitionNames);
                 checkCancelledBeforeWrite(ctx, targetTable, "insertInto");
                 insertIntoPartitions(ctx, executor, tempPartitionNames, wholeTable);
@@ -242,8 +245,11 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             if (taskId != 0) {
                 if (autoDetect) {
                     insertOverwriteManager.taskGroupFail(taskId);
-                } else {
+                } else if (tempPartitionCreationStarted) {
                     insertOverwriteManager.taskFail(taskId);
+                } else {
+                    // A partition with a planned name may belong to another operation.
+                    insertOverwriteManager.removeTask(taskId);
                 }
             }
             throw e;

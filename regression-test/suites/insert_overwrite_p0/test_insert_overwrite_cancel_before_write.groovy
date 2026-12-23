@@ -56,4 +56,15 @@ suite("test_insert_overwrite_cancel_before_write", "nonConcurrent") {
     assertEquals([[2], [11]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
     sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write SELECT 3"
     assertEquals([[3]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
+
+    // Creating the second temporary partition fails after the first one has been created.
+    sql "ALTER TABLE test_iot_cancel_before_write ADD TEMPORARY PARTITION keep_p2 VALUES [(10), (20))"
+    sql "INSERT INTO test_iot_cancel_before_write TEMPORARY PARTITION(keep_p2) VALUES (12)"
+    test {
+        sql "INSERT OVERWRITE TABLE test_iot_cancel_before_write PARTITION(p1, p2) SELECT 4"
+        exception "is intersected with range"
+    }
+    assertEquals(1, sql("SHOW TEMPORARY PARTITIONS FROM test_iot_cancel_before_write").size())
+    assertEquals([[12]], sql("SELECT id FROM test_iot_cancel_before_write TEMPORARY PARTITION(keep_p2) ORDER BY id"))
+    assertEquals([[3]], sql("SELECT id FROM test_iot_cancel_before_write ORDER BY id"))
 }

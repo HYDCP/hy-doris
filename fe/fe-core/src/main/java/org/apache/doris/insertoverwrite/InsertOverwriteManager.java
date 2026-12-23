@@ -256,8 +256,11 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable {
         }
     }
 
-    // task and partitions has been removed. it's safe to remove task.
-    private void removeTask(long taskId) {
+    /**
+     * Unregister a task without dropping partitions. Only call this before creation starts
+     * or after all temporary partitions have been replaced or rolled back.
+     */
+    public void removeTask(long taskId) {
         if (tasks.containsKey(taskId)) {
             LOG.info("remove insert overwrite task: {}", tasks.get(taskId));
             tasks.remove(taskId);

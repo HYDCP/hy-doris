@@ -18,7 +18,13 @@
 package org.apache.doris.nereids.trees.plans.commands.insert;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
 import org.apache.doris.mysql.MysqlErrPacket;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.OriginStatement;
@@ -27,8 +33,11 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+
+import java.util.Collections;
 
 public class InsertOverwriteCancellationTest extends TestWithFeService {
     @Override
@@ -42,17 +51,50 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
     @ParameterizedTest
     @CsvSource({"'', registerTask", "PARTITION(p1), registerTask", "PARTITION(*), registerTaskGroup"})
     public void testTimeoutBeforeRegistration(String partition, String stage) throws Exception {
+        StmtExecutor executor = createExecutor(partition);
+        // A timeout during planning can cancel the command before it has a coordinator or task id.
+        executor.cancel(Status.TIMEOUT);
+        executor.execute();
+        assertCancelled(stage);
+    }
+
+    @Test
+    public void testCancelBeforeAddPreservesExistingTempPartition() throws Exception {
+        String name = InsertOverwriteUtil.generateTempPartitionNames(Collections.singletonList("p1")).get(0);
+        alterTableSync("ALTER TABLE dst ADD TEMPORARY PARTITION " + name + " VALUES LESS THAN (10)");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbNullable("overwrite_cancel")
+                .getTableNullable("dst");
+        Partition existing = table.getPartition(name, true);
+        Assertions.assertNotNull(existing);
+
+        String point = "InsertOverwriteTableCommand.cancelBefore.addTempPartitions";
+        boolean oldEnableDebugPoints = Config.enable_debug_points;
+        try {
+            Config.enable_debug_points = true;
+            DebugPointUtil.addDebugPointWithParams(point, Collections.singletonMap("table_name", "dst"));
+            createExecutor("PARTITION(p1)").execute();
+        } finally {
+            DebugPointUtil.removeDebugPoint(point);
+            Config.enable_debug_points = oldEnableDebugPoints;
+        }
+        assertCancelled("addTempPartitions");
+        Assertions.assertSame(existing, table.getPartition(name, true));
+        // A leaked registration would drop the same partition during leader failover.
+        Env.getCurrentEnv().getInsertOverwriteManager().allTaskFail();
+        Assertions.assertSame(existing, table.getPartition(name, true));
+    }
+
+    private StmtExecutor createExecutor(String partition) throws Exception {
         String sql = "INSERT OVERWRITE TABLE dst " + partition + " SELECT 1";
         StatementBase stmt = new NereidsParser().parseSQL(sql).get(0);
         stmt.setOrigStmt(new OriginStatement(sql, 0));
         StmtExecutor executor = new StmtExecutor(connectContext, stmt);
         connectContext.setExecutor(executor);
         connectContext.getState().reset();
+        return executor;
+    }
 
-        // A timeout during planning can cancel the command before it has a coordinator or task id.
-        executor.cancel(Status.TIMEOUT);
-        executor.execute();
-
+    private void assertCancelled(String stage) {
         QueryState state = connectContext.getState();
         Assertions.assertEquals(QueryState.MysqlStateType.ERR, state.getStateType());
         Assertions.assertTrue(state.getErrorMessage().contains("insert overwrite is cancelled before " + stage + ","),
