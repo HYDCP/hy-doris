@@ -27,6 +27,12 @@ import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
 
 import org.apache.logging.log4j.LogManager;
@@ -40,10 +46,12 @@ import java.util.Optional;
 public class PreloadExternalMetadata {
     private static final Logger LOG = LogManager.getLogger(PreloadExternalMetadata.class);
 
-    /**
-     * Execute external metadata preload after relation collection and before internal table locks.
-     */
     public ExternalMetadataPreloadResult executePreload(StatementContext statementContext) {
+        return executePreload(statementContext, null);
+    }
+
+    /** Execute external metadata preload after relation collection and before internal table locks. */
+    public ExternalMetadataPreloadResult executePreload(StatementContext statementContext, Plan plan) {
         long preloadStartTime = TimeUtils.getStartTimeMs();
         Optional<String> skipReason = getSkipReason(statementContext);
         if (skipReason.isPresent()) {
@@ -56,13 +64,21 @@ public class PreloadExternalMetadata {
         }
 
         return PlanningDiagnostics.phase(statementContext.getConnectContext(), Phase.PRELOAD_METADATA,
-                () -> preloadTables(statementContext, preloadStartTime));
+                () -> preloadTables(statementContext, plan, preloadStartTime));
     }
 
-    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, long preloadStartTime) {
+    private ExternalMetadataPreloadResult preloadTables(StatementContext statementContext, Plan plan,
+            long preloadStartTime) {
+        // SET_VAR is applied during analysis. Leave row count lookup to the normal path with the effective variables.
+        boolean fetchSync = statementContext.getConnectContext().getSessionVariable().fetchHiveRowCountSync;
+        boolean preloadRowCounts = !statementContext.hasAcquiredPlanLocks()
+                && !statementContext.shouldSkipRowCountPreload()
+                && !statementContext.isPrepareStage()
+                && !statementContext.hasSetVarHint()
+                && !willEliminateTopLevelLimit(plan, statementContext);
         int preloadedTableCount = 0;
         for (ExternalTablePreloadInfo preloadInfo : statementContext.getExternalTablePreloadInfos()) {
-            if (preloadExternalTable(statementContext, preloadInfo)) {
+            if (preloadExternalTable(statementContext, preloadInfo, preloadRowCounts, fetchSync)) {
                 preloadedTableCount++;
             }
         }
@@ -70,6 +86,16 @@ public class PreloadExternalMetadata {
                 statementContext.getExternalTablePreloadCandidateCount(),
                 preloadedTableCount,
                 TimeUtils.getElapsedTimeMs(preloadStartTime));
+    }
+
+    private static boolean willEliminateTopLevelLimit(Plan plan, StatementContext statementContext) {
+        // Only unwrap the outer query. An empty subquery or UNION input does not eliminate other scans.
+        while (plan instanceof UnboundResultSink || plan instanceof UnboundTableSink
+                || plan instanceof LogicalSelectHint || plan instanceof LogicalCTE) {
+            plan = plan.child(0);
+        }
+        return plan instanceof LogicalLimit && ((LogicalLimit<?>) plan).getLimit() == 0
+                && !statementContext.isLimitEliminationDisabled();
     }
 
     private Optional<String> getSkipReason(StatementContext statementContext) {
@@ -87,7 +113,8 @@ public class PreloadExternalMetadata {
         return Optional.empty();
     }
 
-    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo) {
+    private boolean preloadExternalTable(StatementContext statementContext, ExternalTablePreloadInfo preloadInfo,
+            boolean preloadRowCounts, boolean fetchSync) {
         ExternalTable table = preloadInfo.getTable();
         if (!table.supportsExternalMetadataPreload()) {
             if (LOG.isDebugEnabled()) {
@@ -104,29 +131,35 @@ public class PreloadExternalMetadata {
         // Skip schema and partition warmup for snapshot-aware tables when only non-latest relations are referenced.
         boolean preloadSchema = !supportsLatestSnapshot || latestOnlyRelation;
         boolean preloadPartition = preloadSchema && table.supportInternalPartitionPruned();
-        String validation = preloadLatestSnapshot ? preloadSnapshot(statementContext, table) : "not_latest";
+        boolean presetSnapshot = table instanceof PaimonExternalTable
+                && statementContext.getSnapshot(table).isPresent();
+        String validation = preloadLatestSnapshot
+                ? preloadSnapshot(statementContext, table, presetSnapshot) : "not_latest";
         if (preloadSchema) {
             table.getBaseSchema();
         }
         if (preloadPartition) {
             table.initSelectedPartitions(statementContext.getSnapshot(table));
         }
+        boolean preloadRowCount = preloadRowCounts && table instanceof PaimonExternalTable;
+        if (preloadRowCount) {
+            ((PaimonExternalTable) table).preloadRowCount(statementContext, fetchSync);
+        }
         if (LOG.isDebugEnabled()) {
             LOG.debug("{} preloaded external metadata for table {} "
                             + "[supportsLatestSnapshot={}, preloadLatestSnapshot={}, paimonValidation={}, "
-                            + "preloadSchema={}, preloadPartition={}, hasLatestRelation={}, "
-                            + "hasNonLatestRelation={}, elapsedMs={}]",
+                            + "preloadSchema={}, preloadPartition={}, preloadRowCount={}, presetSnapshot={}, "
+                            + "hasLatestRelation={}, hasNonLatestRelation={}, elapsedMs={}]",
                     getPreloadQueryIdentifier(statementContext), getExternalTableLogName(table), supportsLatestSnapshot,
-                    preloadLatestSnapshot, validation, preloadSchema, preloadPartition,
-                    preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
+                    preloadLatestSnapshot, validation, preloadSchema, preloadPartition, preloadRowCount,
+                    presetSnapshot, preloadInfo.hasLatestOnlyRelation(), preloadInfo.hasNonLatestRelation(),
                     TimeUtils.getElapsedTimeMs(preloadStartTime));
         }
-        return preloadLatestSnapshot || preloadSchema || preloadPartition;
+        return preloadLatestSnapshot || preloadSchema || preloadPartition || preloadRowCount;
     }
 
-    private String preloadSnapshot(StatementContext statementContext, ExternalTable table) {
+    private String preloadSnapshot(StatementContext statementContext, ExternalTable table, boolean preset) {
         // Keep pre-existing snapshots (including MTMV and multi-stage CTAS) unchanged.
-        boolean preset = table instanceof PaimonExternalTable && statementContext.getSnapshot(table).isPresent();
         statementContext.loadSnapshot(table, Optional.empty(), Optional.empty());
         if (!(table instanceof PaimonExternalTable)) {
             return "not_paimon";

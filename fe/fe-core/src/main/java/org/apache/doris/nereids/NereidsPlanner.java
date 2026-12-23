@@ -379,7 +379,11 @@ public class NereidsPlanner extends Planner {
         PlanningDiagnostics.runPhase(statementContext.getConnectContext(), Phase.COLLECT_TABLES,
                 () -> keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector().collect()));
         Supplier<ExternalMetadataPreloadResult> preload =
-                () -> new PreloadExternalMetadata().executePreload(statementContext);
+                () -> new PreloadExternalMetadata().executePreload(statementContext, cascadesContext.getRewritePlan());
+        if (!willOptimize(level)) {
+            Supplier<ExternalMetadataPreloadResult> inner = preload;
+            preload = () -> statementContext.withoutRowCountPreload(inner);
+        }
         ExternalMetadataPreloadResult preloadResult = shouldValidateForScan(level, hasFragmentCallback)
                 ? preload.get() : statementContext.withoutPaimonSnapshotValidation(preload);
         statementContext.setExternalMetadataPreloadResult(preloadResult);
@@ -576,6 +580,12 @@ public class NereidsPlanner extends Planner {
         } catch (UserException ue) {
             throw new NereidsException(ue.getMessage(), ue);
         }
+    }
+
+    private static boolean willOptimize(ExplainLevel level) {
+        return level != ExplainLevel.PARSED_PLAN
+                && level != ExplainLevel.ANALYZED_PLAN
+                && level != ExplainLevel.REWRITTEN_PLAN;
     }
 
     private boolean shouldValidateForScan(ExplainLevel level, boolean hasFragmentCallback) {

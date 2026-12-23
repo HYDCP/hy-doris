@@ -103,6 +103,9 @@ public class MTMVCache {
                 new OriginStatement(defSql, 0));
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
+            if (currentContext != null) {
+                mvSqlStatementContext.inheritPreloadedRowCounts(currentContext.getStatementContext());
+            }
         }
         if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
             mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
@@ -119,7 +122,12 @@ public class MTMVCache {
             // the out slot is wrong
             if (needCost) {
                 // Only in mv rewrite, we need plan with eliminated cost which is used for mv chosen
-                planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
+                if (needLock) {
+                    planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
+                } else {
+                    mvSqlStatementContext.withoutRowCountPreload(
+                            () -> planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN));
+                }
             } else {
                 // No need cost for performance
                 planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.REWRITTEN_PLAN);
@@ -152,8 +160,11 @@ public class MTMVCache {
                 currentContext.setThreadLocalInfo();
             }
         }
-        return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), needCost
-                ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null,
+        // Table-level estimates have no snapshot identity. Share the plan, but never extend the
+        // lifetime of an unversioned estimate (including a pending or failed load) through the MV.
+        Statistics statistics = needCost && !mvSqlStatementContext.usedPreloadedRowCount()
+                ? planner.getCascadesContext().getMemo().getRoot().getStatistics() : null;
+        return new MTMVCache(mvPlan, originPlan, planner.getAnalyzedPlan(), statistics,
                 structInfoOptional.orElse(null));
     }
 }

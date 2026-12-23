@@ -258,8 +258,9 @@ public class TableQueryPlanAction extends RestBaseController {
 
             // The caller already holds the OLAP read lock. Expression subqueries can reference Paimon
             // before the rewritten plan is checked, but this endpoint only returns an OLAP scan.
-            NereidsPlanner planner = context.getStatementContext().withoutPaimonSnapshotValidation(
-                    () -> planSingleTableQuery(context, query, sql));
+            NereidsPlanner planner = context.getStatementContext().withoutRowCountPreload(
+                    () -> context.getStatementContext().withoutPaimonSnapshotValidation(
+                            () -> planSingleTableQuery(context, query, sql)));
 
             // acquire ScanNode to obtain pruned tablet
             // in this way, just retrieve only one scannode

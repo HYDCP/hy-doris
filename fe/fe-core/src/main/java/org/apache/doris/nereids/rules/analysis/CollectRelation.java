@@ -120,6 +120,8 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (ctx.root instanceof LogicalSelectHint) {
             for (SelectHint hint : ((LogicalSelectHint<?>) ctx.root).getHints().values()) {
                 if (hint instanceof SelectHintSetVar) {
+                    // Plans can be parsed separately from the statement that runs the collector.
+                    ctx.statementContext.markSetVarHint();
                     ((SelectHintSetVar) hint).getParameters().forEach(ctx.statementContext::collectPreloadHint);
                 }
             }

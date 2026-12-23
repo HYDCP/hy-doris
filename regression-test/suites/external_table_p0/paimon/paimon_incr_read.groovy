@@ -38,6 +38,50 @@ suite("test_paimon_incr_read", "p0,external,doris,external_docker,external_docke
                         's3.path.style.access' = 'true'
                 );
             """
+        // run04.sql commits IDs 1, 2 and 3 separately. Keep all three keys so a wrong scan is visible after the join.
+        connect {
+            sql "use internal.`${context.dbName}`"
+            sql "drop table if exists paimon_preload_keys"
+            sql """create table paimon_preload_keys (id int) distributed by hash(id) buckets 1
+                   properties ("replication_num" = "1")"""
+            sql "insert into paimon_preload_keys values (1), (2), (3)"
+
+            def paimon = { String scan ->
+                "(select id from ${catalog_name}.test_paimon_incr_read_db.paimon_incr ${scan}) p"
+            }
+            def scans = [
+                ["", [[1, 1], [2, 2], [3, 3]]],
+                ["@incr('startSnapshotId'=1, 'endSnapshotId'=2)", [[2, 2]]],
+                ["@incr('startSnapshotId'=2, 'endSnapshotId'=3)", [[3, 3]]]
+            ]
+            def flags = [false, true]
+            [flags, flags, flags].combinations().each { preload, validate, sync ->
+                sql """set enable_preload_external_metadata=${preload},
+                           enable_paimon_snapshot_preload=${validate}, fetch_hive_row_count_sync=${sync}"""
+                def checkJoin = { String sources, List expected ->
+                    String query = "select k.id, p.id from ${sources} on k.id = p.id order by k.id, p.id"
+                    String message = "preload=${preload}, validate=${validate}, sync=${sync}, query=${query}"
+                    assertEquals(expected, sql(query), message)
+                }
+                scans.each { scan, expected ->
+                    checkJoin("${paimon(scan)} join paimon_preload_keys k", expected)
+                    checkJoin("paimon_preload_keys k join ${paimon(scan)}", expected)
+                }
+                // #207 tracks OLAP-first binding pinning the latest snapshot before AS OF is bound.
+                checkJoin("${paimon('FOR VERSION AS OF 1')} join paimon_preload_keys k", [[1, 1]])
+            }
+
+            // Only a top-level LIMIT 0 eliminates the entire source of the overwrite.
+            sql "set enable_preload_external_metadata = true, fetch_hive_row_count_sync = true"
+            String source = "${catalog_name}.test_paimon_incr_read_db.paimon_incr"
+            sql "insert overwrite table paimon_preload_keys select id from ${source} limit 0"
+            assertTrue(sql("select id from paimon_preload_keys").isEmpty())
+            sql """insert overwrite table paimon_preload_keys
+                   select id from (select id from ${source} limit 0) empty_branch
+                   union all select id from ${source}"""
+            assertEquals([[1], [2], [3]], sql("select id from paimon_preload_keys order by id"))
+        }
+
         sql """switch `${catalog_name}`"""
         sql """use test_paimon_incr_read_db"""
 

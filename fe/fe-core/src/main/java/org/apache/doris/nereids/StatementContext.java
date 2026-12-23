@@ -39,6 +39,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.analysis.ColumnAliasGenerator;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -86,7 +87,9 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.Stack;
@@ -169,6 +172,8 @@ public class StatementContext implements Closeable {
     private final List<Hint> hints = new ArrayList<>();
     private boolean hintForcePreAggOn = false;
     private boolean hasDistributePlannerHint;
+    // Statement-wide: a second planning pass may reuse the parsed plan after releasing planner resources.
+    private boolean hasSetVarHint;
     private boolean paimonSnapshotPreloadDisabledByHint;
 
     // the columns in Plan.getExpressions(), such as columns in join condition or filter condition, group by expression
@@ -233,6 +238,10 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
+    // Absent: normal lookup. Empty: async, peek only. A pinned -1 also covers synchronous failures.
+    private final Map<PreloadedRowCountKey, OptionalLong> preloadedRowCounts = new HashMap<>();
+    // MTMVCache.from reads this after planWithLock has released the per-table state.
+    private boolean usedPreloadedRowCount;
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
     // if greater than 0 means the duration has used
@@ -247,6 +256,7 @@ public class StatementContext implements Closeable {
 
     private boolean prepareStage = false;
     private boolean skipPaimonSnapshotValidation = false;
+    private boolean skipRowCountPreload = false;
 
     public StatementContext() {
         this(ConnectContext.get(), null, 0);
@@ -284,6 +294,14 @@ public class StatementContext implements Closeable {
         this.needLockTables = needLockTables;
     }
 
+    public void markSetVarHint() {
+        hasSetVarHint = true;
+    }
+
+    public boolean hasSetVarHint() {
+        return hasSetVarHint;
+    }
+
     /** Observe SET_VAR before preload. Analysis still applies the hints and reports invalid values. */
     public void collectPreloadHint(String key, Optional<String> value) {
         VariableMgr.VarContext variable = VariableMgr.getVarContext(key);
@@ -298,6 +316,10 @@ public class StatementContext implements Closeable {
             // A disabling hint in any query block is enough to leave validation to the native scan.
             paimonSnapshotPreloadDisabledByHint |= VariableMgr.isFalseValue(value.get());
         }
+    }
+
+    public boolean isLimitEliminationDisabled() {
+        return getOrCacheDisableRules(connectContext.getSessionVariable()).get(RuleType.ELIMINATE_LIMIT.type());
     }
 
     public boolean isPaimonSnapshotPreloadDisabledByHint() {
@@ -705,6 +727,9 @@ public class StatementContext implements Closeable {
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        preloadedRowCounts.clear();
+        paimonSnapshotPreloadDisabledByHint = false;
+        hasDistributePlannerHint = false;
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
@@ -950,6 +975,58 @@ public class StatementContext implements Closeable {
         return prepareStage;
     }
 
+    public void putPreloadedRowCount(ExternalTable table, OptionalLong count) {
+        preloadedRowCounts.put(preloadedRowCountKey(table), count);
+    }
+
+    public boolean hasPreloadedRowCount(ExternalTable table) {
+        return preloadedRowCounts.containsKey(preloadedRowCountKey(table));
+    }
+
+    /** Return a pinned result, or peek without waiting if the load was asynchronous. */
+    public OptionalLong resolvePreloadedRowCount(ExternalTable table) {
+        if (preloadedRowCounts.isEmpty() || table.getCatalog() == null) {
+            return OptionalLong.empty();
+        }
+        OptionalLong count = preloadedRowCounts.get(preloadedRowCountKey(table));
+        if (count == null) {
+            return OptionalLong.empty();
+        }
+        usedPreloadedRowCount = true;
+        return count.isPresent() ? count : OptionalLong.of(table.peekCachedRowCount());
+    }
+
+    public boolean usedPreloadedRowCount() {
+        return usedPreloadedRowCount;
+    }
+
+    /** MTMV children already run under the outer plan locks. Never restart a parent load. */
+    public void inheritPreloadedRowCounts(StatementContext parent) {
+        if (parent != null) {
+            preloadedRowCounts.putAll(parent.preloadedRowCounts);
+        }
+    }
+
+    private static PreloadedRowCountKey preloadedRowCountKey(ExternalTable table) {
+        long resolvedDbId = table.getDatabase() != null ? table.getDatabase().getId() : table.getDbId();
+        return new PreloadedRowCountKey(table.getCatalog().getId(), resolvedDbId, table.getId());
+    }
+
+    public boolean shouldSkipRowCountPreload() {
+        return skipRowCountPreload;
+    }
+
+    /** Skip pre-lock row count loading for planning steps that will not optimize or already hold locks. */
+    public <T> T withoutRowCountPreload(Supplier<T> action) {
+        boolean previous = skipRowCountPreload;
+        skipRowCountPreload = true;
+        try {
+            return action.get();
+        } finally {
+            skipRowCountPreload = previous;
+        }
+    }
+
     public boolean shouldSkipPaimonSnapshotValidation() {
         return skipPaimonSnapshotValidation;
     }
@@ -962,6 +1039,35 @@ public class StatementContext implements Closeable {
             return action.get();
         } finally {
             skipPaimonSnapshotValidation = previous;
+        }
+    }
+
+    private static final class PreloadedRowCountKey {
+        private final long catalogId;
+        private final long dbId;
+        private final long tableId;
+
+        private PreloadedRowCountKey(long catalogId, long dbId, long tableId) {
+            this.catalogId = catalogId;
+            this.dbId = dbId;
+            this.tableId = tableId;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof PreloadedRowCountKey)) {
+                return false;
+            }
+            PreloadedRowCountKey other = (PreloadedRowCountKey) obj;
+            return catalogId == other.catalogId && dbId == other.dbId && tableId == other.tableId;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(catalogId, dbId, tableId);
         }
     }
 }
