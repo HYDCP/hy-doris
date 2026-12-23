@@ -761,6 +761,11 @@ public class StatementContext implements Closeable {
         this.plannerHooks.add(plannerHook);
     }
 
+    /** Reset only between executions. The overwrite and its inner INSERT must share the same snapshots. */
+    public void clearSnapshotsForNewExecution() {
+        snapshots.clear();
+    }
+
     /**
      * Load snapshot information of mvcc
      */

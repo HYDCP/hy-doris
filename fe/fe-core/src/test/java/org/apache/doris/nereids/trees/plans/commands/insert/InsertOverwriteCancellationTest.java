@@ -18,12 +18,17 @@
 package org.apache.doris.nereids.trees.plans.commands.insert;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlErrPacket;
@@ -40,8 +45,12 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 
 public class InsertOverwriteCancellationTest extends TestWithFeService {
     @Override
@@ -97,6 +106,46 @@ public class InsertOverwriteCancellationTest extends TestWithFeService {
                 }
                 Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
             }
+        } finally {
+            connectContext.removePrepareStmt(prepare.getName());
+            connectContext.setCommand(previous);
+        }
+    }
+
+    @Test
+    public void testPreparedOverwriteBindsNewSnapshotOnRetry() throws Exception {
+        // Keep the source in analysis, but eliminate the scan before execution so no BE is needed.
+        StmtExecutor executor = createExecutorForSql(
+                "INSERT OVERWRITE TABLE dst_prepared SELECT id FROM catalog.db.src WHERE 1 = 0");
+        LogicalPlanAdapter parsed = (LogicalPlanAdapter) executor.getParsedStmt();
+        PrepareCommand prepare = new PrepareCommand("43", parsed.getLogicalPlan(), Collections.emptyList(),
+                parsed.getOrigStmt());
+        PaimonExternalTable source = Mockito.mock(PaimonExternalTable.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(source.getName()).thenReturn("src");
+        Mockito.when(source.getType()).thenReturn(TableType.PAIMON_EXTERNAL_TABLE);
+        Mockito.when(source.getDatabase().getFullName()).thenReturn("db");
+        Mockito.when(source.getDatabase().getCatalog().getName()).thenReturn("catalog");
+        List<Column> schema = Collections.singletonList(new Column("id", Type.INT));
+        Mockito.when(source.getBaseSchema()).thenReturn(schema);
+        Mockito.when(source.getFullSchema()).thenReturn(schema);
+        parsed.getStatementContext().getTables().put(Arrays.asList("catalog", "db", "src"), source);
+        PaimonMvccSnapshot first = Mockito.mock(PaimonMvccSnapshot.class);
+        PaimonMvccSnapshot latest = Mockito.mock(PaimonMvccSnapshot.class);
+        Mockito.when(source.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(first, latest);
+        MysqlCommand previous = connectContext.getCommand();
+        try {
+            prepare.run(connectContext, executor);
+            connectContext.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+            executePrepared(prepare, true);
+            assertCancelled("registerTask");
+            Assertions.assertSame(first, parsed.getStatementContext().getSnapshot(source).get());
+
+            executePrepared(prepare, false);
+            Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType(),
+                    connectContext.getState().getErrorMessage());
+            Assertions.assertSame(latest, parsed.getStatementContext().getSnapshot(source).get());
+            // The outer overwrite and the inner INSERT must share the retry's snapshot.
+            Mockito.verify(source, Mockito.times(2)).loadSnapshot(Optional.empty(), Optional.empty());
         } finally {
             connectContext.removePrepareStmt(prepare.getName());
             connectContext.setCommand(previous);
