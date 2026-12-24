@@ -57,7 +57,9 @@ import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StructElement;
@@ -106,6 +108,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -257,6 +260,9 @@ public class BindExpression implements AnalysisRuleFactory {
                 throw new AnalysisException(boundGenerator.toSql() + " is not a TableGeneratingFunction");
             }
             Function generator = (Function) boundGenerator;
+            if (generator instanceof Unnest) {
+                generator = lowerUnnest((Unnest) generator, cascadesContext);
+            }
             boundGenerators.add(generator);
 
             Slot boundSlot = new SlotReference(slot.getNameParts().get(1), generator.getDataType(),
@@ -666,8 +672,10 @@ public class BindExpression implements AnalysisRuleFactory {
         Builder<NamedExpression> boundProjectionsBuilder
                 = ImmutableList.builderWithExpectedSize(project.getProjects().size());
         StatementContext statementContext = ctx.statementContext;
+        boolean hasUnnest = false;
         for (Expression expression : project.getProjects()) {
             Expression expr = analyzer.analyze(expression);
+            hasUnnest = hasUnnest || expr.anyMatch(Unnest.class::isInstance);
             if (!(expr instanceof BoundStar)) {
                 boundProjectionsBuilder.add((NamedExpression) expr);
             } else {
@@ -687,7 +695,33 @@ public class BindExpression implements AnalysisRuleFactory {
             }
         }
         List<NamedExpression> projects = adjustProjectionAggNullable(boundProjectionsBuilder.build());
-        return project.withProjects(projects);
+        if (!hasUnnest) {
+            return project.withProjects(projects);
+        }
+        // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
+        List<Unnest> unnests = ExpressionUtils.collectToList(projects, Unnest.class::isInstance);
+        if (unnests.size() != 1) {
+            throw new AnalysisException("Only one UNNEST is supported per SELECT list");
+        }
+        Unnest unnest = unnests.get(0);
+        Explode explode = lowerUnnest(unnest, cascadesContext);
+        Slot output = new SlotReference(statementContext.generateColumnName(),
+                explode.getDataType(), explode.nullable());
+        LogicalGenerate<Plan> generate = new LogicalGenerate<>(ImmutableList.of(explode),
+                ImmutableList.of(output), project.child());
+        return project.withProjectsAndChild(
+                ExpressionUtils.replaceNamedExpressions(projects, ImmutableMap.of(unnest, output)), generate);
+    }
+
+    private Explode lowerUnnest(Unnest unnest, CascadesContext cascadesContext) {
+        if (unnest.child().containsType(TableGeneratingFunction.class)) {
+            throw new AnalysisException("Nested table generating functions are not supported in UNNEST");
+        }
+        if (cascadesContext.getOuterScope().isPresent() && !Sets.intersection(
+                cascadesContext.getOuterScope().get().getCorrelatedSlots(), unnest.getInputSlots()).isEmpty()) {
+            throw new AnalysisException("UNNEST cannot reference an outer query column");
+        }
+        return new Explode(new Expression[] {unnest.child()});
     }
 
     private List<NamedExpression> adjustProjectionAggNullable(List<NamedExpression> expressions) {

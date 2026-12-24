@@ -1,0 +1,107 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_unnest_array") {
+    order_qt_select "SELECT UNNEST([1, 2, 2])"
+    order_qt_from "SELECT u.code FROM UNNEST(['001', '002']) AS u(code)"
+    order_qt_star "SELECT * FROM UNNEST([1, NULL, 2])"
+    order_qt_nested_array "SELECT u.* FROM UNNEST([[1, 2], [3]]) AS u"
+    order_qt_empty "SELECT UNNEST([])"
+    order_qt_null_array "SELECT UNNEST(CAST(NULL AS ARRAY<INT>))"
+    order_qt_null_item "SELECT UNNEST([NULL, 2, NULL])"
+    order_qt_alias "SELECT UNNEST(STRING_TO_ARRAY('001, 002, 002', ', '))"
+    order_qt_alias_empty "SELECT UNNEST(STRING_TO_ARRAY('', ', '))"
+    order_qt_distinct "SELECT DISTINCT UNNEST([1, 2, 2]) AS code ORDER BY code"
+    order_qt_expression "SELECT UNNEST([1, 2, 2]) + 1 AS code ORDER BY code"
+    order_qt_identifier "SELECT unnest FROM (SELECT 7 AS unnest) t"
+    order_qt_in """
+        SELECT id FROM (
+            SELECT 1 AS id, '001' AS org_code
+            UNION ALL SELECT 2, '002'
+            UNION ALL SELECT 3, '003'
+        ) AS src
+        WHERE org_code IN (SELECT UNNEST(SPLIT_BY_STRING('001, 002, 002', ', ')))
+        ORDER BY id
+    """
+
+    sql "DROP TABLE IF EXISTS test_unnest_orgs"
+    sql """
+        CREATE TABLE test_unnest_orgs (
+            id INT, dept_code_lv1 STRING, region_num STRING, branch_num STRING,
+            region_branch_num STRING, belong_org_num STRING, oper_no STRING, codes ARRAY<STRING>
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO test_unnest_orgs VALUES
+            (1, '001', NULL, NULL, NULL, NULL, NULL, ['001', '002', '002']),
+            (2, NULL, '002', NULL, NULL, NULL, NULL, []),
+            (3, NULL, NULL, '001', NULL, NULL, NULL, NULL),
+            (4, NULL, NULL, NULL, '002', NULL, NULL, [NULL, '003']),
+            (5, NULL, NULL, NULL, NULL, '001', NULL, [NULL]),
+            (6, NULL, NULL, NULL, NULL, NULL, '002', ['002']),
+            (7, '002', '001', '002', '001', '002', '001', []),
+            (8, '1', '2', '01', '02', '003', '004', []),
+            (9, NULL, NULL, NULL, NULL, NULL, NULL, [])
+    """
+    // Each field alone can match. Overlapping matches and duplicate parameters must not duplicate row 7.
+    def orgList = """(SELECT UNNEST(STRING_TO_ARRAY(
+            REPLACE(REPLACE('[001, 002, 002]', '[', ''), ']', ''), ', ')))"""
+    order_qt_six_in """
+        SELECT id FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN ${orgList} OR region_num IN ${orgList}
+           OR branch_num IN ${orgList} OR region_branch_num IN ${orgList}
+           OR belong_org_num IN ${orgList} OR oper_no IN ${orgList}
+        ORDER BY id
+    """
+    order_qt_null_in """
+        SELECT id FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN (SELECT UNNEST(['001', NULL]))
+           OR region_num IN (SELECT UNNEST(['002', NULL]))
+        ORDER BY id
+    """
+    order_qt_empty_in """
+        SELECT COUNT(*) FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN (SELECT UNNEST(CAST(NULL AS ARRAY<STRING>)))
+           OR region_num IN (SELECT UNNEST([]))
+    """
+    order_qt_select_column "SELECT id, UNNEST(codes) AS code FROM test_unnest_orgs ORDER BY id, code"
+    order_qt_from_column """
+        SELECT id, u.code FROM test_unnest_orgs t, UNNEST(t.codes) AS u(code) ORDER BY id, u.code
+    """
+    order_qt_cross """
+        SELECT id, u.code FROM test_unnest_orgs t CROSS JOIN UNNEST(t.codes) u(code) ORDER BY id, u.code
+    """
+    order_qt_explode """
+        SELECT id, u.code FROM test_unnest_orgs t LATERAL VIEW EXPLODE(t.codes) u AS code ORDER BY id, u.code
+    """
+    order_qt_split_column """
+        SELECT id, UNNEST(STRING_TO_ARRAY(dept_code_lv1, ', ')) AS code FROM test_unnest_orgs ORDER BY id, code
+    """
+    test {
+        sql "SELECT UNNEST(42)"
+        exception "UNNEST requires an ARRAY"
+    }
+    test {
+        sql "SELECT UNNEST([1]), UNNEST([2])"
+        exception "Only one UNNEST"
+    }
+    test {
+        sql "SELECT * FROM UNNEST([1]) AS u(code, extra)"
+        exception "exactly one column alias"
+    }
+}

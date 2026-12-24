@@ -1,0 +1,134 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.nereids.rules.analysis;
+
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SplitByString;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
+import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.utframe.TestWithFeService;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+class UnnestTest extends TestWithFeService {
+    @Override
+    protected void runBeforeAll() throws Exception {
+        createDatabase("unnest_db");
+        connectContext.setDatabase("unnest_db");
+        createTable("create table orgs (id int, codes array<string>, dept_code_lv1 string, region_num string,"
+                + " branch_num string, region_branch_num string, belong_org_num string, oper_no string)"
+                + " duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num'='1')");
+    }
+
+    private Plan analyze(String sql) {
+        return PlanChecker.from(connectContext).analyze(sql).getPlan();
+    }
+
+    private LogicalGenerate<?> singleGenerate(Plan plan) {
+        List<LogicalGenerate<?>> generators = plan.collectToList(LogicalGenerate.class::isInstance);
+        Assertions.assertEquals(1, generators.size());
+        LogicalGenerate<?> generate = generators.get(0);
+        Assertions.assertTrue(generate.getGenerators().get(0) instanceof Explode);
+        return generate;
+    }
+
+    @Test
+    void testProjectionAndFrom() {
+        for (String sql : new String[] {"select unnest([1,2,2]) as code",
+                "select * from unnest(['001','002']) as u(code)",
+                "select u.code from unnest(['001','002']) u(code)"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertEquals(1, plan.getOutput().size());
+            Assertions.assertEquals("code", plan.getOutput().get(0).getName());
+            Assertions.assertTrue(singleGenerate(plan).child() instanceof LogicalOneRowRelation);
+        }
+        Assertions.assertEquals("unnest", analyze("select * from unnest([1])").getOutput().get(0).getName());
+        Assertions.assertEquals("u", analyze("select u.u from unnest([1]) as u").getOutput().get(0).getName());
+    }
+
+    @Test
+    void testStringToArrayAlias() {
+        Plan plan = analyze("select unnest(string_to_array(dept_code_lv1, ', ')) as code from orgs");
+        LogicalGenerate<?> generate = singleGenerate(plan);
+        Assertions.assertTrue(generate.getGenerators().get(0).child(0) instanceof SplitByString);
+        Assertions.assertTrue(plan.getOutput().get(0).nullable());
+        Assertions.assertThrows(AnalysisException.class, () -> analyze("select string_to_array('a,b', ',', 'b')"));
+    }
+
+    @Test
+    void testIndependentInSubqueries() {
+        String predicate = Stream.of("dept_code_lv1", "region_num", "branch_num", "region_branch_num",
+                        "belong_org_num", "oper_no")
+                .map(col -> col + " in (select unnest(string_to_array("
+                        + "replace(replace('[001, 002, 002]', '[', ''), ']', ''), ', ')))")
+                .collect(Collectors.joining(" or "));
+        Plan plan = analyze("select id from orgs where " + predicate);
+        Assertions.assertEquals(1, plan.collectToList(LogicalOlapScan.class::isInstance).size());
+        List<LogicalGenerate<?>> generators = plan.collectToList(LogicalGenerate.class::isInstance);
+        Assertions.assertEquals(6, generators.size());
+        for (LogicalGenerate<?> generate : generators) {
+            Assertions.assertTrue(generate.child() instanceof LogicalOneRowRelation);
+            Assertions.assertTrue(generate.getInputSlots().isEmpty());
+            Assertions.assertTrue(generate.getGenerators().get(0) instanceof Explode);
+        }
+    }
+
+    @Test
+    void testRowDependent() {
+        for (String sql : new String[] {"select id, unnest(codes) as code from orgs",
+                "select id, u.code from orgs, unnest(orgs.codes) as u(code)",
+                "select id, u.code from orgs cross join unnest(orgs.codes) u(code)",
+                "select id, u.code from orgs lateral view explode(codes) u as code"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertEquals(2, plan.getOutput().size());
+            LogicalGenerate<?> generate = singleGenerate(plan);
+            Assertions.assertEquals("codes", generate.getInputSlots().iterator().next().getName());
+        }
+    }
+
+    @Test
+    void testStarDoesNotExposeInternalSlot() {
+        Plan plan = analyze("select *, unnest(codes) as code from orgs");
+        Assertions.assertEquals(analyze("select * from orgs").getOutput().size() + 1, plan.getOutput().size());
+        Assertions.assertEquals("code", plan.getOutput().get(plan.getOutput().size() - 1).getName());
+    }
+
+    @Test
+    void testInvalidPlacementAndArguments() {
+        for (String sql : new String[] {"select unnest(1)", "select unnest([1]), unnest([2])",
+                "select unnest(unnest([[1]]))", "select * from unnest([1]) u(a,b)",
+                "select unnest([1], [2])", "select * from unnest([1],[2]) u(a,b)",
+                "select unnest(map(1,2))", "select unnest(to_bitmap(1))",
+                "select * from unnest([1]) with ordinality",
+                "select * from orgs lateral view explode(unnest([[1]])) u as x",
+                "select id from orgs where unnest(codes) = '001'",
+                "select id from orgs where dept_code_lv1 in (select unnest(orgs.codes))",
+                "select explode([1])"}) {
+            Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+        }
+    }
+}

@@ -1605,6 +1605,33 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     @Override
+    public LogicalPlan visitUnnestFunction(DorisParser.UnnestFunctionContext ctx) {
+        // A standalone UNNEST has one input row, independent of any enclosing query.
+        LogicalPlan input = new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                ImmutableList.of(new Alias(Literal.of(0))));
+        LogicalGenerate<LogicalPlan> generate = withUnnest(input, ctx);
+        // Keep the dummy input column out of SELECT *.
+        return new LogicalProject<>(ImmutableList.of(generate.getGeneratorOutput().get(0)), generate);
+    }
+
+    private LogicalGenerate<LogicalPlan> withUnnest(LogicalPlan input, DorisParser.UnnestFunctionContext ctx) {
+        TableAliasContext alias = ctx.tableAlias();
+        String tableName = alias.strictIdentifier() == null ? "unnest" : alias.strictIdentifier().getText();
+        String columnName = tableName;
+        if (alias.identifierList() != null) {
+            List<String> names = visitIdentifierList(alias.identifierList());
+            if (names.size() != 1) {
+                throw new ParseException("UNNEST of one ARRAY requires exactly one column alias", alias);
+            }
+            columnName = names.get(0);
+        }
+        UnboundFunction function = new UnboundFunction("unnest", ImmutableList.of(getExpression(ctx.expression())));
+        return new LogicalGenerate<>(ImmutableList.of(function),
+                ImmutableList.of(new UnboundSlot(tableName, columnName)),
+                ImmutableList.of(ImmutableList.of()), input);
+    }
+
+    @Override
     public LogicalPlan visitTableValuedFunction(TableValuedFunctionContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.tvfName.getText();
@@ -3075,6 +3102,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             } else {
                 joinType = JoinType.CROSS_JOIN;
             }
+            if (joinType.isInnerOrCrossJoin() && join.joinCriteria() == null && join.distributeType() == null
+                    && join.relationPrimary() instanceof DorisParser.UnnestFunctionContext) {
+                last = withUnnest(last, (DorisParser.UnnestFunctionContext) join.relationPrimary());
+                continue;
+            }
             DistributeType distributeType = Optional.ofNullable(join.distributeType()).map(hintCtx -> {
                 String hint = typedVisit(join.distributeType());
                 if (DistributeType.JoinDistributeType.SHUFFLE.toString().equalsIgnoreCase(hint)) {
@@ -3280,6 +3312,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         LogicalPlan left = inputPlan;
         for (RelationContext relation : relations) {
             // build left deep join tree
+            if (left != null && relation.relationPrimary() instanceof DorisParser.UnnestFunctionContext) {
+                // FROM t, UNNEST(t.arr) binds the argument against t before any following joins.
+                left = withJoinRelations(withUnnest(left,
+                        (DorisParser.UnnestFunctionContext) relation.relationPrimary()), relation);
+                continue;
+            }
             LogicalPlan right = withJoinRelations(visitRelation(relation), relation);
             left = (left == null) ? right :
                     new LogicalJoin<>(
