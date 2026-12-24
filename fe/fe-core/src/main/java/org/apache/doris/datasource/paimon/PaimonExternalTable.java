@@ -158,8 +158,10 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             }
         } else {
             // Otherwise, use the latest snapshot and the latest schema.
-            return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
+            PaimonSnapshotCacheValue value = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                     .getPaimonSnapshot(this);
+            recordSchemaLoad(value.getSchemaLoadedAtMillis());
+            return value;
         }
     }
 
@@ -349,7 +351,10 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     static PaimonSchemaCacheValue loadSchema(Table table, long id) {
-        TableSchema tableSchema = ((DataTable) table).schemaManager().schema(id);
+        return loadSchema(((DataTable) table).schemaManager().schema(id));
+    }
+
+    static PaimonSchemaCacheValue loadSchema(TableSchema tableSchema) {
         List<DataField> columns = tableSchema.fields();
         List<Column> dorisColumns = Lists.newArrayListWithCapacity(columns.size());
         Set<String> partitionColumnNames = Sets.newHashSet(tableSchema.partitionKeys());
@@ -377,11 +382,23 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     public PaimonSchemaCacheValue getSchemaForSnapshot(PaimonSnapshot pinned, long id) {
-        if (pinned != null && pinned.getOwner() != null) {
-            return pinned.getOwner().schema(id);
+        boolean captured = pinned != null && pinned.getOwner() != null;
+        PaimonSchemaCacheValue value = captured ? pinned.schema(id)
+                : Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
+                        .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
+        if (captured || usesCatalogCacheTtl()) {
+            recordSchemaLoad(value.getLoadedAtMillis());
         }
-        return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
-                .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
+        return value;
+    }
+
+    // A cache hit, including a delayed reader of an older snapshot, is not a new schema load.
+    private void recordSchemaLoad(long loadedAtMillis) {
+        if (loadedAtMillis > schemaUpdateTime) {
+            synchronized (this) {
+                schemaUpdateTime = Math.max(schemaUpdateTime, loadedAtMillis);
+            }
+        }
     }
 
     private PaimonSnapshotCacheValue getOrFetchSnapshotCacheValue(Optional<MvccSnapshot> snapshot) {

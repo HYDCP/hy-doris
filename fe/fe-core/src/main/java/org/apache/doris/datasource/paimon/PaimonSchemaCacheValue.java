@@ -26,6 +26,7 @@ import java.util.List;
 
 public class PaimonSchemaCacheValue extends SchemaCacheValue {
 
+    private final long loadedAtMillis = System.currentTimeMillis();
     private List<Column> partitionColumns;
 
     private TableSchema tableSchema;
@@ -35,6 +36,10 @@ public class PaimonSchemaCacheValue extends SchemaCacheValue {
         super(schema);
         this.partitionColumns = partitionColumns;
         this.tableSchema = tableSchema;
+    }
+
+    long getLoadedAtMillis() {
+        return loadedAtMillis;
     }
 
     public List<Column> getPartitionColumns() {

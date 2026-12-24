@@ -21,10 +21,20 @@ public class PaimonSnapshotCacheValue {
 
     private final PaimonPartitionInfo partitionInfo;
     private final PaimonSnapshot snapshot;
+    private final long schemaLoadedAtMillis;
 
     public PaimonSnapshotCacheValue(PaimonPartitionInfo partitionInfo, PaimonSnapshot snapshot) {
+        this(partitionInfo, snapshot, 0);
+    }
+
+    PaimonSnapshotCacheValue(PaimonPartitionInfo partitionInfo, PaimonSnapshot snapshot, long schemaLoadedAtMillis) {
         this.partitionInfo = partitionInfo;
         this.snapshot = snapshot;
+        this.schemaLoadedAtMillis = schemaLoadedAtMillis;
+    }
+
+    long getSchemaLoadedAtMillis() {
+        return schemaLoadedAtMillis;
     }
 
     public PaimonPartitionInfo getPartitionInfo() {

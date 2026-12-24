@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.Table;
 
 public class PaimonSnapshot {
@@ -24,17 +25,29 @@ public class PaimonSnapshot {
     private final long snapshotId;
     private final long schemaId;
     private final Table table;
+    private final TableSchema capturedSchema;
     private final PaimonCatalogCache.TableEntry owner;
 
     public PaimonSnapshot(long snapshotId, long schemaId, Table table) {
-        this(snapshotId, schemaId, table, null);
-    }
-
-    PaimonSnapshot(long snapshotId, long schemaId, Table table, PaimonCatalogCache.TableEntry owner) {
-        this.owner = owner;
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.table = table;
+        this.capturedSchema = null;
+        this.owner = null;
+    }
+
+    PaimonSnapshot(long snapshotId, TableSchema schema, Table table, PaimonCatalogCache.TableEntry owner) {
+        this.snapshotId = snapshotId;
+        this.schemaId = schema.id();
+        this.table = table;
+        this.capturedSchema = schema;
+        this.owner = owner;
+    }
+
+    PaimonSchemaCacheValue schema(long id) {
+        // Resolve the statement schema from its capture even after eviction or DROP + CREATE.
+        // Older data files can still refer to other ids in the table's schema history.
+        return owner.schema(id, id == schemaId ? capturedSchema : null);
     }
 
     PaimonCatalogCache.TableEntry getOwner() {

@@ -34,8 +34,10 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogUtils;
+import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.TableSchema;
@@ -50,6 +52,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Predicate;
 
@@ -104,7 +108,7 @@ final class PaimonCatalogCache {
                 Config.external_cache_expire_time_seconds_after_access));
         // No published table generation means neither of its derived entries can be reused.
         tables = tableTtl == 0 ? null : factory(tableTtl, Config.max_external_table_cache_num, true, ticker)
-                .buildCache(new CacheLoader<NameMapping, TableEntry>() {
+                .buildCacheWithAsyncRemovalListener(new CacheLoader<NameMapping, TableEntry>() {
                     @Override
                     public TableEntry load(NameMapping name) {
                         // Publish the generation before SDK I/O. REFRESH can retire an in-flight
@@ -118,14 +122,15 @@ final class PaimonCatalogCache {
                         next.table.get();
                         return next;
                     }
-                }, executor);
+                }, (name, entry, cause) -> retire(entry), executor);
         snapshots = tables == null || snapshotTtl == 0 ? null
                 : factory(snapshotTtl, Config.max_external_table_cache_num, true, ticker)
                         .buildCache(this::loadSnapshot, executor);
         // A schema id is immutable within a table generation.
         schemas = tables == null || schemaTtl == 0 ? null
                 : factory(schemaTtl, Config.max_external_schema_cache_num, false, ticker)
-                        .buildCache(key -> loadSchema(key.first, key.second), executor);
+                        .buildCacheWithAsyncRemovalListener(key -> key.first.cacheSchema(key.second, null),
+                                (key, value, cause) -> key.first.cachedSchemas.remove(key.second, value), executor);
     }
 
     boolean matches(Catalog client, Map<String, String> properties) {
@@ -155,8 +160,13 @@ final class PaimonCatalogCache {
     private Table loadTable(NameMapping name) {
         return execute(name, () -> {
             Identifier identifier = Identifier.create(name.getRemoteDbName(), name.getRemoteTblName());
-            // An SDK table hit must not silently extend the FE table TTL.
-            client.invalidateTable(identifier);
+            // Paimon 1.1.1's PrivilegedCatalog inherits a no-op invalidateTable. Reach the
+            // inner cache for invalidation only, keeping all reads on the authorized client.
+            Catalog layer = client;
+            while (layer instanceof DelegateCatalog && !(layer instanceof CachingCatalog)) {
+                layer = ((DelegateCatalog) layer).wrapped();
+            }
+            layer.invalidateTable(identifier);
             return client.getTable(identifier);
         });
     }
@@ -171,30 +181,38 @@ final class PaimonCatalogCache {
 
     PaimonSnapshotCacheValue getSnapshot(NameMapping name) {
         TableEntry entry = entry(name);
-        return snapshots == null ? loadSnapshot(entry) : snapshots.get(entry);
+        PaimonSnapshotCacheValue value = snapshots == null ? loadSnapshot(entry) : snapshots.get(entry);
+        TableEntry owner = value.getSnapshot().getOwner();
+        if (tables != null && owner != entry) {
+            // A same-name replacement was detected on the snapshot path. Publish only after
+            // leaving the snapshot loader, and never overwrite a concurrent REFRESH.
+            tables.asMap().replace(name, entry, owner);
+        }
+        if (snapshots != null && !entry.isCurrent()) {
+            snapshots.asMap().remove(entry, value);
+        }
+        return value;
     }
 
     PaimonSchemaCacheValue getSchema(NameMapping name, long id) {
         return entry(name).schema(id);
     }
 
-    private PaimonSchemaCacheValue loadSchema(TableEntry entry, long id) {
+    private PaimonSchemaCacheValue loadSchema(TableEntry entry, long id, TableSchema captured) {
         return execute(entry.name, () -> {
-            PaimonSchemaCacheValue value = PaimonExternalTable.loadSchema(entry.table.get(), id);
+            PaimonSchemaCacheValue value = captured == null
+                    ? PaimonExternalTable.loadSchema(entry.table.get(), id) : PaimonExternalTable.loadSchema(captured);
             value.validateSchema();
             return value;
         });
     }
 
     private PaimonSnapshotCacheValue loadSnapshot(TableEntry entry) {
-        DataTable base = (DataTable) entry.table.get();
-        return execute(entry.name, () -> {
-            PaimonSnapshot pinned = capture(entry, base);
-            return new PaimonSnapshotCacheValue(loadPartitions(entry, pinned), pinned);
-        });
+        return execute(entry.name, () -> loadPartitions(capture(entry, true)));
     }
 
-    private PaimonSnapshot capture(TableEntry entry, DataTable base) {
+    private PaimonSnapshot capture(TableEntry entry, boolean allowReload) {
+        DataTable base = (DataTable) entry.table.get();
         Table table = base;
         if (base instanceof FileStoreTable) {
             // A rollback and rewrite can reuse a snapshot file name. Never share the SDK's
@@ -208,6 +226,13 @@ final class PaimonCatalogCache {
         long id = latest.map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
         TableSchema schema = base.schemaManager().latest().orElseThrow(
                 () -> new IllegalStateException("Missing schema for " + entry.name));
+        schema = entry.observeSchema(base, schema);
+        if (schema == null) {
+            if (!allowReload) {
+                throw new IllegalStateException("Paimon table changed during reload: " + entry.name);
+            }
+            return capture(new TableEntry(entry.name), false);
+        }
         if (table instanceof FileStoreTable) {
             FileStoreTable file = (FileStoreTable) table;
             file = file.copy(schema.copy(file.schema().options()));
@@ -216,19 +241,20 @@ final class PaimonCatalogCache {
         } else if (latest.isPresent()) {
             table = table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(id)));
         }
-        return new PaimonSnapshot(id, schema.id(), table, entry);
+        return new PaimonSnapshot(id, schema, table, entry);
     }
 
-    private PaimonPartitionInfo loadPartitions(TableEntry entry, PaimonSnapshot pinned) throws Exception {
+    private PaimonSnapshotCacheValue loadPartitions(PaimonSnapshot pinned) throws Exception {
+        TableEntry entry = pinned.getOwner();
         Table table = pinned.getTable();
         if (table.partitionKeys().isEmpty()) {
-            return PaimonPartitionInfo.EMPTY;
+            return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
         }
         List<Partition> partitions;
         if (table instanceof FileStoreTable && !PaimonExternalCatalog.PAIMON_REST.equals(catalogType)
                 && ((FileStoreTable) table).coreOptions().tagToPartitionField() == null) {
             if (pinned.isEmptyAtCapture()) {
-                return PaimonPartitionInfo.EMPTY;
+                return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
             }
             partitions = CatalogUtils.listPartitionsFromFileSystem(table);
         } else {
@@ -236,18 +262,25 @@ final class PaimonCatalogCache {
             partitions = client.listPartitions(Identifier.create(entry.name.getRemoteDbName(),
                     entry.name.getRemoteTblName()));
         }
-        return PaimonUtil.generatePartitionInfo(entry.schema(pinned.getSchemaId()).getPartitionColumns(), partitions);
+        PaimonSchemaCacheValue schema = pinned.schema(pinned.getSchemaId());
+        PaimonPartitionInfo info = PaimonUtil.generatePartitionInfo(schema.getPartitionColumns(), partitions);
+        return new PaimonSnapshotCacheValue(info, pinned, schema.getLoadedAtMillis());
     }
 
     void invalidate(Predicate<NameMapping> matches) {
         if (tables != null) {
             tables.asMap().keySet().removeIf(matches);
         }
-        if (snapshots != null) {
-            snapshots.asMap().keySet().removeIf(entry -> matches.test(entry.name));
+    }
+
+    private void retire(TableEntry entry) {
+        // A removal notification can lag behind the next generation. Only clean the
+        // removed owner. In-flight misses recheck ownership after publication themselves.
+        if (snapshots != null && snapshots.policy().getIfPresentQuietly(entry) != null) {
+            snapshots.invalidate(entry);
         }
         if (schemas != null) {
-            schemas.asMap().keySet().removeIf(key -> matches.test(key.first.name));
+            entry.cachedSchemas.forEach((id, value) -> schemas.asMap().remove(Pair.of(entry, id), value));
         }
     }
 
@@ -255,14 +288,72 @@ final class PaimonCatalogCache {
     final class TableEntry {
         private final NameMapping name;
         private final Supplier<Table> table;
+        // Index only this owner's cached versions. Value-conditional removals keep a delayed
+        // eviction from dropping the index for a later load of the same schema id.
+        private final ConcurrentMap<Long, PaimonSchemaCacheValue> cachedSchemas = new ConcurrentHashMap<>();
+        private TableSchema observedSchema;
 
         private TableEntry(NameMapping name) {
             this.name = name;
             this.table = Suppliers.memoize(() -> loadTable(name));
         }
 
+        private boolean isCurrent() {
+            return tables != null && tables.policy().getIfPresentQuietly(name) == this;
+        }
+
+        private synchronized TableSchema observeSchema(DataTable base, TableSchema schema) {
+            // A rollback or same-path recreation can reuse a schema id before the table TTL
+            // expires. Compare raw schemas, excluding SDK-injected options on the base handle.
+            TableSchema previous = observedSchema;
+            if (previous == null && base instanceof FileStoreTable) {
+                previous = ((FileStoreTable) base).schema().copy(schema.options());
+            }
+            if (previous != null && schema.id() < previous.id()) {
+                return null;
+            }
+            if (previous != null && schema.id() == previous.id()) {
+                if (!schema.equals(previous)) {
+                    return null;
+                }
+                // Reuse the raw schema so repeated lookups in this statement compare by identity.
+                schema = previous;
+            }
+            // A historical scan may have populated this id before the first latest lookup.
+            PaimonSchemaCacheValue cached = cachedSchemas.get(schema.id());
+            if (cached != null && !schema.equals(cached.getTableSchema())) {
+                return null;
+            }
+            observedSchema = schema;
+            return schema;
+        }
+
+        private PaimonSchemaCacheValue cacheSchema(long id, TableSchema captured) {
+            PaimonSchemaCacheValue value = loadSchema(this, id, captured);
+            cachedSchemas.put(id, value);
+            return value;
+        }
+
         PaimonSchemaCacheValue schema(long id) {
-            return schemas == null ? loadSchema(this, id) : schemas.get(Pair.of(this, id));
+            return schema(id, null);
+        }
+
+        PaimonSchemaCacheValue schema(long id, TableSchema captured) {
+            if (schemas == null || !isCurrent()) {
+                return loadSchema(this, id, captured);
+            }
+            Pair<TableEntry, Long> key = Pair.of(this, id);
+            PaimonSchemaCacheValue value = captured == null ? schemas.get(key)
+                    : schemas.get(key, ignored -> cacheSchema(id, captured));
+            if (!isCurrent()) {
+                schemas.asMap().remove(key, value);
+            }
+            // A history lookup may have filled the same id from a recreated table after
+            // this statement captured its schema. Never give that value to the old reader.
+            if (captured != null && !captured.equals(value.getTableSchema())) {
+                return loadSchema(this, id, captured);
+            }
+            return value;
         }
     }
 }

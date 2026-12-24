@@ -47,6 +47,9 @@ suite("test_paimon_cache_ttl", "p0,external,doris,external_docker,external_docke
         // run07.sql has three dates. run04.sql writes ids 1, 2 and 3 in separate commits.
         def checkReads = {
             assertEquals([[1L], [2L]], sql("SELECT id FROM ${sales} WHERE sale_date = '2024-01-15' ORDER BY id"))
+            def status = sql("SHOW TABLE STATUS FROM ${catalog}.test_paimon_partition LIKE 'sales_by_date'")
+            assertEquals(1, status.size())
+            assertNotNull(status[0][12]) // Update_time after the first schema load
             assertEquals([[1], [2], [3]], sql("SELECT id FROM ${changes} ORDER BY id"))
             assertEquals([[1]], sql("SELECT id FROM ${changes} FOR VERSION AS OF 1 ORDER BY id"))
             assertEquals([[2]], sql("""SELECT id FROM ${changes}@incr('startSnapshotId'=1, 'endSnapshotId'=2)
