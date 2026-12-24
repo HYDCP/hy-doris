@@ -161,7 +161,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         } else {
             // Otherwise, use the latest snapshot and the latest schema.
             PaimonSnapshotCacheValue value = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
-                    .getPaimonSnapshot(this);
+                    .getPaimonSnapshot(this, scanParams.isPresent() && scanParams.get().incrementalRead());
             recordSchemaLoad(value.getSnapshot(), value.getSchemaLoadedAtMillis());
             return value;
         }
@@ -384,8 +384,12 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     public PaimonSchemaCacheValue getSchemaForSnapshot(PaimonSnapshot pinned, long id) {
+        return getSchemaForSnapshot(pinned, id, null);
+    }
+
+    public PaimonSchemaCacheValue getSchemaForSnapshot(PaimonSnapshot pinned, long id, TableScanParams scanParams) {
         boolean captured = pinned != null && pinned.getOwner() != null;
-        PaimonSchemaCacheValue value = captured ? pinned.schema(id)
+        PaimonSchemaCacheValue value = captured ? pinned.schema(id, scanParams != null && scanParams.incrementalRead())
                 : Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                         .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
         if (captured || usesCatalogCacheTtl()) {

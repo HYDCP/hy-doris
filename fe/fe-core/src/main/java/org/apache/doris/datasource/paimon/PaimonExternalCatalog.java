@@ -49,7 +49,7 @@ public class PaimonExternalCatalog extends ExternalCatalog {
     public static final String PAIMON_DLF = "dlf";
     public static final String PAIMON_REST = "rest";
     protected String catalogType;
-    protected Catalog catalog;
+    protected volatile Catalog catalog;
 
     private AbstractPaimonProperties paimonProperties;
     // Published only after successful DDL (including replay), never during tryModifyCatalogProps.
@@ -62,9 +62,13 @@ public class PaimonExternalCatalog extends ExternalCatalog {
         updateCacheProperties();
     }
 
+    public static boolean hasPaimonCacheTtl(Map<String, String> properties) {
+        return properties.keySet().stream().anyMatch(PaimonCatalogCache::isTtlKey);
+    }
+
     private void updateCacheProperties() {
         Map<String, String> props = getProperties();
-        if (PaimonCatalogCache.configured(props)) {
+        if (hasPaimonCacheTtl(props)) {
             ImmutableMap.Builder<String, String> ttls = ImmutableMap.builder();
             props.forEach((key, value) -> {
                 if (PaimonCatalogCache.isTtlKey(key) || SCHEMA_CACHE_TTL_SECOND.equals(key)) {
@@ -83,11 +87,13 @@ public class PaimonExternalCatalog extends ExternalCatalog {
 
     @Override
     public void notifyPropertiesUpdated(Map<String, String> updatedProps) {
-        super.notifyPropertiesUpdated(updatedProps);
-        if (PaimonCatalogCache.configured(updatedProps)
+        // Publish the policy before reset releases the monitor. A concurrent tableExist
+        // can initialize and populate the new SDK while onRefreshCache is still running.
+        if (hasPaimonCacheTtl(updatedProps)
                 || (cacheProperties != null && updatedProps.containsKey(SCHEMA_CACHE_TTL_SECOND))) {
             updateCacheProperties();
         }
+        super.notifyPropertiesUpdated(updatedProps);
     }
 
     PaimonCatalogCache configuredCache() {
@@ -223,8 +229,10 @@ public class PaimonExternalCatalog extends ExternalCatalog {
 
     private org.apache.paimon.table.Table readSdkTable(Identifier identifier)
             throws TableNotExistException, InterruptedException {
-        return hasPaimonCacheTtl() ? PaimonCatalogCache.readSdkTable(catalog, identifier, false)
-                : catalog.getTable(identifier);
+        // A lookup which observed the old policy must not switch to the new SDK afterwards.
+        Catalog client = catalog;
+        return hasPaimonCacheTtl() ? PaimonCatalogCache.readSdkTable(client, identifier, false)
+                : client.getTable(identifier);
     }
 
     protected Catalog createCatalog() {

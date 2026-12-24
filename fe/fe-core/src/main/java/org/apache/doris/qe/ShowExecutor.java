@@ -1096,7 +1096,7 @@ public class ShowExecutor {
     private void handleShowTableStatus() throws AnalysisException {
         ShowTableStatusStmt showStmt = (ShowTableStatusStmt) stmt;
         List<List<String>> rows = Lists.newArrayList();
-        DatabaseIf<TableIf> db = ctx.getEnv().getCatalogMgr()
+        DatabaseIf<? extends TableIf> db = ctx.getEnv().getCatalogMgr()
                 .getCatalogOrAnalysisException(showStmt.getCatalog())
                 .getDbOrAnalysisException(showStmt.getDb());
         if (db != null) {
@@ -1104,7 +1104,9 @@ public class ShowExecutor {
             if (showStmt.getPattern() != null) {
                 matcher = PatternMatcherWrapper.createMysqlPattern(showStmt.getPattern(), isShowTablesCaseSensitive());
             }
-            for (TableIf table : db.getTables()) {
+            List<? extends TableIf> tables = db instanceof PaimonExternalDatabase
+                    ? ((PaimonExternalDatabase) db).getTablesForStatus() : db.getTables();
+            for (TableIf table : tables) {
                 if (matcher != null && !matcher.match(table.getName())) {
                     continue;
                 }

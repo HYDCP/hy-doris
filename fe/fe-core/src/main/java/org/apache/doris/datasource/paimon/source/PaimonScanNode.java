@@ -201,8 +201,8 @@ public class PaimonScanNode extends FileQueryScanNode {
     private void putHistorySchemaInfo(Long schemaId) {
         if (currentQuerySchema.putIfAbsent(schemaId, Boolean.TRUE) == null) {
             PaimonExternalTable table = (PaimonExternalTable) source.getTargetTable();
-            TableSchema tableSchema = table.getSchemaForSnapshot(source.getPinnedSnapshot(), schemaId)
-                    .getTableSchema();
+            TableSchema tableSchema = table.getSchemaForSnapshot(
+                    source.getPinnedSnapshot(), schemaId, getScanParams()).getTableSchema();
             params.addToHistorySchemaInfo(PaimonUtil.getSchemaInfo(tableSchema));
         }
     }

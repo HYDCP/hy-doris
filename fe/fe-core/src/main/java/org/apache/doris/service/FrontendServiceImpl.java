@@ -89,6 +89,7 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SplitSource;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonExternalDatabase;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.insertoverwrite.InsertOverwriteManager;
@@ -677,17 +678,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             DatabaseIf db = catalog.getDbNullable(dbName);
             if (db != null) {
                 try {
-                    List<TableIf> tables;
-                    if (!params.isSetType() || params.getType() == null || params.getType().isEmpty()) {
-                        tables = db.getTablesIgnoreException();
+                    List<? extends TableIf> tables;
+                    if ("VIEW".equals(params.getType())) {
+                        tables = db.getViewsOrEmpty();
+                    } else if (db instanceof PaimonExternalDatabase) {
+                        tables = ((PaimonExternalDatabase) db).getTablesForStatus();
                     } else {
-                        switch (params.getType()) {
-                            case "VIEW":
-                                tables = db.getViewsOrEmpty();
-                                break;
-                            default:
-                                tables = db.getTablesIgnoreException();
-                        }
+                        tables = db.getTablesIgnoreException();
                     }
                     for (TableIf table : tables) {
                         if (table.isTemporary()) {

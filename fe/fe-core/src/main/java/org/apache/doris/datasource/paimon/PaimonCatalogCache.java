@@ -84,10 +84,6 @@ final class PaimonCatalogCache {
         return TTL_KEYS.contains(key);
     }
 
-    static boolean configured(Map<String, String> properties) {
-        return TTL_KEYS.stream().anyMatch(properties::containsKey);
-    }
-
     static void validate(Map<String, String> properties) throws DdlException {
         for (String key : TTL_KEYS) {
             if (properties.containsKey(key)) {
@@ -214,8 +210,15 @@ final class PaimonCatalogCache {
     }
 
     PaimonSnapshotCacheValue getSnapshot(NameMapping name) {
+        return getSnapshot(name, false);
+    }
+
+    PaimonSnapshotCacheValue getSnapshot(NameMapping name, boolean incremental) {
         TableEntry entry = entry(name);
-        PaimonSnapshotCacheValue value = snapshots == null || retired ? loadSnapshot(entry) : snapshots.get(entry);
+        // The SDK scans an explicit interval independently of scan.snapshot-id. Bind its
+        // columns and partitions to a fresh observation, not a cached ordinary scan.
+        PaimonSnapshotCacheValue value = incremental || snapshots == null || retired
+                ? loadSnapshot(entry) : snapshots.get(entry);
         TableEntry owner = value.getSnapshot().getOwner();
         if (tables != null && owner != entry) {
             // A same-name replacement was detected on the snapshot path. Publish only after
@@ -306,7 +309,7 @@ final class PaimonCatalogCache {
             partitions = client.listPartitions(Identifier.create(entry.name.getRemoteDbName(),
                     entry.name.getRemoteTblName()));
         }
-        PaimonSchemaCacheValue schema = pinned.schema(pinned.getSchemaId());
+        PaimonSchemaCacheValue schema = pinned.schema(pinned.getSchemaId(), false);
         PaimonPartitionInfo info = PaimonUtil.generatePartitionInfo(schema.getPartitionColumns(), partitions);
         return new PaimonSnapshotCacheValue(info, pinned, schema.getLoadedAtMillis());
     }
@@ -398,7 +401,9 @@ final class PaimonCatalogCache {
         }
 
         PaimonSchemaCacheValue schema(long id, TableSchema captured) {
-            if (schemas == null || !isCurrent()) {
+            // A newer incremental file must be checked against this capture's schema
+            // even if another scan has already cached the requested id.
+            if (schemas == null || !isCurrent() || (captured != null && id > captured.id())) {
                 return loadSchema(this, id, captured);
             }
             Pair<TableEntry, Long> key = Pair.of(this, id);

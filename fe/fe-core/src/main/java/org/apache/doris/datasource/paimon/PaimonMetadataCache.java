@@ -77,6 +77,11 @@ public class PaimonMetadataCache {
         // Never perform SDK I/O or acquire the catalog monitor under a map lock.
         AtomicReference<PaimonCatalogCache> replaced = new AtomicReference<>();
         PaimonCatalogCache result = catalogCaches.compute(catalog.getId(), (id, current) -> {
+            // DROP removes the registration before invalidating this key. Check identity under
+            // the same key lock so a delayed first lookup cannot publish after that invalidation.
+            if (Env.getCurrentEnv().getCatalogMgr().getCatalog(id) != catalog) {
+                throw new CacheException("Paimon catalog %s is no longer registered", null, id);
+            }
             Map<String, String> properties = catalog.cacheProperties();
             if (current != null && current.matches(catalog.catalog, properties)) {
                 return current;
@@ -198,9 +203,13 @@ public class PaimonMetadataCache {
     }
 
     public PaimonSnapshotCacheValue getPaimonSnapshot(ExternalTable dorisTable) {
+        return getPaimonSnapshot(dorisTable, false);
+    }
+
+    PaimonSnapshotCacheValue getPaimonSnapshot(ExternalTable dorisTable, boolean incremental) {
         PaimonCatalogCache cache = ((PaimonExternalCatalog) dorisTable.getCatalog()).configuredCache();
         if (cache != null) {
-            return cache.getSnapshot(dorisTable.getOrBuildNameMapping());
+            return cache.getSnapshot(dorisTable.getOrBuildNameMapping(), incremental);
         }
         PaimonSnapshotCacheKey key = new PaimonSnapshotCacheKey(dorisTable.getOrBuildNameMapping());
         return snapshotCache.get(key);

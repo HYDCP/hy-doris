@@ -43,6 +43,27 @@ public class PaimonRestMetaStorePropertiesTest {
     }
 
     @Test
+    public void testPartitionCacheWithPaimonTtl() {
+        Map<String, String> props = new HashMap<>();
+        props.put("paimon.rest.uri", "http://localhost:8080");
+        props.put("warehouse", "catalog_name");
+        props.put("paimon.rest.token.provider", "none");
+        props.put("paimon.cache.partition.max-num", "50");
+        props.put("paimon.rest.cache.partition.max-num", "100");
+        PaimonRestMetaStoreProperties legacy = new PaimonRestMetaStoreProperties(props);
+        legacy.initNormalizeAndCheckProps();
+        legacy.buildCatalogOptions();
+        Assertions.assertEquals("100", legacy.getCatalogOptions().get("cache.partition.max-num"));
+
+        props.put("meta.cache.paimon.table.ttl-second", "30");
+        PaimonRestMetaStoreProperties configured = new PaimonRestMetaStoreProperties(props);
+        configured.initNormalizeAndCheckProps();
+        configured.buildCatalogOptions();
+        Assertions.assertEquals("0", configured.getCatalogOptions().get("cache.partition.max-num"));
+        Assertions.assertEquals("100", props.get("paimon.rest.cache.partition.max-num"));
+    }
+
+    @Test
     public void testUriAliases() {
         // Test different URI property names
         Map<String, String> props1 = new HashMap<>();

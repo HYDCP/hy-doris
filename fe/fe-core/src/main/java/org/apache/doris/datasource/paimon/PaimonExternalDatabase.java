@@ -17,14 +17,47 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InitDatabaseLog;
+
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class PaimonExternalDatabase extends ExternalDatabase<PaimonExternalTable> {
 
     public PaimonExternalDatabase(ExternalCatalog extCatalog, Long id, String name, String remoteName) {
         super(extCatalog, id, name, remoteName, InitDatabaseLog.Type.PAIMON);
+    }
+
+    public List<PaimonExternalTable> getTablesForStatus() {
+        if (!((PaimonExternalCatalog) extCatalog).hasPaimonCacheTtl()) {
+            return getTables();
+        }
+        // The cached name list can outlive a remote DROP. Check names once per database,
+        // independently of TABLE_COMMENT projection, without opening every SDK table.
+        List<PaimonExternalTable> tables;
+        List<String> names;
+        try {
+            tables = getTables();
+            if (tables.isEmpty()) {
+                return tables;
+            }
+            names = extCatalog.listTableNames(null, getRemoteName());
+        } catch (RuntimeException e) {
+            throw new CacheException("Failed to list Paimon tables in %s.%s", e, extCatalog.getName(), getRemoteName());
+        }
+        if (names == null) {
+            return Collections.emptyList();
+        }
+        Set<String> remoteNames = new HashSet<>(names);
+        return tables.stream()
+                .filter(table -> remoteNames.contains(table.getRemoteName()))
+                .collect(Collectors.toList());
     }
 
     @Override

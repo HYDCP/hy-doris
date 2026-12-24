@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.property.metastore;
 
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.property.ConnectorProperty;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 
@@ -87,6 +88,11 @@ public abstract class AbstractPaimonProperties extends MetastoreProperties {
         catalogOptions = new Options();
         appendCatalogOptions();
         appendCustomCatalogOptions();
+        // FE caches partitions with the snapshot. The SDK's name-only partition cache
+        // can return a different version, even after REFRESH. Apply after REST overrides.
+        if (PaimonExternalCatalog.hasPaimonCacheTtl(origProps)) {
+            catalogOptions.set(CatalogOptions.CACHE_PARTITION_MAX_NUM, 0L);
+        }
     }
 
     protected void appendUserHadoopConfig(Configuration  conf) {

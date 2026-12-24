@@ -58,10 +58,10 @@ public class PaimonSnapshot {
         return history == null ? this : new PaimonSnapshot(snapshotId, capturedSchema, table, owner);
     }
 
-    PaimonSchemaCacheValue schema(long id) {
-        // Resolve the statement schema from its capture even after eviction or DROP + CREATE.
-        // Older data files can still refer to other ids in the table's schema history.
-        if (id == schemaId) {
+    PaimonSchemaCacheValue schema(long id, boolean incremental) {
+        // Scans of the same table can share an ordinary statement snapshot. Only an
+        // incremental scan can select files newer than that snapshot's schema.
+        if (id == schemaId || (incremental && id > schemaId)) {
             return owner.schema(id, capturedSchema);
         }
         if (id < 0 || id > schemaId) {
