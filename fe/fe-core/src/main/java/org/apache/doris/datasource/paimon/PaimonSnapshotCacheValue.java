@@ -33,6 +33,11 @@ public class PaimonSnapshotCacheValue {
         this.schemaLoadedAtMillis = schemaLoadedAtMillis;
     }
 
+    PaimonSnapshotCacheValue forStatement() {
+        PaimonSnapshot pinned = snapshot.forStatement();
+        return pinned == snapshot ? this : new PaimonSnapshotCacheValue(partitionInfo, pinned, schemaLoadedAtMillis);
+    }
+
     long getSchemaLoadedAtMillis() {
         return schemaLoadedAtMillis;
     }

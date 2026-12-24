@@ -54,10 +54,12 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.DataTable;
@@ -160,7 +162,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             // Otherwise, use the latest snapshot and the latest schema.
             PaimonSnapshotCacheValue value = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                     .getPaimonSnapshot(this);
-            recordSchemaLoad(value.getSchemaLoadedAtMillis());
+            recordSchemaLoad(value.getSnapshot(), value.getSchemaLoadedAtMillis());
             return value;
         }
     }
@@ -307,7 +309,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     @Override
     public MvccSnapshot loadSnapshot(Optional<TableSnapshot> tableSnapshot, Optional<TableScanParams> scanParams) {
-        return new PaimonMvccSnapshot(getPaimonSnapshotCacheValue(tableSnapshot, scanParams));
+        return new PaimonMvccSnapshot(getPaimonSnapshotCacheValue(tableSnapshot, scanParams).forStatement());
     }
 
     @Override
@@ -387,17 +389,22 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                 : Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                         .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
         if (captured || usesCatalogCacheTtl()) {
-            recordSchemaLoad(value.getLoadedAtMillis());
+            recordSchemaLoad(pinned, value.getLoadedAtMillis());
         }
         return value;
     }
 
-    // A cache hit, including a delayed reader of an older snapshot, is not a new schema load.
-    private void recordSchemaLoad(long loadedAtMillis) {
-        if (loadedAtMillis > schemaUpdateTime) {
-            synchronized (this) {
-                schemaUpdateTime = Math.max(schemaUpdateTime, loadedAtMillis);
-            }
+    private void recordSchemaLoad(PaimonSnapshot pinned, long loadedAtMillis) {
+        if (loadedAtMillis <= schemaUpdateTime) {
+            return;
+        }
+        // Rebuilding an old statement's column map after a refresh or schema change
+        // must not advance the current table's UPDATE_TIME.
+        if (pinned != null && pinned.getOwner() != null && !pinned.getOwner().isCurrent()) {
+            return;
+        }
+        synchronized (this) {
+            schemaUpdateTime = Math.max(schemaUpdateTime, loadedAtMillis);
         }
     }
 
@@ -418,6 +425,19 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     @Override
     public String getComment() {
         return baseTable().comment().orElse("");
+    }
+
+    // A cached name can outlive the remote table. Only this condition is safe to skip
+    // during enumeration. Keep permission, transport and other load failures visible.
+    public Optional<String> getCommentForTableStatus() {
+        try {
+            return Optional.of(getComment());
+        } catch (CacheException e) {
+            if (ExceptionUtils.indexOfType(e, Catalog.TableNotExistException.class) >= 0) {
+                return Optional.empty();
+            }
+            throw e;
+        }
     }
 
     public Map<String, String> getTableProperties() {

@@ -1166,7 +1166,15 @@ public class ShowExecutor {
                 // Create_options
                 row.add(null);
 
-                row.add(table.getComment());
+                if (table instanceof PaimonExternalTable) {
+                    Optional<String> comment = ((PaimonExternalTable) table).getCommentForTableStatus();
+                    if (!comment.isPresent()) {
+                        continue;
+                    }
+                    row.add(comment.get());
+                } else {
+                    row.add(table.getComment());
+                }
                 rows.add(row);
             }
         }

@@ -82,11 +82,14 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugPointUtil.DebugPoint;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.cooldown.CooldownDelete;
+import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SplitSource;
+import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
@@ -720,7 +723,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             TTableStatus status = new TTableStatus();
                             status.setName(table.getName());
                             status.setType(table.getMysqlType());
-                            status.setComment(table.getComment());
+                            if (table instanceof PaimonExternalTable) {
+                                // comment is required on the wire, even for a projected status request.
+                                Optional<String> comment = needTableStatusColumn(requiredColumns, "TABLE_COMMENT")
+                                        ? ((PaimonExternalTable) table).getCommentForTableStatus() : Optional.of("");
+                                if (!comment.isPresent()) {
+                                    continue;
+                                }
+                                status.setComment(comment.get());
+                            } else {
+                                status.setComment(table.getComment());
+                            }
                             if (needTableStatusColumn(requiredColumns, "ENGINE")) {
                                 status.setEngine(table.getEngine());
                             }
@@ -766,6 +779,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         }
                     }
                 } catch (Exception e) {
+                    // A missing Paimon table was already skipped above. Do not report a
+                    // partial result as success for other metadata load failures.
+                    if (catalog instanceof PaimonExternalCatalog && e instanceof CacheException) {
+                        throw new TException(e);
+                    }
                     LOG.warn("failed to get tables for db {} in catalog {}", db.getFullName(), catalogName, e);
                 }
             }

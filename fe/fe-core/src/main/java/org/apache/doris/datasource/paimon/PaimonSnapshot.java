@@ -17,8 +17,13 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.datasource.CacheException;
+
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.Table;
+
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 public class PaimonSnapshot {
     public static long INVALID_SNAPSHOT_ID = -1;
@@ -27,6 +32,7 @@ public class PaimonSnapshot {
     private final Table table;
     private final TableSchema capturedSchema;
     private final PaimonCatalogCache.TableEntry owner;
+    private final ConcurrentMap<Long, PaimonSchemaCacheValue> history;
 
     public PaimonSnapshot(long snapshotId, long schemaId, Table table) {
         this.snapshotId = snapshotId;
@@ -34,6 +40,7 @@ public class PaimonSnapshot {
         this.table = table;
         this.capturedSchema = null;
         this.owner = null;
+        this.history = null;
     }
 
     PaimonSnapshot(long snapshotId, TableSchema schema, Table table, PaimonCatalogCache.TableEntry owner) {
@@ -42,12 +49,25 @@ public class PaimonSnapshot {
         this.table = table;
         this.capturedSchema = schema;
         this.owner = owner;
+        this.history = schemaId > 0 ? new ConcurrentHashMap<>() : null;
+    }
+
+    PaimonSnapshot forStatement() {
+        // Only the physical table and current schema are shared across statements. A query
+        // may touch many historical versions, including when schema caching is disabled.
+        return history == null ? this : new PaimonSnapshot(snapshotId, capturedSchema, table, owner);
     }
 
     PaimonSchemaCacheValue schema(long id) {
         // Resolve the statement schema from its capture even after eviction or DROP + CREATE.
         // Older data files can still refer to other ids in the table's schema history.
-        return owner.schema(id, id == schemaId ? capturedSchema : null);
+        if (id == schemaId) {
+            return owner.schema(id, capturedSchema);
+        }
+        if (id < 0 || id > schemaId) {
+            throw new CacheException("Invalid Paimon file schema %s for captured schema %s", null, id, schemaId);
+        }
+        return history.computeIfAbsent(id, version -> owner.schema(version, capturedSchema));
     }
 
     PaimonCatalogCache.TableEntry getOwner() {

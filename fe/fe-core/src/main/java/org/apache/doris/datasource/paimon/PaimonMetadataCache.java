@@ -50,6 +50,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class PaimonMetadataCache {
 
@@ -74,14 +75,20 @@ public class PaimonMetadataCache {
             return cached;
         }
         // Never perform SDK I/O or acquire the catalog monitor under a map lock.
-        return catalogCaches.compute(catalog.getId(), (id, current) -> {
+        AtomicReference<PaimonCatalogCache> replaced = new AtomicReference<>();
+        PaimonCatalogCache result = catalogCaches.compute(catalog.getId(), (id, current) -> {
             Map<String, String> properties = catalog.cacheProperties();
             if (current != null && current.matches(catalog.catalog, properties)) {
                 return current;
             }
+            replaced.set(current);
             return new PaimonCatalogCache(catalog.catalog, catalog.catalogType, catalog.getExecutionAuthenticator(),
                     properties, executor, null);
         });
+        if (replaced.get() != null) {
+            replaced.get().retire();
+        }
+        return result;
     }
 
     @NotNull
@@ -157,7 +164,10 @@ public class PaimonMetadataCache {
     }
 
     public void invalidateCatalogCache(long catalogId) {
-        catalogCaches.remove(catalogId);
+        PaimonCatalogCache removed = catalogCaches.remove(catalogId);
+        if (removed != null) {
+            removed.retire();
+        }
         snapshotCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getCtlId() == catalogId)
                 .forEach(snapshotCache::invalidate);

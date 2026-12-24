@@ -140,7 +140,7 @@ public class PaimonExternalCatalog extends ExternalCatalog {
         try {
             return executionAuthenticator.execute(() -> {
                 try {
-                    catalog.getTable(Identifier.create(dbName, tblName));
+                    readSdkTable(Identifier.create(dbName, tblName));
                     return true;
                 } catch (TableNotExistException e) {
                     return false;
@@ -213,12 +213,18 @@ public class PaimonExternalCatalog extends ExternalCatalog {
             } else {
                 identifier = new Identifier(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName());
             }
-            return executionAuthenticator.execute(() -> catalog.getTable(identifier));
+            return executionAuthenticator.execute(() -> readSdkTable(identifier));
         } catch (Exception e) {
             throw new RuntimeException("Failed to get Paimon table:" + getName() + "."
                     + nameMapping.getRemoteDbName() + "." + nameMapping.getRemoteTblName() + "$" + queryType
                     + ", because " + ExceptionUtils.getRootCauseMessage(e), e);
         }
+    }
+
+    private org.apache.paimon.table.Table readSdkTable(Identifier identifier)
+            throws TableNotExistException, InterruptedException {
+        return hasPaimonCacheTtl() ? PaimonCatalogCache.readSdkTable(catalog, identifier, false)
+                : catalog.getTable(identifier);
     }
 
     protected Catalog createCatalog() {
