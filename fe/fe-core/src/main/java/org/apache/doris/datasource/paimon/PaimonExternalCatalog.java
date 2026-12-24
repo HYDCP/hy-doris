@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalCatalog;
@@ -25,6 +26,7 @@ import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
 
+import com.google.common.collect.ImmutableMap;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -33,6 +35,7 @@ import org.apache.paimon.catalog.Catalog.TableNotExistException;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.partition.Partition;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -49,11 +52,58 @@ public class PaimonExternalCatalog extends ExternalCatalog {
     protected Catalog catalog;
 
     private AbstractPaimonProperties paimonProperties;
+    // Published only after successful DDL (including replay), never during tryModifyCatalogProps.
+    private transient volatile Map<String, String> cacheProperties;
 
     public PaimonExternalCatalog(long catalogId, String name, String resource, Map<String, String> props,
                                  String comment) {
         super(catalogId, name, InitCatalogLog.Type.PAIMON, comment);
         catalogProperty = new CatalogProperty(resource, props);
+        updateCacheProperties();
+    }
+
+    private void updateCacheProperties() {
+        Map<String, String> props = getProperties();
+        if (PaimonCatalogCache.configured(props)) {
+            ImmutableMap.Builder<String, String> ttls = ImmutableMap.builder();
+            props.forEach((key, value) -> {
+                if (PaimonCatalogCache.isTtlKey(key) || SCHEMA_CACHE_TTL_SECOND.equals(key)) {
+                    ttls.put(key, value);
+                }
+            });
+            cacheProperties = ttls.build();
+        }
+    }
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        super.gsonPostProcess();
+        updateCacheProperties();
+    }
+
+    @Override
+    public void notifyPropertiesUpdated(Map<String, String> updatedProps) {
+        super.notifyPropertiesUpdated(updatedProps);
+        if (PaimonCatalogCache.configured(updatedProps)
+                || (cacheProperties != null && updatedProps.containsKey(SCHEMA_CACHE_TTL_SECOND))) {
+            updateCacheProperties();
+        }
+    }
+
+    PaimonCatalogCache configuredCache() {
+        if (cacheProperties == null) {
+            return null;
+        }
+        makeSureInitialized();
+        return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache().forCatalog(this);
+    }
+
+    Map<String, String> cacheProperties() {
+        return cacheProperties;
+    }
+
+    boolean hasPaimonCacheTtl() {
+        return cacheProperties != null;
     }
 
     @Override
@@ -142,7 +192,8 @@ public class PaimonExternalCatalog extends ExternalCatalog {
     }
 
     public org.apache.paimon.table.Table getPaimonTable(NameMapping nameMapping) {
-        return getPaimonTable(nameMapping, null, null);
+        PaimonCatalogCache cache = configuredCache();
+        return cache == null ? getPaimonTable(nameMapping, null, null) : cache.getTable(nameMapping);
     }
 
     public org.apache.paimon.table.Table getPaimonTable(NameMapping nameMapping, String branch,
@@ -188,6 +239,7 @@ public class PaimonExternalCatalog extends ExternalCatalog {
     @Override
     public void checkProperties() throws DdlException {
         super.checkProperties();
+        PaimonCatalogCache.validate(getProperties());
         catalogProperty.checkMetaStoreAndStorageProperties(AbstractPaimonProperties.class);
     }
 }

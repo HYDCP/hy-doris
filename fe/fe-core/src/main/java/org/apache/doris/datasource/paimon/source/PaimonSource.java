@@ -25,6 +25,7 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
+import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileAttributes;
 
@@ -38,6 +39,7 @@ public class PaimonSource {
     private final PaimonExternalTable paimonExtTable;
     private final Table originTable;
     private final PaimonMvccSnapshot mvccSnapshot;
+    private final PaimonSnapshot pinned;
     private final TupleDescriptor desc;
 
     @VisibleForTesting
@@ -46,6 +48,7 @@ public class PaimonSource {
         this.paimonExtTable = null;
         this.originTable = null;
         this.mvccSnapshot = null;
+        this.pinned = null;
     }
 
     public PaimonSource(TupleDescriptor desc) {
@@ -53,9 +56,15 @@ public class PaimonSource {
         this.paimonExtTable = (PaimonExternalTable) desc.getTable();
         Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(paimonExtTable);
         this.originTable = paimonExtTable.getPaimonTable(snapshot);
-        this.mvccSnapshot = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
-                .filter(ignored -> PaimonMvccSnapshot.supportsPreload(ConnectContext.get().getCommand()))
+        PaimonMvccSnapshot captured = snapshot.filter(PaimonMvccSnapshot.class::isInstance)
                 .map(PaimonMvccSnapshot.class::cast).orElse(null);
+        this.pinned = captured == null ? null : captured.getSnapshotCacheValue().getSnapshot();
+        this.mvccSnapshot = captured != null && PaimonMvccSnapshot.supportsPreload(ConnectContext.get().getCommand())
+                ? captured : null;
+    }
+
+    PaimonSnapshot getPinnedSnapshot() {
+        return pinned;
     }
 
     Snapshot getValidatedSnapshot() {

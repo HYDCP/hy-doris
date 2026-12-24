@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.StmtType;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -78,9 +79,14 @@ public class ExecuteCommand extends Command {
         if (logicalPlan instanceof LogicalSqlCache) {
             throw new AnalysisException("Unsupported sql cache for server prepared statement");
         }
-        if (logicalPlan instanceof InsertOverwriteTableCommand) {
-            // The prepared handle reuses its StatementContext across executions.
+        // A prepared handle reuses its StatementContext. A Paimon snapshot retained here would
+        // bypass even a disabled catalog snapshot cache on the next EXECUTE.
+        if (logicalPlan instanceof InsertOverwriteTableCommand || statementContext.getTables().values().stream()
+                .anyMatch(table -> table instanceof PaimonExternalTable
+                        && ((PaimonExternalTable) table).usesCatalogCacheTtl())) {
             statementContext.clearQueryTablesAndSnapshots();
+        }
+        if (logicalPlan instanceof InsertOverwriteTableCommand) {
             // Isolate cancellation before setParsedStmt exposes this execution to StmtExecutor.cancel().
             logicalPlan = ((InsertOverwriteTableCommand) logicalPlan).copyForExecution();
         }

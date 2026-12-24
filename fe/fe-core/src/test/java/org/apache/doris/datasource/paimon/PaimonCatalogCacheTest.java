@@ -1,0 +1,416 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.datasource.paimon;
+
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.CatalogLog;
+import org.apache.doris.datasource.CatalogMgr;
+import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.NameMapping;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
+import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.PreparedStatementContext;
+import org.apache.doris.qe.StmtExecutor;
+
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.MoreExecutors;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+class PaimonCatalogCacheTest {
+    private static final String TABLE_TTL = "meta.cache.paimon.table.ttl-second";
+    private static final String SNAPSHOT_TTL = "meta.cache.paimon.snapshot.ttl-second";
+    private static final String SCHEMA_TTL = "meta.cache.paimon.schema.ttl-second";
+    private static final Identifier ID = Identifier.create("db", "t");
+    private static final NameMapping NAME = new NameMapping(10, "local", "mapped", "db", "t");
+    private final ExecutorService executor = MoreExecutors.newDirectExecutorService();
+    private final ExecutionAuthenticator auth = new ExecutionAuthenticator() {};
+    @TempDir
+    java.nio.file.Path warehouse;
+    private Catalog client;
+    private Table writer;
+    private long seconds;
+
+    @BeforeEach
+    void createTable() throws Exception {
+        client = CatalogFactory.createCatalog(CatalogContext.create(new Path(warehouse.toUri())));
+        client.createDatabase("db", false);
+        client.createTable(ID, Schema.newBuilder().column("id", DataTypes.INT()).column("p", DataTypes.INT())
+                .partitionKeys("p").option("file.format", "avro").option("write-only", "true").build(), false);
+        writer = client.getTable(ID);
+    }
+
+    @AfterEach
+    void close() throws Exception {
+        executor.shutdownNow();
+        client.close();
+    }
+
+    private PaimonCatalogCache cache(Map<String, String> properties) {
+        return new PaimonCatalogCache(client, PaimonExternalCatalog.PAIMON_FILESYSTEM, auth,
+                properties, executor, () -> TimeUnit.SECONDS.toNanos(seconds));
+    }
+
+    private void append(int p) throws Exception {
+        BatchWriteBuilder builder = writer.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(p, p));
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    @Test
+    void testLatestSnapshotKeepsTableAndSchemaButPinsScansAndPartitions() throws Exception {
+        PaimonCatalogCache cache = cache(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+        Table base = cache.getTable(NAME);
+        PaimonSnapshot empty = cache.getSnapshot(NAME).getSnapshot();
+        Assertions.assertTrue(empty.isEmptyAtCapture());
+        append(1);
+        PaimonSnapshotCacheValue first = cache.getSnapshot(NAME);
+        append(2);
+        PaimonSnapshotCacheValue second = cache.getSnapshot(NAME);
+        Assertions.assertEquals(1, first.getSnapshot().getSnapshotId());
+        Assertions.assertEquals(2, second.getSnapshot().getSnapshotId());
+        Assertions.assertEquals(ImmutableSet.of("p=1"), first.getPartitionInfo().getNameToPartitionItem().keySet());
+        Assertions.assertEquals(ImmutableSet.of("p=1", "p=2"), second.getPartitionInfo().getNameToPartition().keySet());
+        Assertions.assertSame(base, cache.getTable(NAME));
+        Assertions.assertSame(first.getSnapshot().getOwner().schema(0), second.getSnapshot().getOwner().schema(0));
+        Assertions.assertEquals(1, first.getSnapshot().getTable().newReadBuilder().newScan().plan().splits().size());
+        DataSplit split = (DataSplit) first.getSnapshot().getTable().newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertEquals(1, split.snapshotId());
+        Assertions.assertTrue(empty.isEmptyAtCapture());
+    }
+
+    @Test
+    void testRollbackCanReuseSnapshotNumber() throws Exception {
+        PaimonCatalogCache cache = cache(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+        append(1);
+        append(2);
+        PaimonSnapshotCacheValue before = cache.getSnapshot(NAME);
+        writer.rollbackTo(1);
+        append(3);
+        PaimonSnapshotCacheValue after = cache.getSnapshot(NAME);
+        Assertions.assertEquals(before.getSnapshot().getSnapshotId(), after.getSnapshot().getSnapshotId());
+        Assertions.assertEquals(ImmutableSet.of("p=1", "p=2"), before.getPartitionInfo().getNameToPartition().keySet());
+        Assertions.assertEquals(ImmutableSet.of("p=1", "p=3"), after.getPartitionInfo().getNameToPartition().keySet());
+    }
+
+    @Test
+    void testSchemaChangeWithoutCommit() throws Exception {
+        PaimonCatalogCache cache = cache(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+        append(1);
+        PaimonSnapshot before = cache.getSnapshot(NAME).getSnapshot();
+        client.alterTable(ID, SchemaChange.addColumn("extra", DataTypes.STRING()), false);
+        PaimonSnapshot after = cache.getSnapshot(NAME).getSnapshot();
+        Assertions.assertEquals(before.getSnapshotId(), after.getSnapshotId());
+        Assertions.assertEquals(2, before.getTable().rowType().getFieldCount());
+        Assertions.assertEquals(3, after.getTable().rowType().getFieldCount());
+        Assertions.assertEquals(3, after.getOwner().schema(after.getSchemaId()).getSchema().size());
+    }
+
+    @Test
+    void testAccessExpiryAndTableGeneration() throws Exception {
+        append(1);
+        PaimonCatalogCache cache = cache(ImmutableMap.of(TABLE_TTL, "10", SNAPSHOT_TTL, "3", SCHEMA_TTL, "4"));
+        PaimonSnapshotCacheValue first = cache.getSnapshot(NAME);
+        PaimonSchemaCacheValue schema = first.getSnapshot().getOwner().schema(0);
+        append(2);
+        seconds = 2;
+        Assertions.assertSame(first, cache.getSnapshot(NAME));
+        seconds = 4;
+        Assertions.assertSame(first, cache.getSnapshot(NAME));
+        Assertions.assertNotSame(schema, first.getSnapshot().getOwner().schema(0));
+        seconds = 8;
+        PaimonSnapshotCacheValue second = cache.getSnapshot(NAME);
+        Assertions.assertEquals(2, second.getSnapshot().getSnapshotId());
+        Assertions.assertSame(first.getSnapshot().getOwner(), second.getSnapshot().getOwner());
+        seconds = 19;
+        Assertions.assertNotSame(second.getSnapshot().getOwner(), cache.getSnapshot(NAME).getSnapshot().getOwner());
+    }
+
+    @Test
+    void testInheritedSnapshotTtlAndExplicitOverride() throws Exception {
+        append(1);
+        PaimonCatalogCache inherited = cache(ImmutableMap.of(TABLE_TTL, "3"));
+        PaimonCatalogCache explicit = cache(ImmutableMap.of(TABLE_TTL, "3", SNAPSHOT_TTL, "-1"));
+        PaimonSnapshotCacheValue first = inherited.getSnapshot(NAME);
+        PaimonSnapshotCacheValue other = explicit.getSnapshot(NAME);
+        append(2);
+        seconds = 2;
+        inherited.getTable(NAME);
+        explicit.getTable(NAME);
+        seconds = 4;
+        Assertions.assertNotSame(first, inherited.getSnapshot(NAME));
+        Assertions.assertSame(other, explicit.getSnapshot(NAME));
+        seconds = 8;
+        Assertions.assertNotSame(other, explicit.getSnapshot(NAME));
+    }
+
+    @Test
+    void testDisabledTableAndSchemaPrecedence() throws Exception {
+        append(1);
+        PaimonCatalogCache disabled = cache(ImmutableMap.of(TABLE_TTL, "0", SNAPSHOT_TTL, "-1", SCHEMA_TTL, "-1"));
+        PaimonSnapshot first = disabled.getSnapshot(NAME).getSnapshot();
+        append(2);
+        Assertions.assertEquals(2, disabled.getSnapshot(NAME).getSnapshot().getSnapshotId());
+        Assertions.assertNotSame(first.getOwner().schema(0), first.getOwner().schema(0));
+        PaimonCatalogCache legacy = cache(ImmutableMap.of(TABLE_TTL, "-1", ExternalCatalog.SCHEMA_CACHE_TTL_SECOND, "0"));
+        PaimonSnapshot pinned = legacy.getSnapshot(NAME).getSnapshot();
+        Assertions.assertNotSame(pinned.getOwner().schema(0), pinned.getOwner().schema(0));
+        PaimonCatalogCache explicit = cache(ImmutableMap.of(SCHEMA_TTL, "-1", ExternalCatalog.SCHEMA_CACHE_TTL_SECOND, "0"));
+        PaimonSnapshot retained = explicit.getSnapshot(NAME).getSnapshot();
+        Assertions.assertSame(retained.getOwner().schema(0), retained.getOwner().schema(0));
+    }
+
+    @Test
+    void testCatalogAlterRestoreAndInvalidation() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        props.put("type", "paimon");
+        props.put("warehouse", warehouse.toUri().toString());
+        PaimonExternalCatalog catalog = Mockito.spy(new PaimonExternalCatalog(10, "test", null, props, ""));
+        Assertions.assertNull(catalog.configuredCache());
+        Map<String, String> settings = ImmutableMap.of(TABLE_TTL, "-1", SNAPSHOT_TTL, "-1", SCHEMA_TTL, "-1");
+        catalog.modifyCatalogProps(settings);
+        PaimonExternalCatalog restored = (PaimonExternalCatalog) GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(catalog), ExternalCatalog.class);
+        Assertions.assertEquals("-1", restored.cacheProperties().get(SNAPSHOT_TTL));
+        catalog.catalog = client;
+        Mockito.doReturn(auth).when(catalog).getExecutionAuthenticator();
+        PaimonMetadataCache manager = new PaimonMetadataCache(executor);
+        append(1);
+        PaimonSnapshotCacheValue first = manager.forCatalog(catalog).getSnapshot(NAME);
+        append(2);
+        manager.invalidateDbCache(10, "db");
+        Assertions.assertSame(first, manager.forCatalog(catalog).getSnapshot(NAME));
+        manager.invalidateDbCache(10, "local");
+        Assertions.assertEquals(2, manager.forCatalog(catalog).getSnapshot(NAME).getSnapshot().getSnapshotId());
+        append(3);
+        catalog.modifyCatalogProps(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+        Assertions.assertEquals(3, manager.forCatalog(catalog).getSnapshot(NAME).getSnapshot().getSnapshotId());
+        PaimonCatalogCache current = manager.forCatalog(catalog);
+        manager.invalidateCatalogCache(10);
+        Assertions.assertNotSame(current, manager.forCatalog(catalog));
+    }
+
+    @Test
+    void testCatalogLogReplayAndFailedAlter() throws Exception {
+        CatalogMgr mgr = new CatalogMgr();
+        CatalogLog create = new CatalogLog();
+        create.setCatalogId(10);
+        create.setCatalogName("test_ttl");
+        create.setProps(new HashMap<>(ImmutableMap.of("type", "paimon", "warehouse", warehouse.toUri().toString(),
+                TABLE_TTL, "30")));
+        mgr.replayCreateCatalog(create);
+        PaimonExternalCatalog catalog = (PaimonExternalCatalog) mgr.getCatalog(10);
+        Assertions.assertEquals("30", catalog.cacheProperties().get(TABLE_TTL));
+        CatalogLog alter = new CatalogLog();
+        alter.setCatalogId(10);
+        alter.setNewProps(ImmutableMap.of(SNAPSHOT_TTL, "0", SCHEMA_TTL, "-1"));
+        mgr.replayAlterCatalogProps(alter, null, true);
+        Assertions.assertEquals("0", catalog.cacheProperties().get(SNAPSHOT_TTL));
+        Assertions.assertEquals("-1", catalog.cacheProperties().get(SCHEMA_TTL));
+        Map<String, String> before = catalog.getProperties();
+        alter.setNewProps(ImmutableMap.of(TABLE_TTL, "0", SNAPSHOT_TTL, "-2"));
+        Assertions.assertThrows(DdlException.class, () -> mgr.replayAlterCatalogProps(alter, before, false));
+        Assertions.assertEquals(before, catalog.getProperties());
+        Assertions.assertEquals("30", catalog.cacheProperties().get(TABLE_TTL));
+        Assertions.assertEquals("0", catalog.cacheProperties().get(SNAPSHOT_TTL));
+    }
+
+    @Test
+    void testConcurrentCommitBetweenCaptureAndEnumeration() throws Exception {
+        append(1);
+        CountDownLatch captured = new CountDownLatch(1);
+        CountDownLatch committed = new CountDownLatch(1);
+        Catalog observed = Mockito.spy(client);
+        FileStoreTable base = (FileStoreTable) writer;
+        FileStoreTable watched = Mockito.spy(base);
+        Mockito.doAnswer(invocation -> {
+            captured.countDown();
+            Assertions.assertTrue(committed.await(15, TimeUnit.SECONDS));
+            return base.schemaManager();
+        }).when(watched).schemaManager();
+        Mockito.doReturn(watched).when(observed).getTable(ID);
+        PaimonCatalogCache cache = new PaimonCatalogCache(observed, PaimonExternalCatalog.PAIMON_FILESYSTEM,
+                auth, ImmutableMap.of(SNAPSHOT_TTL, "0"), executor, null);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try {
+            Future<PaimonSnapshotCacheValue> first = reader.submit(() -> cache.getSnapshot(NAME));
+            Assertions.assertTrue(captured.await(15, TimeUnit.SECONDS));
+            append(2);
+            committed.countDown();
+            PaimonSnapshotCacheValue pinned = first.get(15, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, pinned.getSnapshot().getSnapshotId());
+            Assertions.assertEquals(ImmutableSet.of("p=1"), pinned.getPartitionInfo().getNameToPartition().keySet());
+            Assertions.assertEquals(2, cache.getSnapshot(NAME).getSnapshot().getSnapshotId());
+            Mockito.verify(observed, Mockito.never()).listPartitions(ID);
+        } finally {
+            committed.countDown();
+            reader.shutdownNow();
+        }
+    }
+
+    @Test
+    void testPreparedSelectRebindsOnlyBetweenExecutions() throws Exception {
+        PaimonCatalogCache cache = cache(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+        PaimonExternalTable source = Mockito.mock(PaimonExternalTable.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(source.usesCatalogCacheTtl()).thenReturn(true);
+        Mockito.when(source.getName()).thenReturn("t");
+        Mockito.when(source.getDatabase().getFullName()).thenReturn("db");
+        Mockito.when(source.getDatabase().getCatalog().getName()).thenReturn("test");
+        Mockito.when(source.loadSnapshot(Mockito.any(), Mockito.any()))
+                .thenAnswer(ignored -> new PaimonMvccSnapshot(cache.getSnapshot(NAME)));
+        ConnectContext context = new ConnectContext();
+        try (StatementContext statement = new StatementContext(context, null)) {
+            context.setStatementContext(statement);
+            PrepareCommand prepare = new PrepareCommand("1", Mockito.mock(LogicalPlan.class),
+                    Collections.emptyList(), null);
+            context.addPreparedStatementContext("1", new PreparedStatementContext(prepare, context, statement, ""));
+            StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+            Mockito.when(executor.getContext()).thenReturn(context);
+            Mockito.doAnswer(ignored -> {
+                statement.getTables().put(Arrays.asList("test", "db", "t"), source);
+                statement.loadSnapshot(source, Optional.empty(), Optional.empty());
+                return null;
+            }).when(executor).execute();
+            ExecuteCommand execute = new ExecuteCommand("1", prepare, statement);
+            append(1);
+            execute.run(context, executor);
+            PaimonMvccSnapshot first = (PaimonMvccSnapshot) statement.getSnapshot(source).get();
+            append(2);
+            statement.loadSnapshot(source, Optional.empty(), Optional.empty());
+            Assertions.assertSame(first, statement.getSnapshot(source).get());
+            execute.run(context, executor);
+            PaimonMvccSnapshot second = (PaimonMvccSnapshot) statement.getSnapshot(source).get();
+            Assertions.assertEquals(1L, first.getSnapshotCacheValue().getSnapshot().getSnapshotId());
+            Assertions.assertEquals(2L, second.getSnapshotCacheValue().getSnapshot().getSnapshotId());
+            Mockito.verify(source, Mockito.times(2)).loadSnapshot(Mockito.any(), Mockito.any());
+        }
+    }
+
+    @Test
+    void testRefreshRetiresInFlightTableLoad() throws Exception {
+        append(1);
+        Catalog observed = Mockito.spy(client);
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+            loading.countDown();
+            Assertions.assertTrue(release.await(15, TimeUnit.SECONDS));
+            return writer;
+        }).doReturn(writer).when(observed).getTable(ID);
+        PaimonCatalogCache cache = new PaimonCatalogCache(observed, PaimonExternalCatalog.PAIMON_FILESYSTEM,
+                auth, ImmutableMap.of(TABLE_TTL, "-1"), executor, null);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try {
+            Future<PaimonSnapshotCacheValue> old = reader.submit(() -> cache.getSnapshot(NAME));
+            Assertions.assertTrue(loading.await(15, TimeUnit.SECONDS));
+            cache.invalidate(NAME::equals);
+            PaimonSnapshotCacheValue current = cache.getSnapshot(NAME);
+            release.countDown();
+            Assertions.assertNotSame(current.getSnapshot().getOwner(),
+                    old.get(15, TimeUnit.SECONDS).getSnapshot().getOwner());
+            Assertions.assertSame(current, cache.getSnapshot(NAME));
+            Mockito.verify(observed, Mockito.times(2)).getTable(ID);
+        } finally {
+            release.countDown();
+            reader.shutdownNow();
+        }
+    }
+
+    @Test
+    void testDorisCatalogWithLocalWarehouse() throws Exception {
+        Map<String, String> props = new HashMap<>();
+        props.put("type", "paimon");
+        props.put("warehouse", warehouse.toUri().toString());
+        props.put("use_meta_cache", "true");
+        props.put(TABLE_TTL, "-1");
+        props.put(SNAPSHOT_TTL, "-1");
+        PaimonExternalCatalog catalog = new PaimonExternalCatalog(212, "ttl_files", null, props, "");
+        catalog.setDefaultPropsIfMissing(false);
+        catalog.checkProperties();
+        try {
+            append(1);
+            PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+            PaimonExternalTable table = db.getTableNullable("t");
+            Assertions.assertNotNull(table);
+            Assertions.assertEquals(2, table.getFullSchema().size());
+            PaimonMvccSnapshot first = (PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.empty());
+            append(2);
+            Assertions.assertSame(first.getSnapshotCacheValue(),
+                    ((PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.empty())).getSnapshotCacheValue());
+            catalog.modifyCatalogProps(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+            PaimonMvccSnapshot second = (PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.empty());
+            Assertions.assertEquals(1, table.getNameToPartitionItems(Optional.of(first)).size());
+            Assertions.assertEquals(2, table.getNameToPartitionItems(Optional.of(second)).size());
+            append(3);
+            Assertions.assertEquals(3, table.getNameToPartitionItems(Optional.empty()).size());
+        } finally {
+            Env.getCurrentEnv().getExtMetaCacheMgr().removeCache(catalog.getId());
+            catalog.onClose();
+        }
+    }
+
+    @Test
+    void testInvalidTtl() {
+        for (String key : Arrays.asList(TABLE_TTL, SNAPSHOT_TTL, SCHEMA_TTL)) {
+            for (String bad : Arrays.asList("-2", "", "1.5", "abc", "9223372036854775808")) {
+                DdlException error = Assertions.assertThrows(DdlException.class,
+                        () -> PaimonCatalogCache.validate(ImmutableMap.of(key, bad)));
+                Assertions.assertTrue(error.getMessage().contains(key));
+            }
+        }
+    }
+}

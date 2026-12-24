@@ -47,13 +47,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 
 public class PaimonMetadataCache {
 
+    private final ConcurrentMap<Long, PaimonCatalogCache> catalogCaches = new ConcurrentHashMap<>();
+    private final ExecutorService executor;
     private final LoadingCache<PaimonSnapshotCacheKey, PaimonSnapshotCacheValue> snapshotCache;
 
     public PaimonMetadataCache(ExecutorService executor) {
+        this.executor = executor;
         CacheFactory snapshotCacheFactory = new CacheFactory(
                 OptionalLong.of(Config.external_cache_expire_time_seconds_after_access),
                 OptionalLong.of(Config.external_cache_refresh_time_minutes * 60),
@@ -61,6 +66,22 @@ public class PaimonMetadataCache {
                 true,
                 null);
         this.snapshotCache = snapshotCacheFactory.buildCache(key -> loadSnapshot(key), executor);
+    }
+
+    PaimonCatalogCache forCatalog(PaimonExternalCatalog catalog) {
+        PaimonCatalogCache cached = catalogCaches.get(catalog.getId());
+        if (cached != null && cached.matches(catalog.catalog, catalog.cacheProperties())) {
+            return cached;
+        }
+        // Never perform SDK I/O or acquire the catalog monitor under a map lock.
+        return catalogCaches.compute(catalog.getId(), (id, current) -> {
+            Map<String, String> properties = catalog.cacheProperties();
+            if (current != null && current.matches(catalog.catalog, properties)) {
+                return current;
+            }
+            return new PaimonCatalogCache(catalog.catalog, catalog.catalogType, catalog.getExecutionAuthenticator(),
+                    properties, executor, null);
+        });
     }
 
     @NotNull
@@ -85,6 +106,12 @@ public class PaimonMetadataCache {
         if (catalog == null) {
             throw new CacheException("catalog %s not found when getting paimon schema cache value",
                     null, nameMapping.getCtlId());
+        }
+        if (catalog instanceof PaimonExternalCatalog) {
+            PaimonCatalogCache configured = ((PaimonExternalCatalog) catalog).configuredCache();
+            if (configured != null) {
+                return configured.getSchema(nameMapping, schemaId);
+            }
         }
         ExternalSchemaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr().getSchemaCache(catalog);
         Optional<SchemaCacheValue> schemaCacheValue = cache.getSchemaValue(
@@ -130,12 +157,18 @@ public class PaimonMetadataCache {
     }
 
     public void invalidateCatalogCache(long catalogId) {
+        catalogCaches.remove(catalogId);
         snapshotCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getCtlId() == catalogId)
                 .forEach(snapshotCache::invalidate);
     }
 
     public void invalidateTableCache(ExternalTable dorisTable) {
+        PaimonCatalogCache cache = catalogCaches.get(dorisTable.getCatalog().getId());
+        if (cache != null) {
+            cache.invalidate(name -> name.getLocalDbName().equals(dorisTable.getDbName())
+                    && name.getLocalTblName().equals(dorisTable.getName()));
+        }
         snapshotCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getCtlId() == dorisTable.getCatalog().getId()
                         && key.getNameMapping().getLocalDbName().equals(dorisTable.getDbName())
@@ -144,6 +177,10 @@ public class PaimonMetadataCache {
     }
 
     public void invalidateDbCache(long catalogId, String dbName) {
+        PaimonCatalogCache cache = catalogCaches.get(catalogId);
+        if (cache != null) {
+            cache.invalidate(name -> name.getLocalDbName().equals(dbName));
+        }
         snapshotCache.asMap().keySet().stream()
                 .filter(key -> key.getNameMapping().getCtlId() == catalogId
                         && key.getNameMapping().getLocalDbName().equals(dbName))
@@ -151,6 +188,10 @@ public class PaimonMetadataCache {
     }
 
     public PaimonSnapshotCacheValue getPaimonSnapshot(ExternalTable dorisTable) {
+        PaimonCatalogCache cache = ((PaimonExternalCatalog) dorisTable.getCatalog()).configuredCache();
+        if (cache != null) {
+            return cache.getSnapshot(dorisTable.getOrBuildNameMapping());
+        }
         PaimonSnapshotCacheKey key = new PaimonSnapshotCacheKey(dorisTable.getOrBuildNameMapping());
         return snapshotCache.get(key);
     }

@@ -24,11 +24,25 @@ public class PaimonSnapshot {
     private final long snapshotId;
     private final long schemaId;
     private final Table table;
+    private final PaimonCatalogCache.TableEntry owner;
 
     public PaimonSnapshot(long snapshotId, long schemaId, Table table) {
+        this(snapshotId, schemaId, table, null);
+    }
+
+    PaimonSnapshot(long snapshotId, long schemaId, Table table, PaimonCatalogCache.TableEntry owner) {
+        this.owner = owner;
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.table = table;
+    }
+
+    PaimonCatalogCache.TableEntry getOwner() {
+        return owner;
+    }
+
+    public boolean isEmptyAtCapture() {
+        return owner != null && snapshotId == INVALID_SNAPSHOT_ID;
     }
 
     public long getSnapshotId() {

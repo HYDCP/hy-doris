@@ -19,7 +19,6 @@ package org.apache.doris.datasource.paimon.source;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TupleDescriptor;
-import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
@@ -33,6 +32,7 @@ import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonUtil;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.planner.PlanNodeId;
@@ -201,8 +201,8 @@ public class PaimonScanNode extends FileQueryScanNode {
     private void putHistorySchemaInfo(Long schemaId) {
         if (currentQuerySchema.putIfAbsent(schemaId, Boolean.TRUE) == null) {
             PaimonExternalTable table = (PaimonExternalTable) source.getTargetTable();
-            TableSchema tableSchema = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
-                    .getPaimonSchemaCacheValue(table.getOrBuildNameMapping(), schemaId).getTableSchema();
+            TableSchema tableSchema = table.getSchemaForSnapshot(source.getPinnedSnapshot(), schemaId)
+                    .getTableSchema();
             params.addToHistorySchemaInfo(PaimonUtil.getSchemaInfo(tableSchema));
         }
     }
@@ -405,6 +405,12 @@ public class PaimonScanNode extends FileQueryScanNode {
     @VisibleForTesting
     public List<org.apache.paimon.table.source.Split> getPaimonSplitFromAPI() throws UserException {
         Table paimonTable = getProcessedTable();
+        PaimonSnapshot pinned = source.getPinnedSnapshot();
+        // A concurrent first commit must not turn an empty statement snapshot into a non-empty scan.
+        if (getScanParams() == null && getQueryTableSnapshot() == null && pinned != null
+                && pinned.isEmptyAtCapture()) {
+            return Collections.emptyList();
+        }
         int[] projected = desc.getSlots().stream().mapToInt(
                 slot -> paimonTable.rowType()
                         .getFieldNames()

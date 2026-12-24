@@ -80,12 +80,21 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     private static final Logger LOG = LogManager.getLogger(PaimonExternalTable.class);
 
-    private final Table paimonTable;
+    private final Table legacyTable;
 
     public PaimonExternalTable(long id, String name, String remoteName, PaimonExternalCatalog catalog,
             PaimonExternalDatabase db) {
         super(id, name, remoteName, catalog, db, TableType.PAIMON_EXTERNAL_TABLE);
-        this.paimonTable = catalog.getPaimonTable(getOrBuildNameMapping());
+        this.legacyTable = catalog.hasPaimonCacheTtl() ? null : catalog.getPaimonTable(getOrBuildNameMapping());
+    }
+
+    public boolean usesCatalogCacheTtl() {
+        return ((PaimonExternalCatalog) getCatalog()).hasPaimonCacheTtl();
+    }
+
+    private Table baseTable() {
+        return usesCatalogCacheTtl()
+                ? ((PaimonExternalCatalog) getCatalog()).getPaimonTable(getOrBuildNameMapping()) : legacyTable;
     }
 
     public String getPaimonCatalogType() {
@@ -109,6 +118,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
         // Current limitation: cannot specify both table snapshot and scan parameters simultaneously.
         if (tableSnapshot.isPresent() || (scanParams.isPresent() && scanParams.get().isTag())) {
+            Table paimonTable = baseTable();
             // If a snapshot is specified,
             // use the specified snapshot and the corresponding schema(not the latest
             // schema).
@@ -125,6 +135,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
                         e);
             }
         } else if (scanParams.isPresent() && scanParams.get().isBranch()) {
+            Table paimonTable = baseTable();
             try {
                 String branch = PaimonUtil.resolvePaimonBranch(scanParams.get(), paimonTable);
                 Table table = ((PaimonExternalCatalog) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
@@ -211,7 +222,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     public long fetchRowCount() {
         makeSureInitialized();
         long rowCount = 0;
-        List<Split> splits = paimonTable.newReadBuilder().newScan().plan().splits();
+        List<Split> splits = baseTable().newReadBuilder().newScan().plan().splits();
         for (Split split : splits) {
             rowCount += split.rowCount();
         }
@@ -328,38 +339,49 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         PaimonSchemaCacheKey paimonSchemaCacheKey = (PaimonSchemaCacheKey) key;
         try {
             Table table = ((PaimonExternalCatalog) getCatalog()).getPaimonTable(getOrBuildNameMapping());
-            TableSchema tableSchema = ((DataTable) table).schemaManager().schema(paimonSchemaCacheKey.getSchemaId());
-            List<DataField> columns = tableSchema.fields();
-            List<Column> dorisColumns = Lists.newArrayListWithCapacity(columns.size());
-            Set<String> partitionColumnNames = Sets.newHashSet(tableSchema.partitionKeys());
-            List<Column> partitionColumns = Lists.newArrayList();
-            for (DataField field : columns) {
-                Column column = new Column(field.name().toLowerCase(),
-                        PaimonUtil.paimonTypeToDorisType(field.type()), true, null, true, field.description(), true,
-                        -1);
-                PaimonUtil.updatePaimonColumnUniqueId(column, field);
-                if (field.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
-                    column.setWithTZExtraInfo();
-                }
-                dorisColumns.add(column);
-                if (partitionColumnNames.contains(field.name())) {
-                    partitionColumns.add(column);
-                }
-            }
-            return Optional.of(new PaimonSchemaCacheValue(dorisColumns, partitionColumns, tableSchema));
+            return Optional.of(loadSchema(table, paimonSchemaCacheKey.getSchemaId()));
         } catch (Exception e) {
             throw new CacheException("failed to initSchema for: %s.%s.%s.%s",
                     null, getCatalog().getName(), key.getNameMapping().getLocalDbName(),
                     key.getNameMapping().getLocalTblName(),
                     paimonSchemaCacheKey.getSchemaId());
         }
+    }
 
+    static PaimonSchemaCacheValue loadSchema(Table table, long id) {
+        TableSchema tableSchema = ((DataTable) table).schemaManager().schema(id);
+        List<DataField> columns = tableSchema.fields();
+        List<Column> dorisColumns = Lists.newArrayListWithCapacity(columns.size());
+        Set<String> partitionColumnNames = Sets.newHashSet(tableSchema.partitionKeys());
+        List<Column> partitionColumns = Lists.newArrayList();
+        for (DataField field : columns) {
+            Column column = new Column(field.name().toLowerCase(),
+                    PaimonUtil.paimonTypeToDorisType(field.type()), true, null, true, field.description(), true,
+                    -1);
+            PaimonUtil.updatePaimonColumnUniqueId(column, field);
+            if (field.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+                column.setWithTZExtraInfo();
+            }
+            dorisColumns.add(column);
+            if (partitionColumnNames.contains(field.name())) {
+                partitionColumns.add(column);
+            }
+        }
+        return new PaimonSchemaCacheValue(dorisColumns, partitionColumns, tableSchema);
     }
 
     private PaimonSchemaCacheValue getPaimonSchemaCacheValue(Optional<MvccSnapshot> snapshot) {
         PaimonSnapshotCacheValue snapshotCacheValue = getOrFetchSnapshotCacheValue(snapshot);
+        PaimonSnapshot pinned = snapshotCacheValue.getSnapshot();
+        return getSchemaForSnapshot(pinned, pinned.getSchemaId());
+    }
+
+    public PaimonSchemaCacheValue getSchemaForSnapshot(PaimonSnapshot pinned, long id) {
+        if (pinned != null && pinned.getOwner() != null) {
+            return pinned.getOwner().schema(id);
+        }
         return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
-                .getPaimonSchemaCacheValue(getOrBuildNameMapping(), snapshotCacheValue.getSnapshot().getSchemaId());
+                .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
     }
 
     private PaimonSnapshotCacheValue getOrFetchSnapshotCacheValue(Optional<MvccSnapshot> snapshot) {
@@ -378,11 +400,12 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     @Override
     public String getComment() {
-        return paimonTable.comment().isPresent() ? paimonTable.comment().get() : "";
+        return baseTable().comment().orElse("");
     }
 
     public Map<String, String> getTableProperties() {
 
+        Table paimonTable = baseTable();
         if (paimonTable instanceof DataTable) {
             DataTable dataTable = (DataTable) paimonTable;
             Map<String, String> properties = new LinkedHashMap<>(dataTable.coreOptions().toMap());
@@ -400,6 +423,6 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     @Override
     public boolean isPartitionedTable() {
         makeSureInitialized();
-        return !paimonTable.partitionKeys().isEmpty();
+        return !baseTable().partitionKeys().isEmpty();
     }
 }
