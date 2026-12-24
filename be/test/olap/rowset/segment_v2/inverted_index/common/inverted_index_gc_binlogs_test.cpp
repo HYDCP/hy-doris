@@ -252,7 +252,7 @@ TEST_F(IndexGcBinglogsTest, gc_binlogs_skips_stale_restore_epoch_even_at_same_ve
         Block block = _tablet_schema->create_block();
         auto columns = block.mutate_columns();
         vectorized::Field key = static_cast<int32_t>(ver);
-        vectorized::Field v1 = "v" + std::to_string(ver);
+        vectorized::Field v1 {"v" + std::to_string(ver)};
         columns[0]->insert(key);
         columns[1]->insert(v1);
         EXPECT_TRUE(rowset_writer->add_block(&block).ok());
