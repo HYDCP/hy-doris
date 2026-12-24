@@ -389,9 +389,7 @@ public class BindExpression implements AnalysisRuleFactory {
         // bind slot by child.output first
         Scope childOutput = toScope(cascadesContext, childPlan.getOutput());
         // then bind slot by child.children.output
-        Supplier<Scope> childChildrenOutput = Suppliers.memoize(() ->
-                toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(childPlan.children()))
-        );
+        Supplier<Scope> childChildrenOutput = Suppliers.memoize(() -> selectInputScope(cascadesContext, childPlan));
         LogicalHaving<Plan> boundHaving = bindHavingByScopes(having, having.child(),
                 cascadesContext, childOutput, childChildrenOutput);
         if (!SqlModeHelper.hasOnlyFullGroupBy() && childPlan instanceof LogicalProject) {
@@ -437,8 +435,7 @@ public class BindExpression implements AnalysisRuleFactory {
 
         // keep same behavior as mysql
         Supplier<CustomSlotBinderAnalyzer> bindByAggChild = Suppliers.memoize(() -> {
-            Scope aggChildOutputScope
-                    = toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(aggregate.children()));
+            Scope aggChildOutputScope = selectInputScope(cascadesContext, aggregate);
             return (analyzer, unboundSlot) -> analyzer.bindSlotByScope(unboundSlot, aggChildOutputScope);
         });
 
@@ -1010,8 +1007,7 @@ public class BindExpression implements AnalysisRuleFactory {
         Scope inputScope = toScope(cascadesContext, inputSlots);
 
         final Plan finalInput = input;
-        Supplier<Scope> inputChildrenScope = Suppliers.memoize(
-                () -> toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(finalInput.children())));
+        Supplier<Scope> inputChildrenScope = Suppliers.memoize(() -> selectInputScope(cascadesContext, finalInput));
         SimpleExprAnalyzer bindInInputScopeThenInputChildScope = buildCustomSlotBinderAnalyzer(
                 sort, cascadesContext, inputScope, true, false,
                 (self, unboundSlot) -> {
@@ -1126,6 +1122,18 @@ public class BindExpression implements AnalysisRuleFactory {
         }
         expression.children().forEach(e -> checkBoundExceptLambda(e, plan));
         return expression;
+    }
+
+    private Scope selectInputScope(CascadesContext cascadesContext, Plan plan) {
+        // ORDER BY and HAVING can look past the SELECT list. Only bindProject creates an unqualified
+        // generator slot. It is internal, while FROM and LATERAL VIEW outputs are SQL-visible.
+        if (plan.arity() == 1 && plan.child(0) instanceof LogicalGenerate) {
+            LogicalGenerate<?> generate = (LogicalGenerate<?>) plan.child(0);
+            if (generate.getGeneratorOutput().get(0).getQualifier().isEmpty()) {
+                return toScope(cascadesContext, generate.child().getOutput());
+            }
+        }
+        return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(plan.children()));
     }
 
     private Scope toScope(CascadesContext cascadesContext, List<? extends Slot> slots) {

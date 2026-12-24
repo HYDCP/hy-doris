@@ -110,6 +110,51 @@ suite("test_unnest_array") {
         LATERAL VIEW EXPLODE(t.nums, t.codes) u AS n, code ORDER BY u.n
     """
     assertEquals([["1", "001"], ["2", "002"]], explodedPairs)
+
+    // The comma joins a with the whole right-hand relation. Only u is null-extended.
+    def rightRows = sql """
+        SELECT a.k, u.x, b.z
+        FROM (SELECT 'a1' AS k UNION ALL SELECT 'a2') a,
+             UNNEST(['x']) u(x) RIGHT JOIN (SELECT 'z' AS z) b ON FALSE
+        ORDER BY a.k
+    """
+    assertEquals([["a1", null, "z"], ["a2", null, "z"]], rightRows)
+    def semiRows = sql """
+        SELECT * FROM (SELECT 'a1' AS k UNION ALL SELECT 'a2') a,
+             UNNEST(['x']) u(x) RIGHT SEMI JOIN (SELECT 'x' AS z) b ON u.x = b.z
+        ORDER BY a.k
+    """
+    assertEquals([["a1", "x"], ["a2", "x"]], semiRows)
+    test {
+        sql "SELECT * FROM (SELECT 10 k) a, UNNEST([1]) u(x) JOIN (SELECT 10 k) b USING(k)"
+        exception "Unknown column 'k'"
+    }
+    test {
+        sql "SELECT * FROM (SELECT 10 k) a, UNNEST([1]) u(x) JOIN (SELECT 10 z) b ON a.k = b.z"
+        exception "Unknown column 'k'"
+    }
+
+    // A real source column can have the same name as the temporary SELECT UNNEST slot.
+    def sortedCodes = sql '''
+        SELECT UNNEST(arr) AS v
+        FROM (SELECT 1 AS `$c$1`, ['009'] AS arr UNION ALL SELECT 2, ['001']) t
+        ORDER BY `$c$1` LIMIT 1
+    '''
+    assertEquals([["009"]], sortedCodes)
+    def filteredCodes = sql '''
+        SELECT UNNEST(arr) AS v
+        FROM (SELECT 1 AS `$c$1`, ['009'] AS arr UNION ALL SELECT 2, ['001']) t
+        HAVING `$c$1` = 1 ORDER BY v
+    '''
+    assertEquals([["009"]], filteredCodes)
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v ORDER BY `$c$1`'
+        exception "Unknown column"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v HAVING `$c$1` = 1'
+        exception "Unknown column"
+    }
     test {
         sql "SELECT UNNEST(42)"
         exception "UNNEST requires an ARRAY"

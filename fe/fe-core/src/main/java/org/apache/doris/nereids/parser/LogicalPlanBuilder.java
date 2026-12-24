@@ -3325,10 +3325,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         LogicalPlan left = inputPlan;
         for (RelationContext relation : relations) {
             // build left deep join tree
-            if (left != null && relation.relationPrimary() instanceof DorisParser.UnnestFunctionContext) {
-                // FROM t, UNNEST(t.arr) binds the argument against t before any following joins.
-                left = withJoinRelations(withUnnest(left,
-                        (DorisParser.UnnestFunctionContext) relation.relationPrimary()), relation);
+            // JOIN binds more tightly than a comma. Only a bare UNNEST can consume the preceding
+            // relations directly. Otherwise build the entire right-hand join in its own scope.
+            if (left != null && relation.relationPrimary() instanceof DorisParser.UnnestFunctionContext
+                    && relation.joinRelation().isEmpty()) {
+                left = withUnnest(left, (DorisParser.UnnestFunctionContext) relation.relationPrimary());
                 continue;
             }
             LogicalPlan right = withJoinRelations(visitRelation(relation), relation);

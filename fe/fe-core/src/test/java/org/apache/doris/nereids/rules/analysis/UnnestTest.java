@@ -20,10 +20,13 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SplitByString;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -109,6 +112,46 @@ class UnnestTest extends TestWithFeService {
             LogicalGenerate<?> generate = singleGenerate(plan);
             Assertions.assertEquals("codes", generate.getInputSlots().iterator().next().getName());
         }
+    }
+
+    @Test
+    void testCommaDoesNotChangeJoinScope() {
+        String from = "select * from (select 10 k) a, unnest([1]) u(x) ";
+        for (String join : new String[] {"right join", "full join", "right semi join", "right anti join"}) {
+            Plan plan = analyze(from + join + " (select 2 z) b on u.x = b.z");
+            Assertions.assertTrue(singleGenerate(plan).child() instanceof LogicalOneRowRelation, join);
+            Assertions.assertTrue(plan.anyMatch(p -> p instanceof LogicalJoin
+                    && ((LogicalJoin<?, ?>) p).getJoinType() == JoinType.CROSS_JOIN), join);
+            Assertions.assertEquals("k", plan.getOutput().get(0).getName(), join);
+        }
+        for (String sql : new String[] {from + "join (select 10 k) b using(k)",
+                from + "join (select 10 z) b on a.k = b.z",
+                "select * from orgs a, unnest(a.codes) u(x) join orgs b on u.x = b.region_num"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("Unknown column"), sql);
+        }
+        singleGenerate(analyze("select u.x from orgs a cross join unnest(a.codes) u(x)"
+                + " join orgs b on u.x = b.region_num"));
+    }
+
+    @Test
+    void testUnnestInternalSlotIsNotInScope() {
+        String query = "select unnest(arr) as v from (select 1 as `$c$1`, [9] as arr union all select 2, [1]) t";
+        for (String key : new String[] {"`$c$1`", "t.`$c$1`"}) {
+            Plan plan = analyze(query + " order by " + key + " limit 1");
+            List<LogicalSort<?>> sorts = plan.collectToList(LogicalSort.class::isInstance);
+            Assertions.assertEquals(1, sorts.size());
+            Assertions.assertEquals(singleGenerate(plan).child().getOutput().get(0),
+                    sorts.get(0).getOrderKeys().get(0).getExpr(), key);
+        }
+        for (String clause : new String[] {"order by `$c$1`", "having `$c$1` = 1"}) {
+            String sql = "select unnest([1,2]) as v " + clause;
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("Unknown column"), sql);
+        }
+        singleGenerate(analyze(query + " having `$c$1` = 1 order by v"));
+        singleGenerate(analyze("select id from orgs lateral view explode(codes) u as code order by u.code"));
+        singleGenerate(analyze("select id from orgs, unnest(codes) u(code) order by u.code"));
     }
 
     @Test
