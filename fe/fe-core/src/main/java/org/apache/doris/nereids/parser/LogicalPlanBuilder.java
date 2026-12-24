@@ -2108,6 +2108,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public Expression visitFunctionCallExpression(DorisParser.FunctionCallExpressionContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.functionIdentifier().functionNameIdentifier().getText();
+            if (ctx.functionIdentifier().dbName == null && functionName.equalsIgnoreCase("unnest")) {
+                checkUnnestContext(ctx);
+            }
             boolean isDistinct = ctx.DISTINCT() != null;
             List<Expression> params = Lists.newArrayList();
             params.addAll(visit(ctx.funcExpression(), Expression.class));
@@ -2117,17 +2120,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<UnboundStar> unboundStars = ExpressionUtils.collectAll(params, UnboundStar.class::isInstance);
             if (!unboundStars.isEmpty()) {
                 if (ctx.functionIdentifier().dbName == null && functionName.equalsIgnoreCase("count")) {
-                    if (unboundStars.size() > 1) {
-                        throw new ParseException(
-                                "'*' can only be used once in conjunction with COUNT: " + functionName, ctx);
+                    // COUNT(*) constructs a zero-argument Count. Never discard other arguments or DISTINCT.
+                    if (params.size() != 1 || !(params.get(0) instanceof UnboundStar) || isDistinct) {
+                        throw new ParseException("COUNT(*) requires '*' as its only argument without DISTINCT", ctx);
                     }
                     if (!unboundStars.get(0).getQualifier().isEmpty()) {
                         throw new ParseException("'*' can not has qualifier: " + unboundStars.size(), ctx);
                     }
                     if (ctx.windowSpec() != null) {
-                        if (isDistinct) {
-                            throw new ParseException("DISTINCT not allowed in analytic function: " + functionName, ctx);
-                        }
                         return withWindowSpec(ctx.windowSpec(), new Count());
                     }
                     return new Count();
@@ -2148,6 +2148,19 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 return function;
             }
         });
+    }
+
+    private void checkUnnestContext(DorisParser.FunctionCallExpressionContext ctx) {
+        // Predicate splitting and constant folding can drop an operand before binding. Stop at the
+        // current query so that independent IN (SELECT UNNEST(...)) predicates remain valid.
+        for (ParserRuleContext parent = ctx.getParent(); parent != null && !(parent instanceof QueryContext);
+                parent = parent.getParent()) {
+            if ((parent instanceof LogicalBinaryContext
+                    && ((LogicalBinaryContext) parent).operator.getType() != DorisParser.XOR)
+                    || (parent instanceof DorisParser.DoublePipesContext && !SqlModeHelper.hasPipeAsConcat())) {
+                throw new ParseException("UNNEST is not supported inside AND/OR", ctx);
+            }
+        }
     }
 
     /**

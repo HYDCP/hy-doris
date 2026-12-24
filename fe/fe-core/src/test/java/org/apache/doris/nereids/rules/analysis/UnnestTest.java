@@ -102,12 +102,50 @@ class UnnestTest extends TestWithFeService {
         for (String sql : new String[] {"select id, unnest(codes) as code from orgs",
                 "select id, u.code from orgs, unnest(orgs.codes) as u(code)",
                 "select id, u.code from orgs cross join unnest(orgs.codes) u(code)",
+                "select id, u.code from orgs lateral view unnest(codes) u as code",
                 "select id, u.code from orgs lateral view explode(codes) u as code"}) {
             Plan plan = analyze(sql);
             Assertions.assertEquals(2, plan.getOutput().size());
             LogicalGenerate<?> generate = singleGenerate(plan);
             Assertions.assertEquals("codes", generate.getInputSlots().iterator().next().getName());
         }
+    }
+
+    @Test
+    void testSingleArrayColumnAliases() {
+        for (String sql : new String[] {"select * from unnest([1]) u(a,b)",
+                "select * from orgs, unnest(codes) u(a,b)",
+                "select * from orgs cross join unnest(codes) u(a,b)",
+                "select * from orgs lateral view UnNeSt(codes) u as a,b",
+                "select * from orgs lateral view unnest(array(struct(1,2))) u as a,b",
+                "select * from orgs lateral view explode(codes) e as c lateral view unnest(codes) u as a,b"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("exactly one column alias"), sql);
+        }
+        Plan plan = analyze("select u.a, u.b from orgs lateral view explode(codes, codes) u as a,b");
+        Assertions.assertEquals(2, singleGenerate(plan).getGenerators().get(0).arity());
+        Assertions.assertEquals("a", plan.getOutput().get(0).getName());
+        Assertions.assertEquals("b", plan.getOutput().get(1).getName());
+    }
+
+    @Test
+    void testUnnestEvaluationScope() {
+        for (String sql : new String[] {"select if(false, unnest([]), 1)",
+                "select if(true, 1, unnest([1,2]) + 1)",
+                "select case when id = 1 then unnest(codes) else 'x' end from orgs",
+                "select coalesce(3, unnest([]))", "select ifnull(1, unnest([1,2]))",
+                "select nullif(1, unnest([1,2]))", "select false and unnest([true,false])",
+                "select true or unnest([true,false])", "select true or unnest([1,2]) = 1",
+                "select id from orgs where false and unnest([true,false])",
+                "select id from orgs where true or (UnNeSt(codes) = '001')",
+                "select array_map(x -> unnest(x), [[1,2],[3]])",
+                "select array_map(x -> x + unnest([1,2]), [3,4])"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST is not supported in"), sql);
+        }
+        singleGenerate(analyze("select unnest(if(id = 1, codes, [])) from orgs"));
+        singleGenerate(analyze("select unnest(array_map(x -> x + 1, [1,2]))"));
+        singleGenerate(analyze("select coalesce(unnest([1,null]), 0)"));
     }
 
     @Test
@@ -120,7 +158,7 @@ class UnnestTest extends TestWithFeService {
     @Test
     void testInvalidPlacementAndArguments() {
         for (String sql : new String[] {"select unnest(1)", "select unnest([1]), unnest([2])",
-                "select unnest(unnest([[1]]))", "select * from unnest([1]) u(a,b)",
+                "select unnest(unnest([[1]]))",
                 "select unnest([1], [2])", "select * from unnest([1],[2]) u(a,b)",
                 "select unnest(map(1,2))", "select unnest(to_bitmap(1))",
                 "select * from unnest([1]) with ordinality",

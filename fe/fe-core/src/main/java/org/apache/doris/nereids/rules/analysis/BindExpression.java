@@ -42,6 +42,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BoundStar;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -60,8 +61,12 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StructElement;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -261,6 +266,10 @@ public class BindExpression implements AnalysisRuleFactory {
             }
             Function generator = (Function) boundGenerator;
             if (generator instanceof Unnest) {
+                // LATERAL VIEW bypasses the FROM UNNEST alias check. Even a STRUCT element is one column.
+                if (i < generate.getExpandColumnAlias().size() && generate.getExpandColumnAlias().get(i).size() > 1) {
+                    throw new AnalysisException("UNNEST of one ARRAY requires exactly one column alias");
+                }
                 generator = lowerUnnest((Unnest) generator, cascadesContext);
             }
             boundGenerators.add(generator);
@@ -699,7 +708,10 @@ public class BindExpression implements AnalysisRuleFactory {
             return project.withProjects(projects);
         }
         // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
-        List<Unnest> unnests = ExpressionUtils.collectToList(projects, Unnest.class::isInstance);
+        List<Unnest> unnests = new ArrayList<>(1);
+        for (NamedExpression projectExpr : projects) {
+            collectProjectUnnests(projectExpr, unnests);
+        }
         if (unnests.size() != 1) {
             throw new AnalysisException("Only one UNNEST is supported per SELECT list");
         }
@@ -711,6 +723,31 @@ public class BindExpression implements AnalysisRuleFactory {
                 ImmutableList.of(output), project.child());
         return project.withProjectsAndChild(
                 ExpressionUtils.replaceNamedExpressions(projects, ImmutableMap.of(unnest, output)), generate);
+    }
+
+    private void collectProjectUnnests(Expression expr, List<Unnest> unnests) {
+        if (expr instanceof Unnest) {
+            unnests.add((Unnest) expr);
+            return;
+        }
+        // Generate runs before the projection. Hoisting a conditional branch can change the row count
+        // even when it is not taken, and a lambda body must be evaluated in its own scope.
+        boolean conditional = expr instanceof If || expr instanceof Coalesce || expr instanceof Nvl
+                || expr instanceof NullIf;
+        for (int i = 0; i < expr.arity(); i++) {
+            Expression child = expr.child(i);
+            if (expr instanceof CaseWhen || (conditional && i > 0)) {
+                if (child.containsType(Unnest.class)) {
+                    throw new AnalysisException("UNNEST is not supported in conditional branches");
+                }
+            } else if (expr instanceof Lambda && i == 0) {
+                if (child.containsType(Unnest.class)) {
+                    throw new AnalysisException("UNNEST is not supported in a lambda body");
+                }
+            } else {
+                collectProjectUnnests(child, unnests);
+            }
+        }
     }
 
     private Explode lowerUnnest(Unnest unnest, CascadesContext cascadesContext) {

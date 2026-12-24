@@ -131,6 +131,18 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testCountStarMustBeTheOnlyArgument() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : new String[] {"select count(*, unnest([1,2]))", "select count(unnest([1,2]), *)",
+                "select count(*, 1)", "select count(*, *)", "select count(distinct *)",
+                "select count(*, 1) over ()"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("only argument"), sql);
+        }
+        parser.parseSingle("select count(*), count(all *), count(distinct k), count(*) over () from t");
+    }
+
+    @Test
     public void testParseWindowFunctions() {
         NereidsParser nereidsParser = new NereidsParser();
         LogicalPlan logicalPlan;

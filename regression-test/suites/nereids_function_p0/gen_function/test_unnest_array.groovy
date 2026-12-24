@@ -92,6 +92,24 @@ suite("test_unnest_array") {
     order_qt_split_column """
         SELECT id, UNNEST(STRING_TO_ARRAY(dept_code_lv1, ', ')) AS code FROM test_unnest_orgs ORDER BY id, code
     """
+
+    def lateralCodes = sql """
+        SELECT u.code FROM test_unnest_orgs t LATERAL VIEW UNNEST(t.codes) u AS code
+        WHERE t.id = 1 ORDER BY u.code
+    """
+    assertEquals([["001"], ["002"], ["002"]], lateralCodes)
+    // A single ARRAY of STRUCT produces one column. Multi-array EXPLODE still exposes both aliases.
+    def structItems = sql """
+        SELECT struct_element(u.item, 'k'), struct_element(u.item, 'v')
+        FROM (SELECT ARRAY(NAMED_STRUCT('k', 'key', 'v', '001')) AS items) t
+        LATERAL VIEW UNNEST(t.items) u AS item ORDER BY 1, 2
+    """
+    assertEquals([["key", "001"]], structItems)
+    def explodedPairs = sql """
+        SELECT u.n, u.code FROM (SELECT ['1', '2'] AS nums, ['001', '002'] AS codes) t
+        LATERAL VIEW EXPLODE(t.nums, t.codes) u AS n, code ORDER BY u.n
+    """
+    assertEquals([["1", "001"], ["2", "002"]], explodedPairs)
     test {
         sql "SELECT UNNEST(42)"
         exception "UNNEST requires an ARRAY"
@@ -103,5 +121,49 @@ suite("test_unnest_array") {
     test {
         sql "SELECT * FROM UNNEST([1]) AS u(code, extra)"
         exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT * FROM test_unnest_orgs t LATERAL VIEW UNNEST(t.codes) u AS code, extra"
+        exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT * FROM (SELECT 1) t LATERAL VIEW UNNEST(ARRAY(STRUCT(1, 2))) u AS a, b"
+        exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT COUNT(*, UNNEST([1, 2]))"
+        exception "requires '*' as its only argument"
+    }
+    test {
+        sql "SELECT COUNT(UNNEST([1, 2]), *) OVER ()"
+        exception "requires '*' as its only argument"
+    }
+    test {
+        sql "SELECT CASE WHEN FALSE THEN UNNEST([1, 2]) ELSE 3 END"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT IF(FALSE, UNNEST([]), 1)"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT COALESCE(3, UNNEST([]))"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT ARRAY_MAP(x -> UNNEST(x), [[1, 2], [3]])"
+        exception "UNNEST is not supported in a lambda body"
+    }
+    test {
+        sql "SELECT FALSE AND UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
+    }
+    test {
+        sql "SELECT TRUE OR UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
+    }
+    test {
+        sql "SELECT id FROM test_unnest_orgs WHERE FALSE AND UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
     }
 }
