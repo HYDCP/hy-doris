@@ -335,7 +335,7 @@ suite("test_paimon_catalog", "p0,external,doris,external_docker,external_docker_
         try {
             sql "set enable_preload_external_metadata=true"
             sql "set enable_paimon_snapshot_preload=false"
-            assertEquals(expected, sql("${mixedQuery} order by k, scan_src"))
+            assertEquals(expected, sql("select k, scan_src from (${mixedQuery}) u order by k, scan_src"))
             sql "set enable_paimon_snapshot_preload=true"
             sql """ create table snapshot_result properties ("replication_num" = "1") as ${mixedQuery} """
             assertEquals(expected, sql("select k, scan_src from snapshot_result order by k, scan_src"))
