@@ -251,6 +251,46 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testLeadingKeepsUnnestWithoutOutputReference() {
+        for (String join : new String[] {", ", " cross join "}) {
+            singleGenerate(analyze("select /*+ LEADING(a b c) */ count(*) from (select 1 k) a"
+                    + join + "(select 2 k) b" + join + "unnest(array(a.k,b.k)) u(v)" + join + "(select 3 k) c"));
+        }
+    }
+
+    @Test
+    void testSqlCacheKeepsUnnestBeforeNullFolding() {
+        boolean previous = connectContext.getSessionVariable().isEnableSqlCache();
+        try {
+            connectContext.getSessionVariable().setEnableSqlCache(true);
+            singleGenerate(analyze("select (unnest([1,2]) + null) + rand() as v"));
+            Assertions.assertTrue(connectContext.getStatementContext().getSqlCacheContext().get()
+                    .isCannotProcessExpression());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> analyze("select if(true, (unnest([1,2]) + null) + rand(), 0)"));
+        } finally {
+            connectContext.getSessionVariable().setEnableSqlCache(previous);
+        }
+    }
+
+    @Test
+    void testUnnestAggregateEvaluationOrder() {
+        long previous = connectContext.getSessionVariable().getSqlMode();
+        try {
+            connectContext.getSessionVariable().setSqlMode(0);
+            for (String sql : new String[] {"select unnest([7,7]) as v, count(*) as n from (select 1 k) t",
+                    "select unnest([7,7]) + sum(id) from orgs", "select sum(unnest([1,2]))"}) {
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+                Assertions.assertTrue(error.getMessage().contains("UNNEST and aggregate functions"), sql);
+            }
+            singleGenerate(analyze("select unnest([7,7]), n from (select count(*) n from orgs) t"));
+            singleGenerate(analyze("select count(*) from unnest([7,7]) u(v)"));
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(previous);
+        }
+    }
+
+    @Test
     void testUnnestWindowEvaluationOrder() {
         for (String sql : new String[] {"select unnest([1,2]), count(*) over ()",
                 "select row_number() over (order by id), unnest(codes) from orgs",

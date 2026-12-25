@@ -61,6 +61,12 @@ suite("test_unnest_array") {
     // Each field alone can match. Overlapping matches and duplicate parameters must not duplicate row 7.
     def orgList = """(SELECT UNNEST(STRING_TO_ARRAY(
             REPLACE(REPLACE('[001, 002, 002]', '[', ''), ']', ''), ', ')))"""
+    // A separate IN subquery may expand a list inside a conditional filter on an aggregate query.
+    def filteredCount = sql """
+        SELECT CAST(COUNT(*) AS STRING) FROM test_unnest_orgs
+        WHERE CASE WHEN '001' = '空值' THEN TRUE ELSE dept_code_lv1 IN ${orgList} END
+    """
+    assertEquals([["2"]], filteredCount)
     order_qt_six_in """
         SELECT id FROM test_unnest_orgs
         WHERE dept_code_lv1 IN ${orgList} OR region_num IN ${orgList}
@@ -284,6 +290,68 @@ suite("test_unnest_array") {
         FROM UNNEST(ARRAY(CAST('2025-05-29' AS DATE))) u(unnest) ORDER BY 1
     """
     assertEquals([["2025"]], years)
+
+    // The generated column is unused, but LEADING must preserve the number of rows.
+    def leadingCount = sql """
+        SELECT /*+ LEADING(a b c) */ CAST(COUNT(*) AS STRING)
+        FROM (SELECT 1 k) a, (SELECT 2 k) b, UNNEST(ARRAY(a.k, b.k)) u(v), (SELECT 3 k) c
+    """
+    assertEquals([["2"]], leadingCount)
+    def leadingRows = sql """
+        SELECT /*+ LEADING(a b c) */ CAST(a.k + b.k + c.k AS STRING)
+        FROM (SELECT 1 k) a CROSS JOIN (SELECT 2 k) b
+        CROSS JOIN UNNEST(ARRAY(a.k, b.k)) u(v) CROSS JOIN (SELECT 3 k) c ORDER BY 1
+    """
+    assertEquals([["6"], ["6"]], leadingRows)
+
+    def previousCache = sql("SELECT @@enable_sql_cache")[0][0]
+    try {
+        sql "SET enable_sql_cache = true"
+        def nullRows = sql "SELECT (UNNEST([1, 2]) + NULL) + RAND() AS v ORDER BY v"
+        assertEquals([[null], [null]], nullRows)
+        def emptyRows = sql "SELECT (UNNEST(CAST([] AS ARRAY<INT>)) + NULL) + RAND() AS v"
+        assertEquals([], emptyRows)
+        test {
+            sql "SELECT IF(TRUE, (UNNEST([1, 2]) + NULL) + RAND(), 0)"
+            exception "UNNEST is not supported in conditional branches"
+        }
+    } finally {
+        sql "SET enable_sql_cache = ${previousCache}"
+    }
+
+    def previousMode = sql("SELECT @@sql_mode")[0][0]
+    try {
+        sql "SET sql_mode = ''"
+        test {
+            sql "SELECT UNNEST([7, 7]) AS v, COUNT(*) AS n FROM (SELECT 1 AS k) t"
+            exception "UNNEST and aggregate functions"
+        }
+        def beforeExpansion = sql """
+            SELECT CAST(UNNEST([7, 7]) AS STRING) AS v, CAST(n AS STRING)
+            FROM (SELECT COUNT(*) AS n FROM (SELECT 1 AS k) t) s ORDER BY v
+        """
+        assertEquals([["7", "1"], ["7", "1"]], beforeExpansion)
+        assertEquals([["2"]], sql("SELECT CAST(COUNT(*) AS STRING) FROM UNNEST([7, 7]) u(v)"))
+    } finally {
+        sql "SET sql_mode = '${previousMode}'"
+    }
+
+    test {
+        sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"
+        exception "UNNEST is not supported in both BETWEEN bounds"
+    }
+    test {
+        sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND UNNEST([1, 2])"
+        exception "UNNEST is not supported in both BETWEEN bounds"
+    }
+    test {
+        sql 'SELECT *, ``.UNNEST([1, 2]) AS v'
+        exception "UNNEST cannot have an empty database name"
+    }
+    test {
+        sql 'SELECT TRUE OR ``.UNNEST([TRUE, FALSE])'
+        exception "UNNEST cannot have an empty database name"
+    }
 
     test {
         sql "SELECT FALSE AND UNNEST([TRUE, FALSE])"

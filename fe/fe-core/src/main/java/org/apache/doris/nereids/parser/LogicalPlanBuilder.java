@@ -1503,9 +1503,13 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     private boolean hasUnnestProjection(LogicalProject<?> project) {
-        return ExpressionUtils.anyMatch(project.getProjects(), expr -> expr.anyMatch(node ->
-                node instanceof UnboundFunction && ((UnboundFunction) node).getDbName() == null
-                        && ((UnboundFunction) node).getName().equalsIgnoreCase("unnest")));
+        return ExpressionUtils.anyMatch(project.getProjects(), this::containsUnnest);
+    }
+
+    private boolean containsUnnest(Expression expression) {
+        return expression.anyMatch(node -> node instanceof UnboundFunction
+                && ((UnboundFunction) node).getDbName() == null
+                && ((UnboundFunction) node).getName().equalsIgnoreCase("unnest"));
     }
 
     @Override
@@ -2133,8 +2137,15 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public Expression visitFunctionCallExpression(DorisParser.FunctionCallExpressionContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.functionIdentifier().functionNameIdentifier().getText();
-            if (ctx.functionIdentifier().dbName == null && functionName.equalsIgnoreCase("unnest")) {
-                checkUnnestContext(ctx);
+            String dbName = ctx.functionIdentifier().dbName == null ? null : ctx.functionIdentifier().dbName.getText();
+            if (functionName.equalsIgnoreCase("unnest")) {
+                // The registry treats an empty database name as an unqualified builtin.
+                if ("".equals(dbName)) {
+                    throw new ParseException("UNNEST cannot have an empty database name", ctx);
+                }
+                if (dbName == null) {
+                    checkUnnestContext(ctx);
+                }
             }
             boolean isDistinct = ctx.DISTINCT() != null;
             List<Expression> params = Lists.newArrayList();
@@ -2144,7 +2155,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
             List<UnboundStar> unboundStars = ExpressionUtils.collectAll(params, UnboundStar.class::isInstance);
             if (!unboundStars.isEmpty()) {
-                if (ctx.functionIdentifier().dbName == null && functionName.equalsIgnoreCase("count")) {
+                if (dbName == null && functionName.equalsIgnoreCase("count")) {
                     // COUNT(*) constructs a zero-argument Count. Never discard other arguments or DISTINCT.
                     if (params.size() != 1 || !(params.get(0) instanceof UnboundStar) || isDistinct) {
                         throw new ParseException("COUNT(*) requires '*' as its only argument without DISTINCT", ctx);
@@ -2159,10 +2170,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 }
                 throw new ParseException("'*' can only be used in conjunction with COUNT: " + functionName, ctx);
             } else {
-                String dbName = null;
-                if (ctx.functionIdentifier().dbName != null) {
-                    dbName = ctx.functionIdentifier().dbName.getText();
-                }
                 UnboundFunction function = new UnboundFunction(dbName, functionName, isDistinct, params);
                 if (ctx.windowSpec() != null) {
                     if (isDistinct) {
@@ -3477,6 +3484,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Expression lower = getExpression(ctx.lower);
                     Expression upper = getExpression(ctx.upper);
                     if (lower.equals(upper)) {
+                        // UnboundFunction equality ignores the database. Do not discard a call before binding.
+                        if (containsUnnest(lower) || containsUnnest(upper)) {
+                            throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
+                        }
                         outExpression = new EqualTo(valueExpression, lower);
                     } else {
                         outExpression = new And(

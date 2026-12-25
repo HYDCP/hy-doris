@@ -33,6 +33,7 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -271,6 +272,11 @@ public class BindExpression implements AnalysisRuleFactory {
                     throw new AnalysisException("UNNEST of one ARRAY requires exactly one column alias");
                 }
                 generator = lowerUnnest((Unnest) generator, cascadesContext);
+                // LEADING rebuilds joins from relation IDs. Generate shares its child's IDs and would be lost.
+                if (cascadesContext.isLeadingJoin()) {
+                    cascadesContext.getHintMap().get("Leading").setStatus(Hint.HintStatus.UNUSED);
+                    cascadesContext.setLeadingJoin(false);
+                }
             }
             boundGenerators.add(generator);
 
@@ -711,6 +717,10 @@ public class BindExpression implements AnalysisRuleFactory {
         // in the same SELECT list see expanded rows instead of the original input.
         if (ExpressionUtils.containsWindowExpression(projects)) {
             throw new AnalysisException("UNNEST and window functions are not supported in the same SELECT list");
+        }
+        // ProjectToGlobalAggregate would aggregate the expanded rows, even with ONLY_FULL_GROUP_BY disabled.
+        if (ExpressionUtils.hasNonWindowAggregateFunction(projects)) {
+            throw new AnalysisException("UNNEST and aggregate functions are not supported in the same SELECT list");
         }
         // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
         List<Unnest> unnests = new ArrayList<>(1);
