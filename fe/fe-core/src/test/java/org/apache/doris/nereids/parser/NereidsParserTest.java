@@ -131,6 +131,19 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testUnnestAsExtractField() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : new String[] {"select extract(unnest from [1,2])",
+                "select true or extract(UNNEST from [true,false])",
+                "select 1 where false and extract(`UnNeSt` from [true,false])"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST is not a valid EXTRACT field"), sql);
+        }
+        parser.parseSingle("select extract(year from u.unnest) "
+                + "from unnest(array(cast('2025-05-29' as date))) u(unnest)");
+    }
+
+    @Test
     public void testCountStarMustBeTheOnlyArgument() {
         NereidsParser parser = new NereidsParser();
         for (String sql : new String[] {"select count(*, unnest([1,2]))", "select count(unnest([1,2]), *)",

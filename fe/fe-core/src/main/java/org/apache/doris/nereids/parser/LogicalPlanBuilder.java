@@ -2057,6 +2057,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public UnboundFunction visitExtract(DorisParser.ExtractContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.field.getText();
+            // EXTRACT maps its field to a function name, bypassing the checks for UNNEST(...).
+            if (functionName.equalsIgnoreCase("unnest")) {
+                throw new ParseException("UNNEST is not a valid EXTRACT field", ctx);
+            }
             return new UnboundFunction(functionName, false,
                     Collections.singletonList(getExpression(ctx.source)));
         });

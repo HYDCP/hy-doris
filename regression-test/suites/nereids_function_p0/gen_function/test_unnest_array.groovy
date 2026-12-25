@@ -272,6 +272,20 @@ suite("test_unnest_array") {
         exception "UNNEST is not supported in a lambda body"
     }
     test {
+        sql "SELECT EXTRACT(UNNEST FROM [1, 2])"
+        exception "UNNEST is not a valid EXTRACT field"
+    }
+    test {
+        sql "SELECT TRUE OR EXTRACT(UNNEST FROM [TRUE, FALSE])"
+        exception "UNNEST is not a valid EXTRACT field"
+    }
+    def years = sql """
+        SELECT CAST(EXTRACT(YEAR FROM u.unnest) AS STRING)
+        FROM UNNEST(ARRAY(CAST('2025-05-29' AS DATE))) u(unnest) ORDER BY 1
+    """
+    assertEquals([["2025"]], years)
+
+    test {
         sql "SELECT FALSE AND UNNEST([TRUE, FALSE])"
         exception "UNNEST is not supported inside AND/OR"
     }
