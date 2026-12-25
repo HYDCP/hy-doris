@@ -155,6 +155,65 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testUnnestCannotReadDummyInput() {
+        for (String sql : new String[] {"select x from unnest(array(`0`)) u(x)",
+                "select unnest(array(`0`))", "select unnest(array(`0` + 1)) from dual",
+                "select `0`, unnest([1])", "select unnest(array(true or `0` = 1))",
+                "select * from unnest(array(true or `0` = 1)) u(x)",
+                "select unnest([1]) as v where true or `0` = 1",
+                "select unnest([1]) as v where `0` = 1", "select unnest([1]) as v having `0` = 1",
+                "select unnest([1]) as v where true order by `0`",
+                "select unnest([1]) where exists (select 1 from orgs where id = `0`)",
+                "select unnest([1]), (select max(id) from orgs where id = `0`)",
+                "select * from unnest(array((select max(id) from orgs where id = `0`))) u(x)",
+                "select * from (select 7 as `0`) a, unnest(array(`0`)) u(x) join (select 1) b on true"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("Unknown column '0'"), sql);
+        }
+        Assertions.assertThrows(AnalysisException.class, () -> analyze("select *, unnest([1])"));
+        for (String subquery : new String[] {"select unnest(array(`0`))", "select x from unnest(array(`0`)) u(x)"}) {
+            String sql = "select a.`0` from (select 7 as `0`) a where 0 in (" + subquery + ")";
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST cannot reference an outer query column"), sql);
+        }
+        for (String sql : new String[] {"select unnest(array(0)) as `0` order by `0`",
+                "select u.`0` from unnest(array(0)) u(`0`)",
+                "select unnest(array_map(`0` -> `0` + 1, [1,2])) as `0`"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertEquals("0", plan.getOutput().get(0).getName());
+            Assertions.assertTrue(singleGenerate(plan).getInputSlots().isEmpty());
+        }
+        for (String sql : new String[] {"select a.`0`, unnest(array(`0`)) from (select 7 as `0`) a",
+                "select a.`0`, u.x from (select 7 as `0`) a, unnest(array(`0`)) u(x)"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertTrue(singleGenerate(plan).getInputSlots().contains(plan.getOutput().get(0)), sql);
+        }
+    }
+
+    @Test
+    void testUnnestRelationAliases() {
+        for (String sql : new String[] {"select t.* from unnest([1]) t(id) join (select 3 z) t on true",
+                "select * from (select 1 id) t join unnest([1]) t(id) using(id)",
+                "select u.* from unnest([1]) u(x), unnest([2]) u(y)",
+                "select unnest.* from unnest([1]), unnest([2])",
+                "select u.* from orgs u cross join unnest(u.codes) U(code)",
+                "select orgs.* from orgs, unnest(codes) orgs(code)",
+                "select u.* from (select 1 k) u, (unnest([1]) u(x) join (select 2 y) b on true)",
+                "select u.* from orgs u lateral view unnest(codes) u as code",
+                "select u.* from orgs lateral view explode(codes) u as x, unnest([1]) u(y)"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("Not unique table/alias"), sql);
+        }
+        for (String sql : new String[] {"select u.* from unnest([1]) u(x), unnest([2]) v(y)",
+                "select u.* from (select u.y from unnest([2]) u(y)) t, unnest([1]) u(x)",
+                "select u.* from unnest([1]) u(x) where u.x in (select u.y from unnest([2]) u(y))"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertEquals(1, plan.getOutput().size(), sql);
+            Assertions.assertEquals("x", plan.getOutput().get(0).getName(), sql);
+        }
+    }
+
+    @Test
     void testSingleArrayColumnAliases() {
         for (String sql : new String[] {"select * from unnest([1]) u(a,b)",
                 "select * from orgs, unnest(codes) u(a,b)",

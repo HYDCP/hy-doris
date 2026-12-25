@@ -155,6 +155,59 @@ suite("test_unnest_array") {
         sql 'SELECT UNNEST([1, 2]) AS v HAVING `$c$1` = 1'
         exception "Unknown column"
     }
+
+    // A quoted zero must refer to a real column, never the synthetic one-row input.
+    test {
+        sql 'SELECT x FROM UNNEST(ARRAY(`0`)) u(x)'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT a.`0` FROM (SELECT 7 AS `0`) a WHERE 0 IN (SELECT UNNEST(ARRAY(`0`)))'
+        exception "UNNEST cannot reference an outer query column"
+    }
+    test {
+        sql 'SELECT a.`0` FROM (SELECT 7 AS `0`) a WHERE 0 IN (SELECT x FROM UNNEST(ARRAY(`0`)) u(x))'
+        exception "UNNEST cannot reference an outer query column"
+    }
+    test {
+        sql 'SELECT UNNEST([1]) WHERE TRUE OR `0` = 1'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v WHERE `0` = 1'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1]) WHERE EXISTS (SELECT 1 FROM test_unnest_orgs WHERE id = `0`)'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v ORDER BY `0`'
+        exception "Unknown column '0'"
+    }
+    def realZero = sql '''
+        SELECT a.`0`, u.x FROM (SELECT '007' AS `0`) a, UNNEST(ARRAY(`0`)) u(x) ORDER BY u.x
+    '''
+    assertEquals([["007", "007"]], realZero)
+
+    // A qualified star must not merge UNNEST and another relation with the same alias.
+    test {
+        sql "SELECT t.* FROM UNNEST([1]) t(id) JOIN (SELECT 3 z) t ON TRUE"
+        exception "Not unique table/alias"
+    }
+    test {
+        sql "SELECT u.* FROM UNNEST([1]) u(x), UNNEST([2]) u(y)"
+        exception "Not unique table/alias"
+    }
+    test {
+        sql "SELECT u.* FROM test_unnest_orgs u CROSS JOIN UNNEST(u.codes) U(code)"
+        exception "Not unique table/alias"
+    }
+    def scopedAliases = sql """
+        SELECT u.* FROM (SELECT u.y FROM UNNEST(['inner']) u(y)) t, UNNEST(['outer']) u(x) ORDER BY u.x
+    """
+    assertEquals([["outer"]], scopedAliases)
+
     test {
         sql "SELECT UNNEST(42)"
         exception "UNNEST requires an ARRAY"

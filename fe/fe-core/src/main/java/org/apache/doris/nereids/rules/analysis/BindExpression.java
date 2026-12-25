@@ -687,6 +687,9 @@ public class BindExpression implements AnalysisRuleFactory {
             } else {
                 BoundStar boundStar = (BoundStar) expr;
                 List<Slot> slots = boundStar.getSlots();
+                if (slots.isEmpty() && hasUnnestDummyInput(project.child())) {
+                    throw new AnalysisException("SELECT * requires a FROM clause with UNNEST");
+                }
                 if (!excepts.isEmpty()) {
                     slots = Utils.filterImmutableList(slots, slot -> !boundExcepts.get().contains(slot));
                 }
@@ -1130,10 +1133,24 @@ public class BindExpression implements AnalysisRuleFactory {
         if (plan.arity() == 1 && plan.child(0) instanceof LogicalGenerate) {
             LogicalGenerate<?> generate = (LogicalGenerate<?>) plan.child(0);
             if (generate.getGeneratorOutput().get(0).getQualifier().isEmpty()) {
-                return toScope(cascadesContext, generate.child().getOutput());
+                return inputScope(cascadesContext, generate.children());
             }
         }
         return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(plan.children()));
+    }
+
+    private boolean hasUnnestDummyInput(Plan input) {
+        Plan relation = input instanceof LogicalFilter ? input.child(0) : input;
+        return relation instanceof LogicalOneRowRelation
+                && relation.getMutableState(LogicalPlanBuilder.UNNEST_DUMMY_INPUT).isPresent();
+    }
+
+    private Scope inputScope(CascadesContext cascadesContext, List<Plan> children) {
+        // Keep the physical one-row input, but never expose its placeholder to SQL name resolution.
+        if (children.size() == 1 && hasUnnestDummyInput(children.get(0))) {
+            return toScope(cascadesContext, ImmutableList.of());
+        }
+        return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(children));
     }
 
     private Scope toScope(CascadesContext cascadesContext, List<? extends Slot> slots) {
@@ -1148,8 +1165,7 @@ public class BindExpression implements AnalysisRuleFactory {
     private SimpleExprAnalyzer buildSimpleExprAnalyzer(
             Plan currentPlan, CascadesContext cascadesContext, List<Plan> children,
             boolean enableExactMatch, boolean bindSlotInOuterScope) {
-        List<Slot> childrenOutputs = PlanUtils.fastGetChildrenOutputs(children);
-        Scope scope = toScope(cascadesContext, childrenOutputs);
+        Scope scope = inputScope(cascadesContext, children);
         return buildSimpleExprAnalyzer(currentPlan, cascadesContext, scope, enableExactMatch, bindSlotInOuterScope);
     }
 
