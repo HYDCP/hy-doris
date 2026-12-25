@@ -491,6 +491,7 @@ import org.apache.doris.policy.PolicyTypeEnum;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.system.NodeType;
+import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -524,6 +525,8 @@ import java.util.stream.Collectors;
  */
 @SuppressWarnings({"OptionalUsedAsFieldOrParameterType", "OptionalGetWithoutIsPresent"})
 public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
+    public static final String UNNEST_DUMMY_INPUT = "unnest_dummy_input";
+
     // Sort the parameters with token position to keep the order with original placeholders
     // in prepared statement.Otherwise, the order maybe broken
     private final Map<Token, Placeholder> tokenPosToParameters = Maps.newTreeMap((pos1, pos2) -> {
@@ -535,6 +538,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     });
 
     private final Map<Integer, ParserRuleContext> selectHintMap;
+    private int unnestRelationCount;
 
     public LogicalPlanBuilder(Map<Integer, ParserRuleContext> selectHintMap) {
         this.selectHintMap = selectHintMap;
@@ -1289,6 +1293,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     .map(RuleContext::getText).collect(ImmutableList.toImmutableList());
         }
         String functionName = ctx.functionName.getText();
+        if (functionName.equalsIgnoreCase("unnest")) {
+            unnestRelationCount++;
+        }
         List<Expression> arguments = ctx.expression().stream()
                 .<Expression>map(this::typedVisit)
                 .collect(ImmutableList.toImmutableList());
@@ -1472,6 +1479,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Optional.ofNullable(ctx.whereClause()),
                     Optional.ofNullable(ctx.aggClause()),
                     Optional.ofNullable(ctx.havingClause()));
+            // WHERE binds before the SELECT list. Hide the one-row input before either is bound,
+            // without changing name resolution for ordinary SELECT statements without FROM.
+            if (relation instanceof LogicalOneRowRelation && selectPlan.anyMatch(
+                    node -> node instanceof LogicalProject && hasUnnestProjection((LogicalProject<?>) node))) {
+                relation.setMutableState(UNNEST_DUMMY_INPUT, true);
+            }
             selectPlan = withQueryOrganization(selectPlan, ctx.queryOrganization());
             if ((selectHintMap == null) || selectHintMap.isEmpty()) {
                 return selectPlan;
@@ -1487,6 +1500,16 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             }
             return withHints(selectPlan, selectHintContexts, preAggOnHintContexts);
         });
+    }
+
+    private boolean hasUnnestProjection(LogicalProject<?> project) {
+        return ExpressionUtils.anyMatch(project.getProjects(), this::containsUnnest);
+    }
+
+    private boolean containsUnnest(Expression expression) {
+        return expression.anyMatch(node -> node instanceof UnboundFunction
+                && ((UnboundFunction) node).getDbName() == null
+                && ((UnboundFunction) node).getName().equalsIgnoreCase("unnest"));
     }
 
     @Override
@@ -1602,6 +1625,35 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             plan = withGenerate(plan, lateralViewContext);
         }
         return plan;
+    }
+
+    @Override
+    public LogicalPlan visitUnnestFunction(DorisParser.UnnestFunctionContext ctx) {
+        // A standalone UNNEST has one input row, independent of any enclosing query.
+        LogicalPlan input = new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(),
+                ImmutableList.of(new Alias(Literal.of(0))));
+        input.setMutableState(UNNEST_DUMMY_INPUT, true);
+        LogicalGenerate<LogicalPlan> generate = withUnnest(input, ctx);
+        // Keep the dummy input column out of SELECT *.
+        return new LogicalProject<>(ImmutableList.of(generate.getGeneratorOutput().get(0)), generate);
+    }
+
+    private LogicalGenerate<LogicalPlan> withUnnest(LogicalPlan input, DorisParser.UnnestFunctionContext ctx) {
+        unnestRelationCount++;
+        TableAliasContext alias = ctx.tableAlias();
+        String tableName = alias.strictIdentifier() == null ? "unnest" : alias.strictIdentifier().getText();
+        String columnName = tableName;
+        if (alias.identifierList() != null) {
+            List<String> names = visitIdentifierList(alias.identifierList());
+            if (names.size() != 1) {
+                throw new ParseException("UNNEST of one ARRAY requires exactly one column alias", alias);
+            }
+            columnName = names.get(0);
+        }
+        UnboundFunction function = new UnboundFunction("unnest", ImmutableList.of(getExpression(ctx.expression())));
+        return new LogicalGenerate<>(ImmutableList.of(function),
+                ImmutableList.of(new UnboundSlot(tableName, columnName)),
+                ImmutableList.of(ImmutableList.of()), input);
     }
 
     @Override
@@ -2009,6 +2061,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public UnboundFunction visitExtract(DorisParser.ExtractContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.field.getText();
+            // EXTRACT maps its field to a function name, bypassing the checks for UNNEST(...).
+            if (functionName.equalsIgnoreCase("unnest")) {
+                throw new ParseException("UNNEST is not a valid EXTRACT field", ctx);
+            }
             return new UnboundFunction(functionName, false,
                     Collections.singletonList(getExpression(ctx.source)));
         });
@@ -2081,6 +2137,16 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public Expression visitFunctionCallExpression(DorisParser.FunctionCallExpressionContext ctx) {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.functionIdentifier().functionNameIdentifier().getText();
+            String dbName = ctx.functionIdentifier().dbName == null ? null : ctx.functionIdentifier().dbName.getText();
+            if (functionName.equalsIgnoreCase("unnest")) {
+                // The registry treats an empty database name as an unqualified builtin.
+                if ("".equals(dbName)) {
+                    throw new ParseException("UNNEST cannot have an empty database name", ctx);
+                }
+                if (dbName == null) {
+                    checkUnnestContext(ctx);
+                }
+            }
             boolean isDistinct = ctx.DISTINCT() != null;
             List<Expression> params = Lists.newArrayList();
             params.addAll(visit(ctx.funcExpression(), Expression.class));
@@ -2089,28 +2155,21 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
             List<UnboundStar> unboundStars = ExpressionUtils.collectAll(params, UnboundStar.class::isInstance);
             if (!unboundStars.isEmpty()) {
-                if (ctx.functionIdentifier().dbName == null && functionName.equalsIgnoreCase("count")) {
-                    if (unboundStars.size() > 1) {
-                        throw new ParseException(
-                                "'*' can only be used once in conjunction with COUNT: " + functionName, ctx);
+                if (dbName == null && functionName.equalsIgnoreCase("count")) {
+                    // COUNT(*) constructs a zero-argument Count. Never discard other arguments or DISTINCT.
+                    if (params.size() != 1 || !(params.get(0) instanceof UnboundStar) || isDistinct) {
+                        throw new ParseException("COUNT(*) requires '*' as its only argument without DISTINCT", ctx);
                     }
                     if (!unboundStars.get(0).getQualifier().isEmpty()) {
                         throw new ParseException("'*' can not has qualifier: " + unboundStars.size(), ctx);
                     }
                     if (ctx.windowSpec() != null) {
-                        if (isDistinct) {
-                            throw new ParseException("DISTINCT not allowed in analytic function: " + functionName, ctx);
-                        }
                         return withWindowSpec(ctx.windowSpec(), new Count());
                     }
                     return new Count();
                 }
                 throw new ParseException("'*' can only be used in conjunction with COUNT: " + functionName, ctx);
             } else {
-                String dbName = null;
-                if (ctx.functionIdentifier().dbName != null) {
-                    dbName = ctx.functionIdentifier().dbName.getText();
-                }
                 UnboundFunction function = new UnboundFunction(dbName, functionName, isDistinct, params);
                 if (ctx.windowSpec() != null) {
                     if (isDistinct) {
@@ -2121,6 +2180,19 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 return function;
             }
         });
+    }
+
+    private void checkUnnestContext(DorisParser.FunctionCallExpressionContext ctx) {
+        // Predicate splitting and constant folding can drop an operand before binding. Stop at the
+        // current query so that independent IN (SELECT UNNEST(...)) predicates remain valid.
+        for (ParserRuleContext parent = ctx.getParent(); parent != null && !(parent instanceof QueryContext);
+                parent = parent.getParent()) {
+            if ((parent instanceof LogicalBinaryContext
+                    && ((LogicalBinaryContext) parent).operator.getType() != DorisParser.XOR)
+                    || (parent instanceof DorisParser.DoublePipesContext && !SqlModeHelper.hasPipeAsConcat())) {
+                throw new ParseException("UNNEST is not supported inside AND/OR", ctx);
+            }
+        }
     }
 
     /**
@@ -3075,6 +3147,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             } else {
                 joinType = JoinType.CROSS_JOIN;
             }
+            if (joinType.isInnerOrCrossJoin() && join.joinCriteria() == null && join.distributeType() == null
+                    && join.relationPrimary() instanceof DorisParser.UnnestFunctionContext) {
+                last = withUnnest(last, (DorisParser.UnnestFunctionContext) join.relationPrimary());
+                continue;
+            }
             DistributeType distributeType = Optional.ofNullable(join.distributeType()).map(hintCtx -> {
                 String hint = typedVisit(join.distributeType());
                 if (DistributeType.JoinDistributeType.SHUFFLE.toString().equalsIgnoreCase(hint)) {
@@ -3277,9 +3354,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (relations == null) {
             return inputPlan;
         }
+        // Only inspect FROM trees that introduce an UNNEST, including parenthesized relations.
+        int previousUnnestCount = unnestRelationCount;
         LogicalPlan left = inputPlan;
         for (RelationContext relation : relations) {
             // build left deep join tree
+            // JOIN binds more tightly than a comma. Only a bare UNNEST can consume the preceding
+            // relations directly. Otherwise build the entire right-hand join in its own scope.
+            if (left != null && relation.relationPrimary() instanceof DorisParser.UnnestFunctionContext
+                    && relation.joinRelation().isEmpty()) {
+                left = withUnnest(left, (DorisParser.UnnestFunctionContext) relation.relationPrimary());
+                continue;
+            }
             LogicalPlan right = withJoinRelations(visitRelation(relation), relation);
             left = (left == null) ? right :
                     new LogicalJoin<>(
@@ -3292,7 +3378,39 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             right, null);
             // TODO: pivot and lateral view
         }
+        if (unnestRelationCount != previousUnnestCount) {
+            checkUnnestAliases(left);
+        }
         return left;
+    }
+
+    private void checkUnnestAliases(LogicalPlan from) {
+        // A comma or CROSS JOIN can become a Generate without a Join. Check the whole FROM
+        // before binding lowers UNNEST to EXPLODE, and stop at each derived table's alias.
+        Map<String, Boolean> aliases = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        from.foreach(node -> {
+            String name;
+            boolean unnest = false;
+            if (node instanceof LogicalGenerate) {
+                LogicalGenerate<?> generate = (LogicalGenerate<?>) node;
+                name = generate.getGeneratorOutput().get(0).getQualifier().get(0);
+                unnest = generate.getGenerators().get(0).getName().equalsIgnoreCase("unnest");
+            } else if (node instanceof LogicalSubQueryAlias) {
+                name = ((LogicalSubQueryAlias<?>) node).getAlias();
+            } else if (node instanceof UnboundRelation) {
+                List<String> parts = ((UnboundRelation) node).getNameParts();
+                name = parts.get(parts.size() - 1);
+            } else if (node instanceof UnboundTVFRelation) {
+                name = TableValuedFunctionIf.TVF_TABLE_PREFIX + ((UnboundTVFRelation) node).getFunctionName();
+            } else {
+                return false;
+            }
+            Boolean previous = aliases.put(name, unnest);
+            if (previous != null && (previous || unnest)) {
+                throw new AnalysisException("Not unique table/alias: '" + name + "'");
+            }
+            return node instanceof LogicalSubQueryAlias;
+        });
     }
 
     private LogicalPlan withFilter(LogicalPlan input, Optional<WhereClauseContext> whereCtx) {
@@ -3366,6 +3484,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Expression lower = getExpression(ctx.lower);
                     Expression upper = getExpression(ctx.upper);
                     if (lower.equals(upper)) {
+                        // UnboundFunction equality ignores the database. Do not discard a call before binding.
+                        if (containsUnnest(lower) || containsUnnest(upper)) {
+                            throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
+                        }
                         outExpression = new EqualTo(valueExpression, lower);
                     } else {
                         outExpression = new And(
