@@ -29,6 +29,7 @@ public class PaimonSnapshot {
     public static long INVALID_SNAPSHOT_ID = -1;
     private final long snapshotId;
     private final long schemaId;
+    private final boolean emptyAtCapture;
     private final Table table;
     private final TableSchema capturedSchema;
     private final PaimonCatalogCache.TableEntry owner;
@@ -40,22 +41,25 @@ public class PaimonSnapshot {
         this.table = table;
         this.capturedSchema = null;
         this.owner = null;
+        this.emptyAtCapture = false;
         this.history = null;
     }
 
-    PaimonSnapshot(long snapshotId, TableSchema schema, Table table, PaimonCatalogCache.TableEntry owner) {
+    PaimonSnapshot(long snapshotId, TableSchema schema, Table table, PaimonCatalogCache.TableEntry owner,
+            boolean emptyAtCapture) {
         this.snapshotId = snapshotId;
         this.schemaId = schema.id();
         this.table = table;
         this.capturedSchema = schema;
         this.owner = owner;
+        this.emptyAtCapture = emptyAtCapture;
         this.history = schemaId > 0 ? new ConcurrentHashMap<>() : null;
     }
 
     PaimonSnapshot forStatement() {
         // Only the physical table and current schema are shared across statements. A query
         // may touch many historical versions, including when schema caching is disabled.
-        return history == null ? this : new PaimonSnapshot(snapshotId, capturedSchema, table, owner);
+        return history == null ? this : new PaimonSnapshot(snapshotId, capturedSchema, table, owner, emptyAtCapture);
     }
 
     PaimonSchemaCacheValue schema(long id, boolean incremental) {
@@ -75,7 +79,7 @@ public class PaimonSnapshot {
     }
 
     public boolean isEmptyAtCapture() {
-        return owner != null && snapshotId == INVALID_SNAPSHOT_ID;
+        return emptyAtCapture;
     }
 
     public long getSnapshotId() {

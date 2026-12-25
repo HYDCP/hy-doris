@@ -407,8 +407,9 @@ public class PaimonScanNode extends FileQueryScanNode {
         Table paimonTable = getProcessedTable();
         PaimonSnapshot pinned = source.getPinnedSnapshot();
         // A concurrent first commit must not turn an empty statement snapshot into a non-empty scan.
-        if (getScanParams() == null && getQueryTableSnapshot() == null && pinned != null
-                && pinned.isEmptyAtCapture()) {
+        TableScanParams scan = getScanParams();
+        if (pinned != null && pinned.isEmptyAtCapture() && (scan == null || scan.isBranch())
+                && getQueryTableSnapshot() == null) {
             return Collections.emptyList();
         }
         int[] projected = desc.getSlots().stream().mapToInt(
@@ -420,7 +421,7 @@ public class PaimonScanNode extends FileQueryScanNode {
                         .indexOf(slot.getColumn().getName()))
                 .filter(i -> i >= 0)
                 .toArray();
-        Snapshot snapshot = getScanParams() == null && getQueryTableSnapshot() == null
+        Snapshot snapshot = scan == null && getQueryTableSnapshot() == null
                 && sessionVariable.isEnablePreloadExternalMetadata() && sessionVariable.isEnablePaimonSnapshotPreload()
                 ? source.getValidatedSnapshot() : null;
         if (snapshot != null && LOG.isDebugEnabled()) {

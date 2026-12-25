@@ -17,6 +17,8 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.common.CacheFactory;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -255,40 +257,105 @@ final class PaimonCatalogCache {
     }
 
     private PaimonSnapshotCacheValue loadSnapshot(TableEntry entry) {
-        return execute(entry.name, () -> loadPartitions(capture(entry, true)));
+        return execute(entry.name, () -> loadPartitions(capture(entry, null)));
     }
 
-    private PaimonSnapshot capture(TableEntry entry, boolean allowReload) {
-        DataTable base = (DataTable) entry.table.get();
-        Table table = base;
+    PaimonSnapshotCacheValue getVersionedSnapshot(NameMapping name, Optional<TableSnapshot> querySnapshot,
+            Optional<TableScanParams> scanParams) {
+        TableEntry entry = entry(name);
+        return execute(name, () -> {
+            DataTable table = isolatedTable((DataTable) entry.table.get());
+            Snapshot selected = PaimonUtil.getPaimonSnapshot(table, querySnapshot, scanParams);
+            TableSchema schema = table.schemaManager().schema(selected.schemaId());
+            // A historical version can differ from the current table, or reuse ids after
+            // DROP + CREATE. Only share file schemas when the captured generation matches.
+            TableEntry owner = entry.observeSchema(table, schema) != null ? entry : new TableEntry(name, table);
+            PaimonSnapshot pinned;
+            if (table instanceof FileStoreTable
+                    && !table.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
+                // Use the schema already read above instead of reopening its path during time travel.
+                FileStoreTable file = (FileStoreTable) table;
+                pinned = pin(owner, file.copy(schema.copy(file.schema().options())), selected.id(), schema);
+            } else {
+                // The SDK maps a main snapshot to the fallback branch by timestamp.
+                Table selectedTable = table.copy(Collections.singletonMap(
+                        CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(selected.id())));
+                pinned = new PaimonSnapshot(selected.id(), schema, selectedTable, owner, false);
+            }
+            return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
+        });
+    }
+
+    PaimonSnapshotCacheValue getBranchSnapshot(NameMapping name, String branch) {
+        return execute(name, () -> {
+            // Branch schema ids are independent of main. Keep the branch handle local to
+            // the statement so a historical file lookup cannot hit main's schema cache.
+            Identifier id = new Identifier(name.getRemoteDbName(), name.getRemoteTblName(), branch);
+            Table table = readSdkTable(client, id, tables == null);
+            PaimonSnapshot pinned = capture(new TableEntry(name, table), id);
+            return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
+        });
+    }
+
+    private DataTable isolatedTable(DataTable base) {
         if (base instanceof FileStoreTable) {
             // A rollback and rewrite can reuse a snapshot file name. Never share the SDK's
             // path-keyed snapshot cache across observations or mutate the cached base table.
             FileStoreTable file = (FileStoreTable) base;
-            FileStoreTable copy = file.copy(file.schema());
+            // copy(TableSchema) applies main's options to both sides of a fallback table
+            // in Paimon 1.1.1. An options copy retains each branch's own handle.
+            FileStoreTable copy = file.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())
+                    ? file.copyWithoutTimeTravel(Collections.emptyMap()) : file.copy(file.schema());
             copy.setSnapshotCache(Caffeine.newBuilder().maximumSize(1).build());
-            table = copy;
+            return copy;
         }
-        Optional<Snapshot> latest = table.latestSnapshot();
-        long id = latest.map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
-        TableSchema schema = base.schemaManager().latest().orElseThrow(
-                () -> new IllegalStateException("Missing schema for " + entry.name));
-        schema = entry.observeSchema(base, schema);
-        if (schema == null) {
-            if (!allowReload) {
-                throw new IllegalStateException("Paimon table changed during reload: " + entry.name);
+        return base;
+    }
+
+    private PaimonSnapshot capture(TableEntry entry, Identifier branch)
+            throws Catalog.TableNotExistException, InterruptedException {
+        NameMapping name = entry.name;
+        // Reopen the same branch once if the SDK handle predates the observed schema.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0) {
+                entry = branch == null ? new TableEntry(name)
+                        : new TableEntry(name, readSdkTable(client, branch, true));
             }
-            return capture(new TableEntry(entry.name), false);
+            DataTable base = (DataTable) entry.table.get();
+            Table table = isolatedTable(base);
+            long id = table.latestSnapshot().map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
+            TableSchema latest = base.schemaManager().latest().orElseThrow(
+                    () -> new IllegalStateException("Missing schema for " + name));
+            TableSchema schema = entry.observeSchema(base, latest);
+            if (schema != null) {
+                return pin(entry, table, id, schema);
+            }
         }
-        if (table instanceof FileStoreTable) {
-            FileStoreTable file = (FileStoreTable) table;
-            file = file.copy(schema.copy(file.schema().options()));
-            table = latest.isPresent() ? file.copyWithoutTimeTravel(
-                    Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(id))) : file;
-        } else if (latest.isPresent()) {
-            table = table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(id)));
+        throw new IllegalStateException("Paimon table changed during reload: " + name);
+    }
+
+    private PaimonSnapshot pin(TableEntry entry, Table table, long id, TableSchema schema) {
+        long scanId = id;
+        if (id == PaimonSnapshot.INVALID_SNAPSHOT_ID && table instanceof FileStoreTable) {
+            String fallback = table.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key());
+            if (fallback != null && !fallback.trim().isEmpty()) {
+                // An empty main branch can still serve committed fallback partitions. Pin
+                // only that branch so a concurrent first main commit cannot join this scan.
+                FileStoreTable file = (FileStoreTable) table;
+                file.newScan(); // Validate main/fallback schema compatibility before switching.
+                table = file.switchToBranch(fallback);
+                scanId = table.latestSnapshot().map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
+            }
         }
-        return new PaimonSnapshot(id, schema, table, entry);
+        boolean empty = scanId == PaimonSnapshot.INVALID_SNAPSHOT_ID;
+        if (!empty) {
+            Map<String, String> options = Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(),
+                    Long.toString(scanId));
+            table = table instanceof FileStoreTable ? ((FileStoreTable) table).copyWithoutTimeTravel(options)
+                    : table.copy(options);
+        }
+        // The main id remains the version reported to MTMV, even for a fallback-only scan.
+        return new PaimonSnapshot(id, schema, table, entry, empty);
     }
 
     private PaimonSnapshotCacheValue loadPartitions(PaimonSnapshot pinned) throws Exception {
@@ -360,9 +427,17 @@ final class PaimonCatalogCache {
             this.table = Suppliers.memoize(() -> loadTable(name));
         }
 
+        private TableEntry(NameMapping name, Table selectedTable) {
+            this.name = name;
+            this.table = () -> selectedTable;
+        }
+
+        boolean isUncached() {
+            return tables == null;
+        }
+
         boolean isCurrent() {
-            // With table TTL zero, every load is independent and there is no published owner.
-            return !retired && (tables == null || tables.policy().getIfPresentQuietly(name) == this);
+            return !retired && tables != null && tables.policy().getIfPresentQuietly(name) == this;
         }
 
         private synchronized TableSchema observeSchema(DataTable base, TableSchema schema) {

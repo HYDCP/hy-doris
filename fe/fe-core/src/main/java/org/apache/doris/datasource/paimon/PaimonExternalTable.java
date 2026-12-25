@@ -120,10 +120,11 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
         // Current limitation: cannot specify both table snapshot and scan parameters simultaneously.
         if (tableSnapshot.isPresent() || (scanParams.isPresent() && scanParams.get().isTag())) {
-            Table paimonTable = baseTable();
-            // If a snapshot is specified,
-            // use the specified snapshot and the corresponding schema(not the latest
-            // schema).
+            PaimonCatalogCache cache = ((PaimonExternalCatalog) catalog).configuredCache();
+            if (cache != null) {
+                return cache.getVersionedSnapshot(getOrBuildNameMapping(), tableSnapshot, scanParams);
+            }
+            Table paimonTable = legacyTable;
             try {
                 Snapshot snapshot = PaimonUtil.getPaimonSnapshot(paimonTable, tableSnapshot, scanParams);
                 Table dataTable = paimonTable.copy(
@@ -140,6 +141,10 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             Table paimonTable = baseTable();
             try {
                 String branch = PaimonUtil.resolvePaimonBranch(scanParams.get(), paimonTable);
+                PaimonCatalogCache cache = ((PaimonExternalCatalog) catalog).configuredCache();
+                if (cache != null) {
+                    return cache.getBranchSnapshot(getOrBuildNameMapping(), branch);
+                }
                 Table table = ((PaimonExternalCatalog) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
                 Optional<Snapshot> latestSnapshot = table.latestSnapshot();
                 long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
@@ -162,7 +167,14 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             // Otherwise, use the latest snapshot and the latest schema.
             PaimonSnapshotCacheValue value = Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                     .getPaimonSnapshot(this, scanParams.isPresent() && scanParams.get().incrementalRead());
-            recordSchemaLoad(value.getSnapshot(), value.getSchemaLoadedAtMillis());
+            PaimonCatalogCache.TableEntry owner = value.getSnapshot().getOwner();
+            if (owner != null && owner.isUncached()) {
+                // With table TTL zero the raw schema is loaded on every capture. A later
+                // column conversion by this statement must not advance UPDATE_TIME again.
+                recordSchemaLoad(System.currentTimeMillis());
+            } else if (owner != null && owner.isCurrent()) {
+                recordSchemaLoad(value.getSchemaLoadedAtMillis());
+            }
             return value;
         }
     }
@@ -392,19 +404,15 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
         PaimonSchemaCacheValue value = captured ? pinned.schema(id, scanParams != null && scanParams.incrementalRead())
                 : Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache()
                         .getPaimonSchemaCacheValue(getOrBuildNameMapping(), id);
-        if (captured || usesCatalogCacheTtl()) {
-            recordSchemaLoad(pinned, value.getLoadedAtMillis());
+        // Old or statement-local handles do not own the active table's UPDATE_TIME.
+        if (captured ? pinned.getOwner().isCurrent() : usesCatalogCacheTtl()) {
+            recordSchemaLoad(value.getLoadedAtMillis());
         }
         return value;
     }
 
-    private void recordSchemaLoad(PaimonSnapshot pinned, long loadedAtMillis) {
+    private void recordSchemaLoad(long loadedAtMillis) {
         if (loadedAtMillis <= schemaUpdateTime) {
-            return;
-        }
-        // Rebuilding an old statement's column map after a refresh or schema change
-        // must not advance the current table's UPDATE_TIME.
-        if (pinned != null && pinned.getOwner() != null && !pinned.getOwner().isCurrent()) {
             return;
         }
         synchronized (this) {

@@ -100,7 +100,6 @@ public class PaimonExternalCatalog extends ExternalCatalog {
         if (cacheProperties == null) {
             return null;
         }
-        makeSureInitialized();
         return Env.getCurrentEnv().getExtMetaCacheMgr().getPaimonMetadataCache().forCatalog(this);
     }
 

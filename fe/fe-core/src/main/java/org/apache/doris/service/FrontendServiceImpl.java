@@ -88,7 +88,6 @@ import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SplitSource;
-import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalDatabase;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.encryption.EncryptionKey;
@@ -677,11 +676,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (catalog != null) {
             DatabaseIf db = catalog.getDbNullable(dbName);
             if (db != null) {
+                boolean checkPaimonTables = db instanceof PaimonExternalDatabase
+                        && ((PaimonExternalDatabase) db).usesCatalogCacheTtl();
                 try {
                     List<? extends TableIf> tables;
                     if ("VIEW".equals(params.getType())) {
                         tables = db.getViewsOrEmpty();
-                    } else if (db instanceof PaimonExternalDatabase) {
+                    } else if (checkPaimonTables) {
                         tables = ((PaimonExternalDatabase) db).getTablesForStatus();
                     } else {
                         tables = db.getTablesIgnoreException();
@@ -720,7 +721,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             TTableStatus status = new TTableStatus();
                             status.setName(table.getName());
                             status.setType(table.getMysqlType());
-                            if (table instanceof PaimonExternalTable) {
+                            if (checkPaimonTables) {
                                 // comment is required on the wire, even for a projected status request.
                                 Optional<String> comment = needTableStatusColumn(requiredColumns, "TABLE_COMMENT")
                                         ? ((PaimonExternalTable) table).getCommentForTableStatus() : Optional.of("");
@@ -778,7 +779,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 } catch (Exception e) {
                     // A missing Paimon table was already skipped above. Do not report a
                     // partial result as success for other metadata load failures.
-                    if (catalog instanceof PaimonExternalCatalog && e instanceof CacheException) {
+                    if (checkPaimonTables && e instanceof CacheException) {
                         throw new TException(e);
                     }
                     LOG.warn("failed to get tables for db {} in catalog {}", db.getFullName(), catalogName, e);

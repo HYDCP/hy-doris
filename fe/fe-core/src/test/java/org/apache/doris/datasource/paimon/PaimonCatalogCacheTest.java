@@ -18,7 +18,11 @@
 package org.apache.doris.datasource.paimon;
 
 import org.apache.doris.analysis.ShowTableStatusStmt;
+import org.apache.doris.analysis.TableRef;
 import org.apache.doris.analysis.TableScanParams;
+import org.apache.doris.analysis.TableSnapshot;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
@@ -31,11 +35,13 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.paimon.source.PaimonScanNode;
+import org.apache.doris.datasource.paimon.source.PaimonSource;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.ExecuteCommand;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.ShowExecutor;
@@ -83,6 +89,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -90,6 +98,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 class PaimonCatalogCacheTest {
     private static final String TABLE_TTL = "meta.cache.paimon.table.ttl-second";
@@ -627,6 +636,30 @@ class PaimonCatalogCacheTest {
     }
 
     @Test
+    void testAlterBeforeFirstCachePublication() throws Exception {
+        PaimonExternalCatalog catalog = localCatalog(228, "-1");
+        catalog.makeSureInitialized();
+        PaimonMetadataCache manager = new PaimonMetadataCache(executor);
+        // Replay ALTER after the reader has initialized the SDK, just before cache registration.
+        ConcurrentMap<Long, PaimonCatalogCache> caches = Mockito.spy(new ConcurrentHashMap<>());
+        Deencapsulation.setField(manager, "catalogCaches", caches);
+        AtomicInteger attempts = new AtomicInteger();
+        Mockito.doAnswer(invocation -> {
+            Assertions.assertFalse(Thread.holdsLock(catalog));
+            if (attempts.getAndIncrement() == 0) {
+                catalog.modifyCatalogProps(ImmutableMap.of(SNAPSHOT_TTL, "0"));
+            }
+            return invocation.callRealMethod();
+        }).when(caches).compute(Mockito.eq(catalog.getId()), Mockito.any());
+        PaimonCatalogCache active = manager.forCatalog(catalog);
+        Assertions.assertSame(active, manager.forCatalog(catalog));
+        append(1);
+        Assertions.assertEquals(1, active.getSnapshot(NAME).getSnapshot().getSnapshotId());
+        append(2);
+        Assertions.assertEquals(2, active.getSnapshot(NAME).getSnapshot().getSnapshotId());
+    }
+
+    @Test
     void testAlterEnablesTtlBeforeSdkRead() throws Exception {
         client.alterTable(ID, SchemaChange.updateComment("old"), false);
         PaimonExternalCatalog catalog = Mockito.spy(localCatalog(217, null));
@@ -908,6 +941,189 @@ class PaimonCatalogCacheTest {
         Assertions.assertEquals(ImmutableSet.of("p=1", "p=2"),
                 current.getPartitionInfo().getNameToPartition().keySet());
         Assertions.assertEquals("100", catalog.getProperties().get("paimon.cache.partition.max-num"));
+    }
+
+    private PaimonSnapshot loadVersion(PaimonExternalTable table, String version) {
+        TableSnapshot spec = new TableSnapshot(version, TableSnapshot.VersionType.VERSION);
+        PaimonMvccSnapshot snapshot = (PaimonMvccSnapshot) table.loadSnapshot(Optional.of(spec), Optional.empty());
+        return snapshot.getSnapshotCacheValue().getSnapshot();
+    }
+
+    @Test
+    void testTimeTravelSchemaSurvivesOrdinaryRefresh() throws Exception {
+        append(1);
+        writer.createTag("before", 1L);
+        PaimonExternalCatalog catalog = localCatalog(220, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        loadStatementSnapshot(table);
+        PaimonSnapshot old = loadVersion(table, "1");
+        PaimonSnapshot tag = loadVersion(table, "before");
+        recreateTable();
+        append(2);
+        // A new ordinary statement can replace the active cache while a versioned scan plans.
+        PaimonSnapshot current = loadStatementSnapshot(table);
+        Assertions.assertEquals("new_id", table.getSchemaForSnapshot(current, 0).getSchema().get(0).getName());
+        for (PaimonSnapshot pinned : Arrays.asList(old, tag)) {
+            Assertions.assertEquals("id", pinned.getTable().rowType().getFieldNames().get(0));
+            Assertions.assertEquals("id", table.getSchemaForSnapshot(pinned, 0).getSchema().get(0).getName());
+        }
+    }
+
+    @Test
+    void testTimeTravelWithReusedSnapshotNumber() throws Exception {
+        append(1);
+        append(2);
+        PaimonExternalCatalog catalog = localCatalog(221, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        Assertions.assertEquals(2L, loadVersion(table, "2").getSnapshotId());
+        writer.rollbackTo(1);
+        append(3);
+        PaimonSnapshot latest = loadVersion(table, "2");
+        Assertions.assertEquals(ImmutableSet.of(1, 3), latest.getTable().newReadBuilder().newScan().plan()
+                .splits().stream().map(split -> ((DataSplit) split).partition().getInt(0)).collect(Collectors.toSet()));
+    }
+
+    @Test
+    void testBranchDoesNotShareMainSchemaIds() throws Exception {
+        append(1);
+        writer.createTag("base", 1L);
+        writer.createBranch("exp", "base");
+        client.alterTable(new Identifier("db", "t", "exp"), SchemaChange.addColumn("exp_col", DataTypes.INT()), false);
+        client.alterTable(ID, SchemaChange.addColumn("main_col", DataTypes.INT()), false);
+        PaimonExternalCatalog catalog = localCatalog(222, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        PaimonSnapshot main = loadStatementSnapshot(table);
+        TableScanParams params = new TableScanParams("branch", ImmutableMap.of("name", "exp"), null);
+        PaimonMvccSnapshot mvcc = (PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.of(params));
+        PaimonSnapshot branch = mvcc.getSnapshotCacheValue().getSnapshot();
+        Assertions.assertEquals(main.getSchemaId(), branch.getSchemaId());
+        Assertions.assertEquals("exp_col", table.getSchemaForSnapshot(branch, 1).getSchema().get(2).getName());
+        Assertions.assertEquals("main_col", table.getSchemaForSnapshot(main, 1).getSchema().get(2).getName());
+
+        // An SDK cache hit can predate a branch-only change. Reload the branch, not main.
+        client.alterTable(new Identifier("db", "t", "exp"), SchemaChange.addColumn("exp2", DataTypes.INT()), false);
+        PaimonMvccSnapshot next = (PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.of(params));
+        PaimonSnapshot changed = next.getSnapshotCacheValue().getSnapshot();
+        Assertions.assertEquals("exp2", table.getSchemaForSnapshot(changed, 2).getSchema().get(3).getName());
+        Assertions.assertEquals(3, table.getSchemaForSnapshot(branch, 1).getSchema().size());
+        Assertions.assertEquals("main_col", table.getFullSchema().get(2).getName());
+    }
+
+    @Test
+    void testUnconfiguredStatusPreservesLegacyComment() throws Exception {
+        client.alterTable(ID, SchemaChange.updateComment("unchanged"), false);
+        PaimonExternalCatalog catalog = localCatalog(223, null);
+        TGetTablesParams params = new TGetTablesParams();
+        params.setCatalog(catalog.getName());
+        params.setDb("db");
+        params.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
+        params.setRequiredColumns(ImmutableSet.of("TABLE_NAME"));
+        List<TTableStatus> status = new FrontendServiceImpl(null).listTableStatus(params).getTables();
+        Assertions.assertEquals(1, status.size());
+        Assertions.assertEquals("unchanged", status.get(0).getComment());
+    }
+
+    @Test
+    void testReusedHistoricalFileSchemaAfterRecreate() throws Exception {
+        append(1);
+        client.alterTable(ID, SchemaChange.addColumn("extra", DataTypes.INT()), false);
+        PaimonExternalCatalog catalog = localCatalog(224, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        PaimonSnapshot before = loadStatementSnapshot(table);
+        Assertions.assertEquals("id", table.getSchemaForSnapshot(before, 0).getSchema().get(0).getName());
+        recreateTable();
+        append(1);
+        client.alterTable(ID, SchemaChange.addColumn("extra", DataTypes.INT()), false);
+        writer = client.getTable(ID);
+        BatchWriteBuilder builder = writer.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(2, 2, 3));
+            commit.commit(write.prepareCommit());
+        }
+        PaimonSnapshot current = loadVersion(table, "2");
+        Assertions.assertEquals(1, current.getSchemaId());
+        Assertions.assertEquals("new_id", table.getSchemaForSnapshot(current, 0).getSchema().get(0).getName());
+    }
+
+    @Test
+    void testUncachedTableUpdateTimeTracksCapture() throws Exception {
+        append(1);
+        PaimonExternalCatalog catalog = localCatalog(225, "0");
+        catalog.modifyCatalogProps(ImmutableMap.of(TABLE_TTL, "0"));
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        PaimonSnapshot old = loadStatementSnapshot(table);
+        Assertions.assertTrue(table.getUpdateTime() > 0);
+        Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableCache(table);
+        table.setUpdateTime(1L);
+        table.getSchemaForSnapshot(old, old.getSchemaId());
+        Assertions.assertEquals(1L, table.getUpdateTime());
+        loadStatementSnapshot(table);
+        Assertions.assertTrue(table.getUpdateTime() > 1L);
+    }
+
+    @Test
+    void testEmptyMainWithFallbackBranch() throws Exception {
+        writer.createBranch("archive");
+        Table main = writer;
+        writer = ((FileStoreTable) main).switchToBranch("archive");
+        append(7);
+        client.alterTable(ID, SchemaChange.setOption("scan.fallback-branch", "archive"), false);
+        PaimonExternalCatalog catalog = localCatalog(226, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        PaimonSnapshotCacheValue first = ((PaimonMvccSnapshot) table.loadSnapshot(
+                Optional.empty(), Optional.empty())).getSnapshotCacheValue();
+        PaimonSnapshot pinned = first.getSnapshot();
+        Assertions.assertEquals(PaimonSnapshot.INVALID_SNAPSHOT_ID, pinned.getSnapshotId());
+        Assertions.assertFalse(pinned.isEmptyAtCapture());
+        Assertions.assertEquals(ImmutableSet.of("p=7"), first.getPartitionInfo().getNameToPartition().keySet());
+        append(8);
+        writer = main;
+        append(9);
+        Assertions.assertEquals(1, pinned.getTable().newReadBuilder().newScan().plan().splits().size());
+        PaimonSnapshotCacheValue combined = ((PaimonMvccSnapshot) table.loadSnapshot(
+                Optional.empty(), Optional.empty())).getSnapshotCacheValue();
+        Assertions.assertEquals(ImmutableSet.of("p=7", "p=8", "p=9"),
+                combined.getPartitionInfo().getNameToPartition().keySet());
+        Assertions.assertEquals(3, combined.getSnapshot().getTable().newReadBuilder().newScan().plan().splits().size());
+    }
+
+    @Test
+    void testBranchEmptyBeforeFirstCommit() throws Exception {
+        writer.createBranch("pending");
+        PaimonExternalCatalog catalog = localCatalog(227, "0");
+        PaimonExternalDatabase db = (PaimonExternalDatabase) catalog.getDbOrAnalysisException("db");
+        PaimonExternalTable table = db.getTableNullable("t");
+        TableScanParams params = new TableScanParams("branch", ImmutableMap.of("name", "pending"), null);
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.setEnv(Env.getCurrentEnv());
+        context.setThreadLocalInfo();
+        try (StatementContext statement = new StatementContext(context, null)) {
+            context.setStatementContext(statement);
+            statement.loadSnapshot(table, Optional.empty(), Optional.of(params));
+            writer = ((FileStoreTable) writer).switchToBranch("pending");
+            append(3);
+            TupleDescriptor desc = new TupleDescriptor(new TupleId(1));
+            desc.setTable(table);
+            desc.setRef(Mockito.mock(TableRef.class));
+            PaimonScanNode scan = new PaimonScanNode(new PlanNodeId(1), desc, false, context.getSessionVariable());
+            scan.setScanParams(params);
+            scan.setSource(new PaimonSource(desc));
+            Assertions.assertTrue(scan.getPaimonSplitFromAPI().isEmpty());
+            PaimonMvccSnapshot next = (PaimonMvccSnapshot) table.loadSnapshot(Optional.empty(), Optional.of(params));
+            Assertions.assertEquals(1, next.getSnapshotCacheValue().getSnapshot().getSnapshotId());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

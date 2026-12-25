@@ -1104,7 +1104,9 @@ public class ShowExecutor {
             if (showStmt.getPattern() != null) {
                 matcher = PatternMatcherWrapper.createMysqlPattern(showStmt.getPattern(), isShowTablesCaseSensitive());
             }
-            List<? extends TableIf> tables = db instanceof PaimonExternalDatabase
+            boolean checkPaimonTables = db instanceof PaimonExternalDatabase
+                    && ((PaimonExternalDatabase) db).usesCatalogCacheTtl();
+            List<? extends TableIf> tables = checkPaimonTables
                     ? ((PaimonExternalDatabase) db).getTablesForStatus() : db.getTables();
             for (TableIf table : tables) {
                 if (matcher != null && !matcher.match(table.getName())) {
@@ -1168,7 +1170,7 @@ public class ShowExecutor {
                 // Create_options
                 row.add(null);
 
-                if (table instanceof PaimonExternalTable) {
+                if (checkPaimonTables) {
                     Optional<String> comment = ((PaimonExternalTable) table).getCommentForTableStatus();
                     if (!comment.isPresent()) {
                         continue;

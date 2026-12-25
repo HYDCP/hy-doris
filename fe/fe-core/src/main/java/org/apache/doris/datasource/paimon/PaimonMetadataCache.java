@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.CacheFactory;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
@@ -35,6 +36,7 @@ import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.DataTable;
@@ -70,30 +72,46 @@ public class PaimonMetadataCache {
     }
 
     PaimonCatalogCache forCatalog(PaimonExternalCatalog catalog) {
-        PaimonCatalogCache cached = catalogCaches.get(catalog.getId());
-        if (cached != null && cached.matches(catalog.catalog, catalog.cacheProperties())) {
-            return cached;
-        }
-        // Never perform SDK I/O or acquire the catalog monitor under a map lock.
-        AtomicReference<PaimonCatalogCache> replaced = new AtomicReference<>();
-        PaimonCatalogCache result = catalogCaches.compute(catalog.getId(), (id, current) -> {
-            // DROP removes the registration before invalidating this key. Check identity under
-            // the same key lock so a delayed first lookup cannot publish after that invalidation.
-            if (Env.getCurrentEnv().getCatalogMgr().getCatalog(id) != catalog) {
-                throw new CacheException("Paimon catalog %s is no longer registered", null, id);
+        long id = catalog.getId();
+        while (true) {
+            Catalog client;
+            String type;
+            ExecutionAuthenticator authenticator;
+            Map<String, String> properties;
+            // ALTER clears the authenticator on reset. Capture it with the initialized SDK
+            // under the same monitor, but never hold that monitor while registering a cache.
+            synchronized (catalog) {
+                catalog.makeSureInitialized();
+                client = catalog.catalog;
+                properties = catalog.cacheProperties();
+                PaimonCatalogCache cached = catalogCaches.get(id);
+                if (cached != null && cached.matches(client, properties)) {
+                    return cached;
+                }
+                type = catalog.catalogType;
+                authenticator = catalog.getExecutionAuthenticator();
             }
-            Map<String, String> properties = catalog.cacheProperties();
-            if (current != null && current.matches(catalog.catalog, properties)) {
-                return current;
+            AtomicReference<PaimonCatalogCache> replaced = new AtomicReference<>();
+            PaimonCatalogCache result = catalogCaches.compute(id, (key, current) -> {
+                // DROP removes the registration before invalidating this key.
+                if (Env.getCurrentEnv().getCatalogMgr().getCatalog(key) != catalog) {
+                    throw new CacheException("Paimon catalog %s is no longer registered", null, key);
+                }
+                // A delayed publisher must never displace a newer SDK or policy.
+                if (catalog.catalog != client || catalog.cacheProperties() != properties
+                        || (current != null && current.matches(client, properties))) {
+                    return current;
+                }
+                replaced.set(current);
+                return new PaimonCatalogCache(client, type, authenticator, properties, executor, null);
+            });
+            if (replaced.get() != null) {
+                replaced.get().retire();
             }
-            replaced.set(current);
-            return new PaimonCatalogCache(catalog.catalog, catalog.catalogType, catalog.getExecutionAuthenticator(),
-                    properties, executor, null);
-        });
-        if (replaced.get() != null) {
-            replaced.get().retire();
+            if (result != null && result.matches(catalog.catalog, catalog.cacheProperties())) {
+                return result;
+            }
         }
-        return result;
     }
 
     @NotNull

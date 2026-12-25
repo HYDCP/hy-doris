@@ -34,10 +34,11 @@ public class PaimonExternalDatabase extends ExternalDatabase<PaimonExternalTable
         super(extCatalog, id, name, remoteName, InitDatabaseLog.Type.PAIMON);
     }
 
+    public boolean usesCatalogCacheTtl() {
+        return ((PaimonExternalCatalog) extCatalog).hasPaimonCacheTtl();
+    }
+
     public List<PaimonExternalTable> getTablesForStatus() {
-        if (!((PaimonExternalCatalog) extCatalog).hasPaimonCacheTtl()) {
-            return getTables();
-        }
         // The cached name list can outlive a remote DROP. Check names once per database,
         // independently of TABLE_COMMENT projection, without opening every SDK table.
         List<PaimonExternalTable> tables;
