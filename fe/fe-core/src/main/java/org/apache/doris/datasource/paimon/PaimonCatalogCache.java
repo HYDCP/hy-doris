@@ -23,6 +23,7 @@ import org.apache.doris.common.CacheFactory;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalCatalog;
@@ -43,10 +44,13 @@ import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.partition.Partition;
+import org.apache.paimon.privilege.PrivilegedCatalog;
+import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 
@@ -168,15 +172,19 @@ final class PaimonCatalogCache {
         return execute(name, () -> readSdkTable(client, identifier, true));
     }
 
+    private static <T extends Catalog> T catalogLayer(Catalog client, Class<T> type) {
+        while (client instanceof DelegateCatalog && !type.isInstance(client)) {
+            client = ((DelegateCatalog) client).wrapped();
+        }
+        return type.isInstance(client) ? type.cast(client) : null;
+    }
+
     static Table readSdkTable(Catalog client, Identifier identifier, boolean reload)
             throws Catalog.TableNotExistException, InterruptedException {
         // PrivilegedCatalog does not forward invalidateTable in Paimon 1.1.1. Always
         // perform the read through the original client so its checks remain in force.
-        Catalog layer = client;
-        while (layer instanceof DelegateCatalog && !(layer instanceof CachingCatalog)) {
-            layer = ((DelegateCatalog) layer).wrapped();
-        }
-        if (!(layer instanceof CachingCatalog)) {
+        CachingCatalog layer = catalogLayer(client, CachingCatalog.class);
+        if (layer == null) {
             return client.getTable(identifier);
         }
         // CachingCatalog uses getIfPresent -> remote load -> put. A preceding miss must
@@ -257,33 +265,14 @@ final class PaimonCatalogCache {
     }
 
     private PaimonSnapshotCacheValue loadSnapshot(TableEntry entry) {
-        return execute(entry.name, () -> loadPartitions(capture(entry, null)));
+        return execute(entry.name, () -> loadPartitions(capture(entry, null, null)));
     }
 
     PaimonSnapshotCacheValue getVersionedSnapshot(NameMapping name, Optional<TableSnapshot> querySnapshot,
             Optional<TableScanParams> scanParams) {
         TableEntry entry = entry(name);
-        return execute(name, () -> {
-            DataTable table = isolatedTable((DataTable) entry.table.get());
-            Snapshot selected = PaimonUtil.getPaimonSnapshot(table, querySnapshot, scanParams);
-            TableSchema schema = table.schemaManager().schema(selected.schemaId());
-            // A historical version can differ from the current table, or reuse ids after
-            // DROP + CREATE. Only share file schemas when the captured generation matches.
-            TableEntry owner = entry.observeSchema(table, schema) != null ? entry : new TableEntry(name, table);
-            PaimonSnapshot pinned;
-            if (table instanceof FileStoreTable
-                    && !table.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key())) {
-                // Use the schema already read above instead of reopening its path during time travel.
-                FileStoreTable file = (FileStoreTable) table;
-                pinned = pin(owner, file.copy(schema.copy(file.schema().options())), selected.id(), schema);
-            } else {
-                // The SDK maps a main snapshot to the fallback branch by timestamp.
-                Table selectedTable = table.copy(Collections.singletonMap(
-                        CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(selected.id())));
-                pinned = new PaimonSnapshot(selected.id(), schema, selectedTable, owner, false);
-            }
-            return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
-        });
+        return execute(name, () -> new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY,
+                capture(entry, null, table -> PaimonUtil.getPaimonSnapshot(table, querySnapshot, scanParams))));
     }
 
     PaimonSnapshotCacheValue getBranchSnapshot(NameMapping name, String branch) {
@@ -292,7 +281,7 @@ final class PaimonCatalogCache {
             // the statement so a historical file lookup cannot hit main's schema cache.
             Identifier id = new Identifier(name.getRemoteDbName(), name.getRemoteTblName(), branch);
             Table table = readSdkTable(client, id, tables == null);
-            PaimonSnapshot pinned = capture(new TableEntry(name, table), id);
+            PaimonSnapshot pinned = capture(new TableEntry(name, table), id, null);
             return new PaimonSnapshotCacheValue(PaimonPartitionInfo.EMPTY, pinned);
         });
     }
@@ -312,50 +301,101 @@ final class PaimonCatalogCache {
         return base;
     }
 
-    private PaimonSnapshot capture(TableEntry entry, Identifier branch)
-            throws Catalog.TableNotExistException, InterruptedException {
-        NameMapping name = entry.name;
-        // Reopen the same branch once if the SDK handle predates the observed schema.
+    @FunctionalInterface
+    private interface VersionSelector {
+        Snapshot select(DataTable table) throws UserException;
+    }
+
+    private PaimonSnapshot capture(TableEntry initial, Identifier branch, VersionSelector version)
+            throws Catalog.TableNotExistException, InterruptedException, UserException {
+        NameMapping name = initial.name;
+        TableEntry entry = initial;
+        // A versioned scan needs the current SDK handle too. Copying a selected schema onto
+        // a stale handle cannot restore a newly configured fallback branch or table options.
         for (int attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0) {
                 entry = branch == null ? new TableEntry(name)
                         : new TableEntry(name, readSdkTable(client, branch, true));
             }
             DataTable base = (DataTable) entry.table.get();
-            Table table = isolatedTable(base);
-            long id = table.latestSnapshot().map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
+            DataTable table = isolatedTable(base);
+            Snapshot selected = version == null ? table.latestSnapshot().orElse(null) : version.select(table);
             TableSchema latest = base.schemaManager().latest().orElseThrow(
                     () -> new IllegalStateException("Missing schema for " + name));
             TableSchema schema = entry.observeSchema(base, latest);
-            if (schema != null) {
-                return pin(entry, table, id, schema);
+            if (schema == null) {
+                continue;
             }
+            TableEntry owner = entry;
+            if (version != null && selected.schemaId() != schema.id()) {
+                // Older versions keep their own file schema history, independent of the current table.
+                schema = table.schemaManager().schema(selected.schemaId());
+                owner = new TableEntry(name, table);
+            }
+            long id = selected == null ? PaimonSnapshot.INVALID_SNAPSHOT_ID : selected.id();
+            PaimonSnapshot pinned = pin(owner, table, branch, id, schema, version != null);
+            if (version != null && entry != initial && tables != null) {
+                // Explicit versions bypass the ordinary snapshot loader. Publish only the
+                // refreshed base handle, never the historical schema or a superseded generation.
+                tables.asMap().replace(name, initial, entry);
+            }
+            return pinned;
         }
         throw new IllegalStateException("Paimon table changed during reload: " + name);
     }
 
-    private PaimonSnapshot pin(TableEntry entry, Table table, long id, TableSchema schema) {
+    private PaimonSnapshot pin(TableEntry entry, Table table, Identifier branch, long id, TableSchema schema,
+            boolean versioned) {
         long scanId = id;
-        if (id == PaimonSnapshot.INVALID_SNAPSHOT_ID && table instanceof FileStoreTable) {
-            String fallback = table.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key());
+        if (table instanceof FileStoreTable) {
+            FileStoreTable file = (FileStoreTable) table;
+            String fallback = file.options().get(CoreOptions.SCAN_FALLBACK_BRANCH.key());
             if (fallback != null && !fallback.trim().isEmpty()) {
-                // An empty main branch can still serve committed fallback partitions. Pin
-                // only that branch so a concurrent first main commit cannot join this scan.
-                FileStoreTable file = (FileStoreTable) table;
-                file.newScan(); // Validate main/fallback schema compatibility before switching.
-                table = file.switchToBranch(fallback);
-                scanId = table.latestSnapshot().map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
+                if (id == PaimonSnapshot.INVALID_SNAPSHOT_ID) {
+                    // Pin the fallback alone so a concurrent first main commit cannot join the scan.
+                    file.newScan(); // Validate main/fallback schema compatibility before switching.
+                    table = file.switchToBranch(fallback);
+                    scanId = table.latestSnapshot().map(Snapshot::id).orElse(PaimonSnapshot.INVALID_SNAPSHOT_ID);
+                } else if (file.snapshotManager().copyWithBranch(fallback).latestSnapshotId() == null) {
+                    // Paimon 1.1.1 maps a pinned main snapshot to id 1 even on an empty fallback.
+                    // Bind main alone so neither metadata enumeration nor planning requires that id.
+                    table = mainOnly(file, entry.name, branch);
+                }
+            } else if (versioned && file.schema().id() != schema.id()) {
+                table = file.copy(schema.copy(file.schema().options()));
             }
         }
         boolean empty = scanId == PaimonSnapshot.INVALID_SNAPSHOT_ID;
         if (!empty) {
             Map<String, String> options = Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(),
                     Long.toString(scanId));
-            table = table instanceof FileStoreTable ? ((FileStoreTable) table).copyWithoutTimeTravel(options)
+            // Let the SDK translate historical schema and snapshot ids on both fallback branches.
+            boolean travel = versioned && table.options().containsKey(CoreOptions.SCAN_FALLBACK_BRANCH.key());
+            table = table instanceof FileStoreTable && !travel ? ((FileStoreTable) table).copyWithoutTimeTravel(options)
                     : table.copy(options);
         }
         // The main id remains the version reported to MTMV, even for a fallback-only scan.
         return new PaimonSnapshot(id, schema, table, entry, empty);
+    }
+
+    private FileStoreTable mainOnly(FileStoreTable file, NameMapping name, Identifier branch) {
+        file.newScan(); // Preserve SDK validation before selecting a single branch.
+        boolean privileged = file instanceof PrivilegedFileStoreTable;
+        FileStoreTable underlying = privileged ? ((PrivilegedFileStoreTable) file).wrapped() : file;
+        if (!(underlying instanceof FallbackReadFileStoreTable)) {
+            return file;
+        }
+        FileStoreTable main = ((FallbackReadFileStoreTable) underlying).wrapped();
+        if (!privileged) {
+            return main;
+        }
+        // Keep the original catalog's privilege checks on the scan, including on a named branch.
+        PrivilegedCatalog layer = catalogLayer(client, PrivilegedCatalog.class);
+        if (layer == null) {
+            throw new IllegalStateException("Missing Paimon privilege manager for " + name);
+        }
+        Identifier id = branch == null ? Identifier.create(name.getRemoteDbName(), name.getRemoteTblName()) : branch;
+        return PrivilegedFileStoreTable.wrap(main, layer.privilegeManager().getPrivilegeChecker(), id);
     }
 
     private PaimonSnapshotCacheValue loadPartitions(PaimonSnapshot pinned) throws Exception {

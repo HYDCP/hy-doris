@@ -1093,6 +1093,98 @@ class PaimonCatalogCacheTest {
         Assertions.assertEquals(3, combined.getSnapshot().getTable().newReadBuilder().newScan().plan().splits().size());
     }
 
+    private void assertPartitions(PaimonSnapshot pinned, Integer... expected) {
+        Assertions.assertEquals(Arrays.asList(expected), pinned.getTable().newReadBuilder().newScan().plan()
+                .splits().stream().map(split -> ((DataSplit) split).partition().getInt(0))
+                .sorted().collect(Collectors.toList()));
+    }
+
+    @Test
+    void testVersionAndTagReloadChangedFallback() throws Exception {
+        append(1);
+        PaimonExternalCatalog catalog = localCatalog(229, "0");
+        PaimonExternalTable table = ((PaimonExternalDatabase) catalog.getDbOrAnalysisException("db"))
+                .getTableNullable("t");
+        PaimonSnapshot old = loadStatementSnapshot(table);
+        writer.createBranch("archive");
+        writer = ((FileStoreTable) writer).switchToBranch("archive");
+        append(7);
+        client.alterTable(ID, SchemaChange.setOption("scan.fallback-branch", "archive"), false);
+        writer = client.getTable(ID);
+        append(9);
+        writer.createTag("combined", 2L);
+        // No ordinary read or REFRESH between the option change and either versioned read.
+        assertPartitions(loadVersion(table, "combined"), 1, 7, 9);
+        assertPartitions(loadVersion(table, "2"), 1, 7, 9);
+        assertPartitions(old, 1);
+    }
+
+    @Test
+    void testVersionUsesRecreatedTableOptions() throws Exception {
+        append(1);
+        PaimonExternalCatalog catalog = localCatalog(230, "0");
+        PaimonExternalTable table = ((PaimonExternalDatabase) catalog.getDbOrAnalysisException("db"))
+                .getTableNullable("t");
+        loadStatementSnapshot(table);
+        client.dropTable(ID, false);
+        client.createTable(ID, Schema.newBuilder().column("id", DataTypes.INT()).column("p", DataTypes.INT())
+                .partitionKeys("p").option("file.format", "avro").option("write-only", "true").build(), false);
+        writer = client.getTable(ID);
+        writer.createBranch("archive");
+        writer = ((FileStoreTable) writer).switchToBranch("archive");
+        append(7);
+        client.alterTable(ID, SchemaChange.setOption("scan.fallback-branch", "archive"), false);
+        writer = client.getTable(ID);
+        append(9);
+        assertPartitions(loadVersion(table, "1"), 7, 9);
+    }
+
+    @Test
+    void testEmptyFallbackDoesNotHideMain() throws Exception {
+        writer.createBranch("archive");
+        Table archive = ((FileStoreTable) writer).switchToBranch("archive");
+        client.alterTable(ID, SchemaChange.setOption("scan.fallback-branch", "archive"), false);
+        writer = client.getTable(ID);
+        append(9);
+        PaimonExternalCatalog catalog = localCatalog(231, "0");
+        PaimonExternalTable table = ((PaimonExternalDatabase) catalog.getDbOrAnalysisException("db"))
+                .getTableNullable("t");
+        Assertions.assertEquals(2, table.getFullSchema().size());
+        Assertions.assertEquals(ImmutableSet.of("p=9"), table.getNameToPartitionItems(Optional.empty()).keySet());
+        PaimonSnapshot first = loadStatementSnapshot(table);
+        PaimonSnapshot version = loadVersion(table, "1");
+        Table main = writer;
+        writer = archive;
+        append(7);
+        writer = main;
+        append(10);
+        assertPartitions(first, 9);
+        assertPartitions(version, 9);
+        assertPartitions(loadStatementSnapshot(table), 7, 9, 10);
+    }
+
+    @Test
+    void testEmptyFallbackRetainsPrivilegeChecks() throws Exception {
+        writer.createBranch("archive");
+        client.alterTable(ID, SchemaChange.setOption("scan.fallback-branch", "archive"), false);
+        writer = client.getTable(ID);
+        append(9);
+        PrivilegeManager manager = Mockito.mock(PrivilegeManager.class);
+        PrivilegeChecker checker = Mockito.mock(PrivilegeChecker.class);
+        Mockito.when(manager.getPrivilegeChecker()).thenReturn(checker);
+        Catalog reader = CatalogFactory.createCatalog(CatalogContext.create(new Path(warehouse.toUri())));
+        try (Catalog privileged = new PrivilegedCatalog(reader, () -> manager)) {
+            PaimonCatalogCache cache = new PaimonCatalogCache(privileged, PaimonExternalCatalog.PAIMON_FILESYSTEM,
+                    auth, ImmutableMap.of(SNAPSHOT_TTL, "0"), executor, null);
+            PaimonSnapshot pinned = cache.getSnapshot(NAME).getSnapshot();
+            Mockito.clearInvocations(checker);
+            assertPartitions(pinned, 9);
+            Mockito.verify(checker, Mockito.atLeastOnce()).assertCanSelect(ID);
+            Mockito.doThrow(new IllegalStateException("denied")).when(checker).assertCanSelect(ID);
+            Assertions.assertThrows(IllegalStateException.class, () -> pinned.getTable().newReadBuilder().newScan());
+        }
+    }
+
     @Test
     void testBranchEmptyBeforeFirstCommit() throws Exception {
         writer.createBranch("pending");
