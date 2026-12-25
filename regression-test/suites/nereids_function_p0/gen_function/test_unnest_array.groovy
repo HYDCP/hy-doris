@@ -321,10 +321,42 @@ suite("test_unnest_array") {
 
     def previousMode = sql("SELECT @@sql_mode")[0][0]
     try {
+        // HAVING must not count expanded rows or turn an empty array into one NULL row.
+        sql "SET sql_mode = 'ONLY_FULL_GROUP_BY'"
+        test {
+            sql "SELECT UNNEST([7, 7]) + NULL AS v HAVING COUNT(*) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT UNNEST([]) + NULL AS v HAVING COUNT(*) = 0"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([7, 7]) AS v FROM (SELECT 1 k) t HAVING SUM(k) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT UNNEST([7, 7]) AS v FROM (SELECT 1 k UNION ALL SELECT 2) t HAVING TRUE OR COUNT(*) = 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        // DISTINCT must not make ORDER BY count the frequency of each array element.
+        test {
+            sql "SELECT DISTINCT UNNEST([1, 2, 2]) AS v ORDER BY COUNT(*) DESC, v LIMIT 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+
         sql "SET sql_mode = ''"
         test {
             sql "SELECT UNNEST([7, 7]) AS v, COUNT(*) AS n FROM (SELECT 1 AS k) t"
             exception "UNNEST and aggregate functions"
+        }
+        test {
+            sql "SELECT k, UNNEST([7, 7]) AS v FROM (SELECT 1 k) t HAVING COUNT(*) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([1, 2, 2]) AS v HAVING v > 0 ORDER BY ABS(COUNT(*)) DESC, v LIMIT 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
         }
         def beforeExpansion = sql """
             SELECT CAST(UNNEST([7, 7]) AS STRING) AS v, CAST(n AS STRING)
@@ -335,6 +367,24 @@ suite("test_unnest_array") {
     } finally {
         sql "SET sql_mode = '${previousMode}'"
     }
+
+    def filteredDistinct = sql """
+        SELECT DISTINCT UNNEST(['a', 'b', 'b']) AS v HAVING v > 'a' ORDER BY v
+    """
+    assertEquals([["b"]], filteredDistinct)
+    def separateAggregate = sql """
+        SELECT UNNEST(['a', 'b']) AS v HAVING (SELECT COUNT(*) FROM (SELECT 1) s) = 1 ORDER BY v
+    """
+    assertEquals([["a"], ["b"]], separateAggregate)
+    def groupedUnnest = sql """
+        SELECT v FROM UNNEST(['a', 'b', 'b']) u(v) GROUP BY v HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC, v
+    """
+    assertEquals([["b"], ["a"]], groupedUnnest)
+    def groupedExplode = sql """
+        SELECT v FROM (SELECT ['a', 'b', 'b'] codes) t LATERAL VIEW EXPLODE(codes) u AS v
+        GROUP BY v HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC, v
+    """
+    assertEquals(groupedUnnest, groupedExplode)
 
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"

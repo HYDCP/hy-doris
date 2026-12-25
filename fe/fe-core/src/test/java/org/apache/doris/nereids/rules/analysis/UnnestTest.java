@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -287,6 +288,40 @@ class UnnestTest extends TestWithFeService {
             singleGenerate(analyze("select count(*) from unnest([7,7]) u(v)"));
         } finally {
             connectContext.getSessionVariable().setSqlMode(previous);
+        }
+    }
+
+    @Test
+    void testSelectUnnestWithHavingAndOrderByAggregates() {
+        long previous = connectContext.getSessionVariable().getSqlMode();
+        try {
+            for (long mode : new long[] {SqlModeHelper.MODE_ONLY_FULL_GROUP_BY, 0}) {
+                connectContext.getSessionVariable().setSqlMode(mode);
+                for (String sql : new String[] {"select unnest([7,7]) + null as v having count(*) = 2",
+                        "select unnest([]) + null as v having count(*) = 0",
+                        "select k, unnest([7,7]) as v from (select 1 k) t having count(*) = 2",
+                        "select distinct unnest([7,7]) as v from orgs having sum(id) > 0",
+                        "select unnest([7,7]) as v from orgs having true or count(*) = 1",
+                        "select distinct unnest([1,2,2]) as v order by count(*) desc, v limit 1",
+                        "select distinct unnest(codes) as v from orgs having v > 'a' order by v, abs(sum(id))"}) {
+                    AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+                    Assertions.assertTrue(error.getMessage().contains("SELECT-list UNNEST"), sql);
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(previous);
+        }
+    }
+
+    @Test
+    void testUnnestAggregateScope() {
+        for (String sql : new String[] {"select distinct unnest([1,2,2]) as v having v > 1 order by v",
+                "select unnest([1,2]) as v having (select count(*) from orgs) > 0",
+                "select unnest([7,7]) from (select count(*) n from orgs having count(*) = 1) t",
+                "select v from (select unnest([1,2,2]) v) t group by v having count(*) > 1 order by count(*)",
+                "select v from unnest([1,2,2]) u(v) group by v having count(*) > 1 order by count(*)",
+                "select count(*) from orgs lateral view explode(codes) u as v having count(*) > 0"}) {
+            singleGenerate(analyze(sql));
         }
     }
 
