@@ -208,6 +208,25 @@ suite("test_unnest_array") {
     """
     assertEquals([["outer"]], scopedAliases)
 
+    // Put the window and the expansion in separate stages to choose which rows to count.
+    test {
+        sql "SELECT UNNEST([1, 2]), COUNT(*) OVER ()"
+        exception "UNNEST and window functions"
+    }
+    test {
+        sql "SELECT ROW_NUMBER() OVER (ORDER BY id), UNNEST(codes) FROM test_unnest_orgs"
+        exception "UNNEST and window functions"
+    }
+    def countBefore = sql """
+        SELECT UNNEST(['a', 'b']) AS v, CAST(n AS STRING)
+        FROM (SELECT COUNT(*) OVER () AS n FROM (SELECT 1 AS id) s) t ORDER BY v
+    """
+    assertEquals([["a", "1"], ["b", "1"]], countBefore)
+    def countAfter = sql """
+        SELECT v, CAST(COUNT(*) OVER () AS STRING) FROM UNNEST(['a', 'b']) u(v) ORDER BY v
+    """
+    assertEquals([["a", "2"], ["b", "2"]], countAfter)
+
     test {
         sql "SELECT UNNEST(42)"
         exception "UNNEST requires an ARRAY"

@@ -707,6 +707,11 @@ public class BindExpression implements AnalysisRuleFactory {
         if (!hasUnnest) {
             return project.withProjects(projects);
         }
+        // Window extraction runs after binding. Adding Generate here would make a window
+        // in the same SELECT list see expanded rows instead of the original input.
+        if (ExpressionUtils.containsWindowExpression(projects)) {
+            throw new AnalysisException("UNNEST and window functions are not supported in the same SELECT list");
+        }
         // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
         List<Unnest> unnests = new ArrayList<>(1);
         for (NamedExpression projectExpr : projects) {

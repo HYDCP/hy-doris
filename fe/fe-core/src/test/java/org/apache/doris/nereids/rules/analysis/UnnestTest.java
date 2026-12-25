@@ -251,6 +251,25 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testUnnestWindowEvaluationOrder() {
+        for (String sql : new String[] {"select unnest([1,2]), count(*) over ()",
+                "select row_number() over (order by id), unnest(codes) from orgs",
+                "select unnest([1,2]) + count(*) over (partition by id) from orgs",
+                "select sum(unnest(scores)) over () from (select [1,2] scores) t"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST and window functions"), sql);
+        }
+        for (String sql : new String[] {"select x, count(*) over () from unnest([1,2]) u(x)",
+                "select x, count(*) over () from orgs lateral view explode(codes) u as x",
+                "select unnest(codes), n from (select codes, count(*) over () n from orgs) t",
+                "select v, count(*) over () from (select unnest([1,2]) v) t"}) {
+            Plan plan = analyze(sql);
+            Assertions.assertEquals(2, plan.getOutput().size(), sql);
+            singleGenerate(plan);
+        }
+    }
+
+    @Test
     void testStarDoesNotExposeInternalSlot() {
         Plan plan = analyze("select *, unnest(codes) as code from orgs");
         Assertions.assertEquals(analyze("select * from orgs").getOutput().size() + 1, plan.getOutput().size());
