@@ -292,6 +292,39 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testUnnestBeforeAggregateFolding() {
+        boolean previous = connectContext.getSessionVariable().isEnableSqlCache();
+        try {
+            for (boolean cache : new boolean[] {false, true}) {
+                connectContext.getSessionVariable().setEnableSqlCache(cache);
+                for (String sql : new String[] {
+                        "select unnest([7,7]), true or count(*) = 2 from orgs",
+                        "select false and sum(id) = 1, unnest(codes) from orgs",
+                        "select unnest([7,7]), (count(*) + null) + rand() from orgs",
+                        "select unnest([7,7]), array_map(x -> true or count(*) = 1, [1]) from orgs"}) {
+                    AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+                    Assertions.assertTrue(error.getMessage().contains("UNNEST and aggregate functions"), sql);
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableSqlCache(previous);
+        }
+    }
+
+    @Test
+    void testFoldedAggregateInAliasFunction() throws Exception {
+        createFunction("create alias function hidden_sum(int) with parameter(n) as if(true or sum(n) = 1, 1, 0)");
+        createFunction("create alias function scalar_abs(int) with parameter(n) as abs(n)");
+        for (String sql : new String[] {"select unnest([1,2]), hidden_sum(1) from orgs",
+                "select unnest([]) + null as v having hidden_sum(1) > 0",
+                "select distinct unnest([1,2,2]) v order by scalar_abs(hidden_sum(1)), v"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST"), sql);
+        }
+        singleGenerate(analyze("select unnest([1,2]), scalar_abs(id) from orgs"));
+    }
+
+    @Test
     void testSelectUnnestWithHavingAndOrderByAggregates() {
         long previous = connectContext.getSessionVariable().getSqlMode();
         try {
@@ -303,6 +336,10 @@ class UnnestTest extends TestWithFeService {
                         "select distinct unnest([7,7]) as v from orgs having sum(id) > 0",
                         "select unnest([7,7]) as v from orgs having true or count(*) = 1",
                         "select distinct unnest([1,2,2]) as v order by count(*) desc, v limit 1",
+                        "select unnest([]) + null as v having array_sum(array_map(x -> count(*), [1])) = 0",
+                        "select unnest([7,7]) as v having true or array_sum(array_map(x -> sum(1), [1])) = 2",
+                        "select distinct unnest([1,2,2]) as v order by"
+                                + " array_sum(array_map(x -> array_sum(array_map(y -> count(*), [1])), [1])) desc, v",
                         "select distinct unnest(codes) as v from orgs having v > 'a' order by v, abs(sum(id))"}) {
                     AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
                     Assertions.assertTrue(error.getMessage().contains("SELECT-list UNNEST"), sql);
@@ -317,6 +354,8 @@ class UnnestTest extends TestWithFeService {
     void testUnnestAggregateScope() {
         for (String sql : new String[] {"select distinct unnest([1,2,2]) as v having v > 1 order by v",
                 "select unnest([1,2]) as v having (select count(*) from orgs) > 0",
+                "select unnest([1,2]), (select count(*) from orgs)",
+                "select unnest([1,2]) as v having array_sum(array_map(x -> x + 1, [1])) > 0 order by v",
                 "select unnest([7,7]) from (select count(*) n from orgs having count(*) = 1) t",
                 "select v from (select unnest([1,2,2]) v) t group by v having count(*) > 1 order by count(*)",
                 "select v from unnest([1,2,2]) u(v) group by v having count(*) > 1 order by count(*)",
@@ -329,6 +368,7 @@ class UnnestTest extends TestWithFeService {
     void testUnnestWindowEvaluationOrder() {
         for (String sql : new String[] {"select unnest([1,2]), count(*) over ()",
                 "select row_number() over (order by id), unnest(codes) from orgs",
+                "select unnest([7,7]), true or row_number() over () = 2 from orgs",
                 "select unnest([1,2]) + count(*) over (partition by id) from orgs",
                 "select sum(unnest(scores)) over () from (select [1,2] scores) t"}) {
             AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);

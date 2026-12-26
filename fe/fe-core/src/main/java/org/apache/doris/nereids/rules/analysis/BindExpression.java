@@ -674,8 +674,10 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalProject<Plan> project = ctx.root;
         CascadesContext cascadesContext = ctx.cascadesContext;
 
-        SimpleExprAnalyzer analyzer = buildSimpleExprAnalyzer(
-                project, cascadesContext, project.children(), true, true);
+        ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(cascadesContext);
+        ExpressionAnalyzer projectAnalyzer = new ExpressionAnalyzer(project,
+                inputScope(cascadesContext, project.children()), cascadesContext, true, true);
+        SimpleExprAnalyzer analyzer = expr -> projectAnalyzer.analyze(expr, rewriteContext);
 
         List<NamedExpression> excepts = project.getExcepts();
         Supplier<Set<NamedExpression>> boundExcepts = Suppliers.memoize(
@@ -715,11 +717,11 @@ public class BindExpression implements AnalysisRuleFactory {
         }
         // Window extraction runs after binding. Adding Generate here would make a window
         // in the same SELECT list see expanded rows instead of the original input.
-        if (ExpressionUtils.containsWindowExpression(projects)) {
+        if (projectAnalyzer.hasWindowExpression()) {
             throw new AnalysisException("UNNEST and window functions are not supported in the same SELECT list");
         }
         // ProjectToGlobalAggregate would aggregate the expanded rows, even with ONLY_FULL_GROUP_BY disabled.
-        if (ExpressionUtils.hasNonWindowAggregateFunction(projects)) {
+        if (projectAnalyzer.hasAggregateFunction()) {
             throw new AnalysisException("UNNEST and aggregate functions are not supported in the same SELECT list");
         }
         // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
@@ -1213,32 +1215,19 @@ public class BindExpression implements AnalysisRuleFactory {
         boolean rejectAggregate = isSelectUnnestClause(clausePlan);
         ExpressionAnalyzer expressionAnalyzer = new ExpressionAnalyzer(clausePlan, defaultScope, cascadesContext,
                 enableExactMatch, bindSlotInOuterScope) {
-            // Check each call before a parent expression such as TRUE OR ... can fold it away.
-            private Expression checkUnnestAggregate(Expression expr) {
-                if (rejectAggregate && expr instanceof AggregateFunction) {
-                    String clause = clausePlan instanceof LogicalHaving ? "HAVING" : "ORDER BY";
-                    throw new AnalysisException("SELECT-list UNNEST does not support aggregate functions in " + clause);
-                }
-                return expr;
-            }
-
-            @Override
-            public Expression visitAggregateFunction(AggregateFunction function, ExpressionRewriteContext context) {
-                // COUNT(*) is already bound by the parser.
-                return checkUnnestAggregate(super.visitAggregateFunction(function, context));
-            }
-
-            @Override
-            public Expression visitUnboundFunction(UnboundFunction function, ExpressionRewriteContext context) {
-                return checkUnnestAggregate(super.visitUnboundFunction(function, context));
-            }
-
             @Override
             protected List<? extends Expression> bindSlotByThisScope(UnboundSlot unboundSlot) {
                 return customSlotBinder.bindSlot(this, unboundSlot);
             }
         };
-        return expr -> expressionAnalyzer.analyze(expr, rewriteContext);
+        return expr -> {
+            Expression bound = expressionAnalyzer.analyze(expr, rewriteContext);
+            if (rejectAggregate && expressionAnalyzer.hasAggregateFunction()) {
+                String clause = clausePlan instanceof LogicalHaving ? "HAVING" : "ORDER BY";
+                throw new AnalysisException("SELECT-list UNNEST does not support aggregate functions in " + clause);
+            }
+            return bound;
+        };
     }
 
     private interface SimpleExprAnalyzer {

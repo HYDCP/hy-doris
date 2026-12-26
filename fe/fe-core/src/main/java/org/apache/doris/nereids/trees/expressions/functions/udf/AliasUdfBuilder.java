@@ -36,6 +36,7 @@ import com.google.common.collect.Maps;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -81,6 +82,11 @@ public class AliasUdfBuilder extends UdfBuilder {
 
     @Override
     public Pair<Expression, BoundFunction> build(String name, List<?> arguments) {
+        return build(arguments, analyzer -> {});
+    }
+
+    /** Report calls in the alias body even if simplification removes them from the result. */
+    public Pair<Expression, BoundFunction> build(List<?> arguments, Consumer<ExpressionAnalyzer> onAnalyzed) {
         // use AliasFunction to process TypeCoercion
         BoundFunction boundAliasFunction = ((BoundFunction) aliasUdf.withChildren(arguments.stream()
                 .map(Expression.class::cast).collect(Collectors.toList())));
@@ -112,7 +118,9 @@ public class AliasUdfBuilder extends UdfBuilder {
             }
         };
 
-        return Pair.of(udfAnalyzer.analyze(aliasUdf.getUnboundFunction()), boundAliasFunction);
+        Expression body = udfAnalyzer.analyze(aliasUdf.getUnboundFunction());
+        onAnalyzed.accept(udfAnalyzer);
+        return Pair.of(body, boundAliasFunction);
     }
 
     @Override
