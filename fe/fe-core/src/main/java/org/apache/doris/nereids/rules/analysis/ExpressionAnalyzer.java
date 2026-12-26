@@ -69,6 +69,7 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
@@ -147,6 +148,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     private final boolean wantToParseSqlFromSqlCache;
     private boolean currentInLambda;
     private boolean hasNondeterministic;
+    // Accumulate across expressions bound by this analyzer. Boolean simplification and SQL cache
+    // folding can remove a call before the enclosing SELECT list or clause is checked.
+    private boolean hasAggregateFunction;
+    private boolean hasWindowExpression;
 
     /** ExpressionAnalyzer */
     public ExpressionAnalyzer(Plan currentPlan, Scope scope,
@@ -157,6 +162,20 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         this.bindSlotInOuterScope = bindSlotInOuterScope;
         this.wantToParseSqlFromSqlCache = cascadesContext != null
                 && CacheAnalyzer.canUseSqlCache(cascadesContext.getConnectContext().getSessionVariable());
+    }
+
+    boolean hasAggregateFunction() {
+        return hasAggregateFunction;
+    }
+
+    boolean hasWindowExpression() {
+        return hasWindowExpression;
+    }
+
+    // Lambdas and alias UDFs introduce a slot scope, but not a new query block.
+    private void mergeFunctionFlags(ExpressionAnalyzer nested) {
+        hasAggregateFunction |= nested.hasAggregateFunction;
+        hasWindowExpression |= nested.hasWindowExpression;
     }
 
     /** analyzeFunction */
@@ -430,6 +449,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             }
         };
         lambdaFunction = lambdaAnalyzer.analyze(lambdaFunction, context);
+        mergeFunctionFlags(lambdaAnalyzer);
 
         Lambda lambdaClosure = lambda.withLambdaFunctionArguments(lambdaFunction, arrayItemReferences);
 
@@ -518,7 +538,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             });
         }
 
-        Pair<? extends Expression, ? extends BoundFunction> buildResult = builder.build(functionName, arguments);
+        Pair<? extends Expression, ? extends BoundFunction> buildResult = builder instanceof AliasUdfBuilder
+                ? ((AliasUdfBuilder) builder).build(arguments, this::mergeFunctionFlags)
+                : builder.build(functionName, arguments);
         buildResult.second.checkOrderExprIsValid();
         Optional<SqlCacheContext> sqlCacheContext = Optional.empty();
 
@@ -546,19 +568,22 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             // we do type coercion in build function in alias function, so it's ok to return directly.
             return buildResult.first;
         } else {
-            Expression castFunction = TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
-            return castFunction;
+            hasAggregateFunction |= buildResult.first instanceof AggregateFunction;
+            return TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
         }
     }
 
     @Override
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
+        // COUNT(*) is already bound by the parser.
+        hasAggregateFunction |= boundFunction instanceof AggregateFunction;
         boundFunction = (BoundFunction) super.visitBoundFunction(boundFunction, context);
         return TypeCoercionUtils.processBoundFunction(boundFunction);
     }
 
     @Override
     public Expression visitWindow(WindowExpression windowExpression, ExpressionRewriteContext context) {
+        hasWindowExpression = true;
         windowExpression = (WindowExpression) super.visitWindow(windowExpression, context);
         Expression function = windowExpression.getFunction();
         if (function instanceof NullableAggregateFunction) {

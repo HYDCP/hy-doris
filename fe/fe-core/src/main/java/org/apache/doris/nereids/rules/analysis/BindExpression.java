@@ -674,8 +674,10 @@ public class BindExpression implements AnalysisRuleFactory {
         LogicalProject<Plan> project = ctx.root;
         CascadesContext cascadesContext = ctx.cascadesContext;
 
-        SimpleExprAnalyzer analyzer = buildSimpleExprAnalyzer(
-                project, cascadesContext, project.children(), true, true);
+        ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(cascadesContext);
+        ExpressionAnalyzer projectAnalyzer = new ExpressionAnalyzer(project,
+                inputScope(cascadesContext, project.children()), cascadesContext, true, true);
+        SimpleExprAnalyzer analyzer = expr -> projectAnalyzer.analyze(expr, rewriteContext);
 
         List<NamedExpression> excepts = project.getExcepts();
         Supplier<Set<NamedExpression>> boundExcepts = Suppliers.memoize(
@@ -715,11 +717,11 @@ public class BindExpression implements AnalysisRuleFactory {
         }
         // Window extraction runs after binding. Adding Generate here would make a window
         // in the same SELECT list see expanded rows instead of the original input.
-        if (ExpressionUtils.containsWindowExpression(projects)) {
+        if (projectAnalyzer.hasWindowExpression()) {
             throw new AnalysisException("UNNEST and window functions are not supported in the same SELECT list");
         }
         // ProjectToGlobalAggregate would aggregate the expanded rows, even with ONLY_FULL_GROUP_BY disabled.
-        if (ExpressionUtils.hasNonWindowAggregateFunction(projects)) {
+        if (projectAnalyzer.hasAggregateFunction()) {
             throw new AnalysisException("UNNEST and aggregate functions are not supported in the same SELECT list");
         }
         // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
@@ -1142,14 +1144,27 @@ public class BindExpression implements AnalysisRuleFactory {
         return expression;
     }
 
+    // Only bindProject creates an unqualified generator slot. FROM and LATERAL VIEW outputs are SQL-visible.
+    private boolean hasSelectUnnest(Plan plan) {
+        return plan.arity() == 1 && plan.child(0) instanceof LogicalGenerate
+                && ((LogicalGenerate<?>) plan.child(0)).getGeneratorOutput().get(0).getQualifier().isEmpty();
+    }
+
+    // HAVING and ORDER BY (including DISTINCT) can introduce aggregates above the SELECT's Generate.
+    private boolean isSelectUnnestClause(Plan clause) {
+        if (!(clause instanceof LogicalHaving || clause instanceof LogicalSort)) {
+            return false;
+        }
+        Plan input = clause.child(0);
+        if (input instanceof LogicalHaving) {
+            input = input.child(0);
+        }
+        return input instanceof LogicalProject && hasSelectUnnest(input);
+    }
+
     private Scope selectInputScope(CascadesContext cascadesContext, Plan plan) {
-        // ORDER BY and HAVING can look past the SELECT list. Only bindProject creates an unqualified
-        // generator slot. It is internal, while FROM and LATERAL VIEW outputs are SQL-visible.
-        if (plan.arity() == 1 && plan.child(0) instanceof LogicalGenerate) {
-            LogicalGenerate<?> generate = (LogicalGenerate<?>) plan.child(0);
-            if (generate.getGeneratorOutput().get(0).getQualifier().isEmpty()) {
-                return inputScope(cascadesContext, generate.children());
-            }
+        if (hasSelectUnnest(plan)) {
+            return inputScope(cascadesContext, plan.child(0).children());
         }
         return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(plan.children()));
     }
@@ -1194,17 +1209,25 @@ public class BindExpression implements AnalysisRuleFactory {
     }
 
     private SimpleExprAnalyzer buildCustomSlotBinderAnalyzer(
-            Plan currentPlan, CascadesContext cascadesContext, Scope defaultScope,
+            Plan clausePlan, CascadesContext cascadesContext, Scope defaultScope,
             boolean enableExactMatch, boolean bindSlotInOuterScope, CustomSlotBinderAnalyzer customSlotBinder) {
         ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(cascadesContext);
-        ExpressionAnalyzer expressionAnalyzer = new ExpressionAnalyzer(currentPlan, defaultScope, cascadesContext,
+        boolean rejectAggregate = isSelectUnnestClause(clausePlan);
+        ExpressionAnalyzer expressionAnalyzer = new ExpressionAnalyzer(clausePlan, defaultScope, cascadesContext,
                 enableExactMatch, bindSlotInOuterScope) {
             @Override
             protected List<? extends Expression> bindSlotByThisScope(UnboundSlot unboundSlot) {
                 return customSlotBinder.bindSlot(this, unboundSlot);
             }
         };
-        return expr -> expressionAnalyzer.analyze(expr, rewriteContext);
+        return expr -> {
+            Expression bound = expressionAnalyzer.analyze(expr, rewriteContext);
+            if (rejectAggregate && expressionAnalyzer.hasAggregateFunction()) {
+                String clause = clausePlan instanceof LogicalHaving ? "HAVING" : "ORDER BY";
+                throw new AnalysisException("SELECT-list UNNEST does not support aggregate functions in " + clause);
+            }
+            return bound;
+        };
     }
 
     private interface SimpleExprAnalyzer {
