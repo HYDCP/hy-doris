@@ -122,6 +122,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
  * EditLog maintains a log of the memory modifications.
@@ -157,6 +158,11 @@ public class EditLog {
 
     private AtomicLong numTransactions = new AtomicLong(0);
     private AtomicLong totalTimeTransactions = new AtomicLong(0);
+    private static final AtomicLongFieldUpdater<EditLog> LAST_WRITTEN_JOURNAL_ID_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(EditLog.class, "lastWrittenJournalId");
+    // Monotonic upper bound of journal ids written by this EditLog instance. Kept as a volatile primitive
+    // (updated via AtomicLongFieldUpdater) so it stays valid even if a test mocks EditLog's constructor.
+    private volatile long lastWrittenJournalId = 0L;
     private Journal journal;
 
     /**
@@ -209,14 +215,18 @@ public class EditLog {
                 journalBatch.addJournal(req.op, req.writable);
                 if (journalBatch.shouldFlush()) {
                     long logId = journal.write(journalBatch);
-                    logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
+                    int num = journalBatch.getJournalEntities().size();
+                    updateLastWrittenJournalId(logId + num - 1);
+                    logIdNumPairs.add(new long[]{logId, num});
                     journalBatch = new JournalBatch(itemNum);
                 }
             }
             // Write any remaining entries in the batch
             if (!journalBatch.getJournalEntities().isEmpty()) {
                 long logId = journal.write(journalBatch);
-                logIdNumPairs.add(new long[]{logId, journalBatch.getJournalEntities().size()});
+                int num = journalBatch.getJournalEntities().size();
+                updateLastWrittenJournalId(logId + num - 1);
+                logIdNumPairs.add(new long[]{logId, num});
             }
 
             // Notify all producers
@@ -258,6 +268,16 @@ public class EditLog {
         if (MetricRepo.isInit) {
             MetricRepo.COUNTER_EDIT_LOG_WRITE.increase(Long.valueOf(batch.size()));
         }
+    }
+
+    private void updateLastWrittenJournalId(long logId) {
+        if (logId > 0) {
+            LAST_WRITTEN_JOURNAL_ID_UPDATER.accumulateAndGet(this, logId, Math::max);
+        }
+    }
+
+    public long getLastWrittenJournalId() {
+        return lastWrittenJournalId;
     }
 
     public long getMaxJournalId() {
@@ -1043,7 +1063,7 @@ public class EditLog {
                 }
                 case OperationType.OP_SET_PARTITION_VERSION: {
                     SetPartitionVersionOperationLog log = (SetPartitionVersionOperationLog) journal.getData();
-                    env.replaySetPartitionVersion(log);
+                    env.replaySetPartitionVersion(log, logId);
                     break;
                 }
                 case OperationType.OP_SET_PARTITION_STATE_TOKEN: {
@@ -1490,7 +1510,8 @@ public class EditLog {
         long batchCount = 0;
         for (T entry : entries) {
             if (batch.shouldFlush()) {
-                journal.write(batch);
+                long logId = journal.write(batch);
+                updateLastWrittenJournalId(logId + batch.getJournalEntities().size() - 1);
                 batch = new JournalBatch(itemNum);
 
                 // take a rest
@@ -1508,7 +1529,8 @@ public class EditLog {
             batch.addJournal(op, entry);
         }
         if (!batch.getJournalEntities().isEmpty()) {
-            journal.write(batch);
+            long logId = journal.write(batch);
+            updateLastWrittenJournalId(logId + batch.getJournalEntities().size() - 1);
         }
         txId += entries.size();
     }
@@ -1562,6 +1584,7 @@ public class EditLog {
         long logId = -1;
         try {
             logId = journal.write(op, writable);
+            updateLastWrittenJournalId(logId);
         } catch (Throwable t) {
             // Throwable contains all Exception and Error, such as IOException and
             // OutOfMemoryError
@@ -2299,8 +2322,8 @@ public class EditLog {
         logEdit(OperationType.OP_ALTER_ROUTINE_LOAD_JOB, log);
     }
 
-    public void logSetPartitionVersion(SetPartitionVersionOperationLog log) {
-        logEdit(OperationType.OP_SET_PARTITION_VERSION, log);
+    public long logSetPartitionVersion(SetPartitionVersionOperationLog log) {
+        return logEdit(OperationType.OP_SET_PARTITION_VERSION, log);
     }
 
     public void logSetPartitionStateToken(PartitionStateTokenLog log) {

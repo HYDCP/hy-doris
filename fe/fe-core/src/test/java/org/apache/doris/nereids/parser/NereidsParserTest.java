@@ -131,6 +131,48 @@ public class NereidsParserTest extends ParserTestBase {
     }
 
     @Test
+    public void testUnnestBeforePredicateSimplification() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : new String[] {"select 1 between unnest([1,2]) and missing_db.unnest([1,2])",
+                "select 1 between missing_db.unnest([1,2]) and unnest([1,2])",
+                "select 1 not between unnest([1,2]) and unnest([1,2])"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("both BETWEEN bounds"), sql);
+        }
+        for (String sql : new String[] {"select *, ``.unnest([1,2]) as v",
+                "select true or ``.`UnNeSt`([true,false])"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("empty database name"), sql);
+        }
+        parser.parseSingle("select unnest([1,2]) between 1 and 1");
+    }
+
+    @Test
+    public void testUnnestAsExtractField() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : new String[] {"select extract(unnest from [1,2])",
+                "select true or extract(UNNEST from [true,false])",
+                "select 1 where false and extract(`UnNeSt` from [true,false])"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST is not a valid EXTRACT field"), sql);
+        }
+        parser.parseSingle("select extract(year from u.unnest) "
+                + "from unnest(array(cast('2025-05-29' as date))) u(unnest)");
+    }
+
+    @Test
+    public void testCountStarMustBeTheOnlyArgument() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : new String[] {"select count(*, unnest([1,2]))", "select count(unnest([1,2]), *)",
+                "select count(*, 1)", "select count(*, *)", "select count(distinct *)",
+                "select count(*, 1) over ()"}) {
+            ParseException error = Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("only argument"), sql);
+        }
+        parser.parseSingle("select count(*), count(all *), count(distinct k), count(*) over () from t");
+    }
+
+    @Test
     public void testParseWindowFunctions() {
         NereidsParser nereidsParser = new NereidsParser();
         LogicalPlan logicalPlan;

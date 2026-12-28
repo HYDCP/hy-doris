@@ -21,17 +21,26 @@ import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.RandomDistributionInfo;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.task.BinlogGcTask;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TTabletGcBinlogInfo;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.thrift.TException;
@@ -397,7 +406,13 @@ public class BinlogManagerTest {
         int totalRecordBytes = 0;
         for (int i = 0; i < binlogCount; ++i) {
             TMemoryBuffer buffer = new TMemoryBuffer(32);
-            expectedBinlogs.get(i).write(new TBinaryProtocol(buffer));
+            TBinlog expected = expectedBinlogs.get(i);
+            if (expected.getType() == TBinlogType.DUMMY && expected.getBelong() == -1) {
+                expected = new TBinlog(expected);
+                expected.setBinlogGcUntrackedCommitSeq(
+                        originDbBinlogMap.get(expected.getDbId()).getUntrackedGcCommitSeq());
+            }
+            expected.write(new TBinaryProtocol(buffer));
             int recordLength = checkStream.readInt();
             Assert.assertEquals(buffer.length(), recordLength);
             totalRecordBytes += 4 + recordLength;
@@ -546,5 +561,262 @@ public class BinlogManagerTest {
                 }
             }
         }
+    }
+
+    // Write binlogs in the legacy FE image format: dbDummy has no binlog_gc_untracked_commit_seq.
+    private byte[] writeLegacyImage(BinlogManager manager) throws Exception {
+        Field dbBinlogMapField = BinlogManager.class.getDeclaredField("dbBinlogMap");
+        dbBinlogMapField.setAccessible(true);
+        Map<Long, DBBinlog> dbBinlogMap = (Map<Long, DBBinlog>) dbBinlogMapField.get(manager);
+        List<TBinlog> binlogs = Lists.newArrayList();
+        for (DBBinlog dbBinlog : dbBinlogMap.values()) {
+            dbBinlog.getAllBinlogs(binlogs);
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream dos = new DataOutputStream(baos)) {
+            dos.writeInt(binlogs.size());
+            BinlogManager.BinlogWriter writer = new BinlogManager.BinlogWriter();
+            for (TBinlog binlog : binlogs) {
+                TBinlog legacy = new TBinlog(binlog);
+                legacy.unsetBinlogGcUntrackedCommitSeq();
+                writer.write(dos, legacy);
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    private byte[] writeCurrentImage(BinlogManager manager) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream dos = new DataOutputStream(baos)) {
+            manager.write(dos, 0L);
+        }
+        return baos.toByteArray();
+    }
+
+    private Map<Long, Long> sendGcTasks(List<BinlogTombstone> tombstones, long tableId, OlapTable table) {
+        Map<Long, BinlogGcTask> tasks = Maps.newHashMap();
+        BinlogGcer gcer = new BinlogGcer();
+        for (BinlogTombstone tombstone : tombstones) {
+            UpsertRecord.TableRecord record = tombstone.getTableVersionMap().get(tableId);
+            if (record != null) {
+                gcer.sendTableGcInfoToBe(tasks, table, record, tombstone.getPartitionCommitSeqMap());
+            }
+        }
+        Map<Long, Long> tabletVersions = Maps.newHashMap();
+        for (BinlogGcTask task : tasks.values()) {
+            for (TTabletGcBinlogInfo info : task.toThrift().getTabletGcBinlogInfos()) {
+                tabletVersions.put(info.getTabletId(), info.getVersion());
+            }
+        }
+        return tabletVersions;
+    }
+
+    // Cross-version upgrade regression: an older FE writes A v100 and B v2, resets A to v5 in place
+    // (without Partition#vrcs) and takes a checkpoint image. After upgrading to the new FE, A receives
+    // v6 (and later up to v101). Recycling the pre-upgrade records must NOT send A <= v6 or A <= v100
+    // to BE, while records written after the upgrade are recycled normally. Covered for both db-level
+    // and table-level binlog GC.
+    @Test
+    public void testLegacyImageSetsConservativeGcStartBoundary() throws Exception {
+        new MockUp<BinlogUtils>() {
+            @Mock
+            public long getExpiredMs(long ttl) {
+                return timeNow - ttl;
+            }
+        };
+        for (boolean dbLevel : new boolean[] {true, false}) {
+            enableDbBinlog = dbLevel;
+            enableTableBinlog = true;
+            BinlogConfig dbCfg = new BinlogConfig(dbLevel, ttl, Long.MAX_VALUE, Long.MAX_VALUE);
+            BinlogConfig tblCfg = new BinlogConfig(true, ttl, Long.MAX_VALUE, Long.MAX_VALUE);
+            new MockUp<BinlogConfigCache>() {
+                @Mock
+                public BinlogConfig getDBBinlogConfig(long dbId) {
+                    return dbCfg;
+                }
+
+                @Mock
+                public BinlogConfig getTableBinlogConfig(long dbId, long tableId) {
+                    return tblCfg;
+                }
+
+                @Mock
+                public boolean isEnableTable(long dbId, long tableId) {
+                    return true;
+                }
+
+                @Mock
+                public boolean isEnableDB(long dbId) {
+                    return dbLevel;
+                }
+            };
+            new MockUp<BinlogConfig>() {
+                @Mock
+                public long getTtlSeconds() {
+                    return ttl;
+                }
+
+                @Mock
+                public boolean isEnable(Invocation inv) {
+                    return inv.getInvokedInstance() == dbCfg ? dbLevel : true;
+                }
+            };
+            new MockUp<Database>() {
+                @Mock
+                public BinlogConfig getBinlogConfig() {
+                    return dbCfg;
+                }
+            };
+
+            long dbId = dbBaseId;
+            long tableId = dbBaseId + tableBaseId;
+            long partAId = 50001L;
+            long partBId = 50002L;
+            long tabletAId = 60001L;
+            long tabletBId = 60002L;
+
+            MaterializedIndex idxA = new MaterializedIndex(1L, MaterializedIndex.IndexState.NORMAL);
+            Tablet tA = new Tablet(tabletAId);
+            tA.addReplica(new Replica(11L, 70001L, Replica.ReplicaState.NORMAL, 1, 0), true);
+            idxA.addTablet(tA, null, true);
+            Partition partA = new Partition(partAId, "pA", idxA, new RandomDistributionInfo(1));
+            // Old FE restored A to v5 without vrcs before checkpointing.
+            partA.updateVersionForRestore(5);
+            Assert.assertNull(partA.getVersionResetCommitSeq());
+
+            MaterializedIndex idxB = new MaterializedIndex(2L, MaterializedIndex.IndexState.NORMAL);
+            Tablet tB = new Tablet(tabletBId);
+            tB.addReplica(new Replica(12L, 70001L, Replica.ReplicaState.NORMAL, 1, 0), true);
+            idxB.addTablet(tB, null, true);
+            Partition partB = new Partition(partBId, "pB", idxB, new RandomDistributionInfo(1));
+            partB.updateVisibleVersion(2);
+
+            OlapTable table = new OlapTable();
+            table.addPartition(partA);
+            table.addPartition(partB);
+
+            Method addBinlog = BinlogManager.class.getDeclaredMethod("addBinlog", TBinlog.class, Object.class);
+            addBinlog.setAccessible(true);
+
+            // Step 1: Old FE writes A v100 (seq 10) and B v2 (seq 20), restores A to v5, and checkpoints at seq 35.
+            BinlogManager oldFeManager = new BinlogManager();
+            addBinlog.invoke(oldFeManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 10L, 10L, partAId, 100L),
+                    null);
+            addBinlog.invoke(oldFeManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 20L, 20L, partBId, 2L),
+                    null);
+            byte[] legacyImage = writeLegacyImage(oldFeManager);
+
+            // Step 2: Upgraded FE loads the legacy image at imageSeq = 35, then writes A v6 (seq 50).
+            BinlogManager upgradedManager = new BinlogManager();
+            try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(legacyImage))) {
+                upgradedManager.read(dis, 0L, 35L);
+            }
+            partA.updateVisibleVersion(6);
+            addBinlog.invoke(upgradedManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 50L, 50L, partAId, 6L),
+                    null);
+
+            // Step 3: Recycle up to B v2 (seq 20) while A v6 (seq 50) is still retained.
+            timeNow = 20L + ttl;
+            List<BinlogTombstone> round1 = upgradedManager.gc();
+            Assert.assertEquals("dbLevel=" + dbLevel, 1, round1.size());
+            Assert.assertEquals("dbLevel=" + dbLevel,
+                    Maps.newHashMap(), sendGcTasks(round1, tableId, table));
+
+            // Step 4: Even if A is written up to v101 after upgrade and an older image record of A v100
+            // expires while v6..v101 are retained, the legacy record must still NOT send A <= v100.
+            BinlogManager upgradedManager2 = new BinlogManager();
+            try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(legacyImage))) {
+                upgradedManager2.read(dis, 0L, 35L);
+            }
+            partA.updateVisibleVersion(101);
+            addBinlog.invoke(upgradedManager2,
+                    BinlogTestUtils.newUpsertBinlog(dbId, tableId, 200L, 200L, partAId, 101L), null);
+            timeNow = 20L + ttl;
+            List<BinlogTombstone> round2 = upgradedManager2.gc();
+            Assert.assertEquals("dbLevel=" + dbLevel, 1, round2.size());
+            Assert.assertEquals("dbLevel=" + dbLevel,
+                    Maps.newHashMap(), sendGcTasks(round2, tableId, table));
+
+            // Step 5: Once the post-upgrade write A v6 (seq 50) expires, BE is told A <= 6 as usual.
+            partA.updateVisibleVersion(6);
+            timeNow = 50L + ttl;
+            List<BinlogTombstone> round3 = upgradedManager.gc();
+            Assert.assertEquals("dbLevel=" + dbLevel, 1, round3.size());
+            Assert.assertEquals("dbLevel=" + dbLevel,
+                    BinlogTestUtils.longMap(tabletAId, 6L), sendGcTasks(round3, tableId, table));
+        }
+    }
+
+    // Verify checkpoint persistence and downgrade/re-upgrade compatibility of the conservative GC boundary:
+    // 1. A new FE writing a new image persists its boundary (35), so restarting from the new image at seq 60
+    //    does NOT push the boundary to 60 and post-upgrade binlogs (seq 50) are still recycled normally.
+    // 2. If downgraded to an old FE that writes a legacy image at seq 100 (without the optional field),
+    //    upgrading again detects the legacy image and advances the conservative boundary to 100.
+    @Test
+    public void testConservativeGcBoundarySurvivesNewImageAndReDetectsDowngrade() throws Exception {
+        new MockUp<BinlogUtils>() {
+            @Mock
+            public long getExpiredMs(long ttl) {
+                return timeNow - ttl;
+            }
+        };
+        enableDbBinlog = true;
+        enableTableBinlog = true;
+        long dbId = dbBaseId;
+        long tableId = dbBaseId + tableBaseId;
+        long partAId = 50001L;
+
+        Method addBinlog = BinlogManager.class.getDeclaredMethod("addBinlog", TBinlog.class, Object.class);
+        addBinlog.setAccessible(true);
+        Field dbBinlogMapField = BinlogManager.class.getDeclaredField("dbBinlogMap");
+        dbBinlogMapField.setAccessible(true);
+
+        // Old FE creates legacy image at seq 35 with seq 10.
+        BinlogManager oldFeManager = new BinlogManager();
+        addBinlog.invoke(oldFeManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 10L, 10L, partAId, 100L), null);
+        byte[] legacyImage35 = writeLegacyImage(oldFeManager);
+
+        // New FE loads legacy image at seq 35, receives seq 50, then checkpoints a new image at seq 60.
+        BinlogManager newFeManager = new BinlogManager();
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(legacyImage35))) {
+            newFeManager.read(dis, 0L, 35L);
+        }
+        addBinlog.invoke(newFeManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 50L, 50L, partAId, 6L), null);
+        byte[] newImage60 = writeCurrentImage(newFeManager);
+
+        // New FE restarts from newImage60 (imageSeq = 60): boundary must remain 35, not 60.
+        BinlogManager restartedManager = new BinlogManager();
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(newImage60))) {
+            restartedManager.read(dis, 0L, 60L);
+        }
+        Map<Long, DBBinlog> restartedDbMap = (Map<Long, DBBinlog>) dbBinlogMapField.get(restartedManager);
+        Assert.assertEquals(35L, restartedDbMap.get(dbId).getUntrackedGcCommitSeq());
+
+        // seq 10 is still skipped, while seq 50 is recycled normally to BE.
+        timeNow = 50L + ttl;
+        List<BinlogTombstone> tombstones = restartedManager.gc();
+        Assert.assertEquals(1, tombstones.size());
+        UpsertRecord.TableRecord record = tombstones.get(0).getTableVersionMap().get(tableId);
+        Assert.assertNotNull(record);
+        Assert.assertEquals(1, record.getPartitionRecords().size());
+        Assert.assertEquals(6L, record.getPartitionRecords().get(0).version);
+        Assert.assertEquals(Long.valueOf(50L), tombstones.get(0).getPartitionCommitSeqMap().get(partAId));
+
+        // Simulate downgrade: old FE writes an image at seq 100 (omitting the unknown optional field) containing
+        // a record at seq 80. Re-upgrading must detect the legacy image and advance the boundary to 100.
+        addBinlog.invoke(newFeManager, BinlogTestUtils.newUpsertBinlog(dbId, tableId, 80L, 80L, partAId, 99L), null);
+        byte[] downgradedLegacyImage100 = writeLegacyImage(newFeManager);
+
+        BinlogManager reUpgradedManager = new BinlogManager();
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(downgradedLegacyImage100))) {
+            reUpgradedManager.read(dis, 0L, 100L);
+        }
+        Map<Long, DBBinlog> reUpgradedDbMap = (Map<Long, DBBinlog>) dbBinlogMapField.get(reUpgradedManager);
+        Assert.assertEquals(100L, reUpgradedDbMap.get(dbId).getUntrackedGcCommitSeq());
+
+        timeNow = 80L + ttl;
+        List<BinlogTombstone> reUpgradedTombstones = reUpgradedManager.gc();
+        Assert.assertEquals(1, reUpgradedTombstones.size());
+        Assert.assertTrue(reUpgradedTombstones.get(0).getTableVersionMap().isEmpty());
     }
 }

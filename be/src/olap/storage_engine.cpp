@@ -1116,17 +1116,20 @@ void StorageEngine::_clean_unused_partial_update_info() {
     }
 }
 
-void StorageEngine::gc_binlogs(const std::unordered_map<int64_t, int64_t>& gc_tablet_infos) {
-    for (auto [tablet_id, version] : gc_tablet_infos) {
-        LOG(INFO) << fmt::format("start to gc binlogs for tablet_id: {}, version: {}", tablet_id,
-                                 version);
+void StorageEngine::gc_binlogs(
+        const std::unordered_map<int64_t, TabletGcBinlogInfo>& gc_tablet_infos) {
+    for (const auto& [tablet_id, info] : gc_tablet_infos) {
+        LOG(INFO) << fmt::format(
+                "start to gc binlogs for tablet_id: {}, version: {}, restore_epoch: {}", tablet_id,
+                info.version,
+                info.restore_epoch.has_value() ? std::to_string(*info.restore_epoch) : "unset");
 
         TabletSharedPtr tablet = _tablet_manager->get_tablet(tablet_id);
         if (tablet == nullptr) {
             LOG(WARNING) << fmt::format("tablet_id: {} not found", tablet_id);
             continue;
         }
-        tablet->gc_binlogs(version);
+        tablet->gc_binlogs(info.version, info.restore_epoch);
     }
 }
 

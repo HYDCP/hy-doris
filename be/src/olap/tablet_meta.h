@@ -273,6 +273,11 @@ public:
         _has_restore_stage = false;
     }
 
+    // The restore epoch (job_id) of the last non-atomic overwrite restore on this tablet (0 if none).
+    // Saved with the tablet meta so it survives restart, compaction, clone and storage migration.
+    int64_t restore_epoch() const { return _restore_epoch; }
+    void set_restore_epoch(int64_t restore_epoch) { _restore_epoch = restore_epoch; }
+
     void set_compaction_policy(std::string compaction_policy) {
         _compaction_policy = compaction_policy;
     }
@@ -374,6 +379,8 @@ private:
     // the evidence of the restore job which loaded the data, see has_restore_stage()
     RestoreStagePB _restore_stage;
     bool _has_restore_stage = false;
+    // the restore epoch (job_id) of the last non-atomic overwrite restore, see restore_epoch()
+    int64_t _restore_epoch = 0;
 
     // meta for compaction
     std::string _compaction_policy;
@@ -598,6 +605,14 @@ public:
     std::shared_ptr<roaring::Roaring> get_agg_without_cache(const BitmapKey& bmk,
                                                             const int64_t start_version = 0) const;
 
+    /**
+     * Makes get_agg() of this bitmap work like get_agg_without_cache(): nothing of it goes into the
+     * aggregation cache. For a bitmap which is built for one scan and thrown away with it: no one
+     * looks its entries up again, but they take the room of the bitmaps of the tablets which are
+     * read. Call it before the bitmap is shared.
+     */
+    void disable_agg_cache();
+
     void remove_sentinel_marks();
 
     uint64_t get_delete_bitmap_count();
@@ -630,6 +645,8 @@ private:
     DeleteBitmap::Version _get_rowset_cache_version(const BitmapKey& bmk) const;
 
     int64_t _tablet_id;
+    // false: get_agg() does not use the aggregation cache, see disable_agg_cache()
+    bool _use_agg_cache = true;
     mutable std::shared_mutex _rowset_cache_version_lock;
     mutable std::map<RowsetId, std::map<SegmentId, Version>> _rowset_cache_version;
 };

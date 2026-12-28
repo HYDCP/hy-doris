@@ -24,6 +24,7 @@
 #include <aws/s3/S3Errors.h>
 #include <aws/s3/model/GetObjectResult.h>
 #include <aws/s3/model/HeadObjectResult.h>
+#include <fmt/format.h>
 #include <gen_cpp/olap_common.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -42,6 +44,7 @@
 #include "gen_cpp/olap_file.pb.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_system.h"
+#include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/s3_file_system.h"
 #include "io/fs/s3_obj_storage_client.h"
@@ -59,6 +62,7 @@
 #include "olap/tablet_schema.h"
 #include "runtime/exec_env.h"
 #include "util/s3_util.h"
+#include "util/slice.h"
 
 namespace Aws {
 namespace S3 {
@@ -225,6 +229,20 @@ protected:
                 (*pros)[key] = value;
             }
         }
+    }
+
+    // (key int, v1 string), the inverted index 10000 on key and 10001 on v1
+    TabletSchemaSPtr create_index_schema(InvertedIndexStorageFormatPB format) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(KeysType::DUP_KEYS);
+        construct_column(schema_pb.add_column(), schema_pb.add_index(), 10000, "key_index", 0,
+                         "INT", "key");
+        construct_column(schema_pb.add_column(), schema_pb.add_index(), 10001, "v1_index", 1,
+                         "STRING", "v1");
+        schema_pb.set_inverted_index_storage_format(format);
+        auto tablet_schema = std::make_shared<TabletSchema>();
+        tablet_schema->init_from_pb(schema_pb);
+        return tablet_schema;
     }
 
 private:
@@ -409,6 +427,191 @@ TEST_F(BetaRowsetTest, GetIndexFileNames) {
         ASSERT_EQ(file_names[0], "540085_0.idx");
         ASSERT_EQ(file_names[1], "540085_1.idx");
     }
+}
+
+static void write_test_file(const std::string& path, const std::string& content) {
+    io::FileWriterPtr writer;
+    ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &writer).ok());
+    ASSERT_TRUE(writer->append(Slice(content)).ok());
+    ASSERT_TRUE(writer->close().ok());
+}
+
+static std::string test_file_md5(const std::string& path) {
+    std::string md5;
+    EXPECT_TRUE(io::global_local_filesystem()->md5sum(path, &md5).ok()) << path;
+    return md5;
+}
+
+// the sorted names of the files of a directory
+static std::vector<std::string> test_dir_files(const std::string& dir) {
+    std::vector<io::FileInfo> files;
+    bool exists = false;
+    EXPECT_TRUE(io::global_local_filesystem()->list(dir, true, &files, &exists).ok()) << dir;
+    EXPECT_TRUE(exists) << dir;
+    std::vector<std::string> names;
+    for (const auto& file : files) {
+        names.push_back(file.file_name);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// a new empty directory
+static std::string make_test_dir(const std::string& path) {
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(path).ok()) << path;
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(path).ok()) << path;
+    return path;
+}
+
+// A segment has no file of the V1 index which has nothing to index in the segment: link_files_to
+// skips the file, copy_files_to has to do the same and make the same rowset.
+TEST_F(BetaRowsetTest, CopyFilesToSkipsMissingV1IndexFiles) {
+    const std::string src_dir = make_test_dir(kTestDir + "/copy_files_v1/src");
+    const std::string link_dir = make_test_dir(kTestDir + "/copy_files_v1/link");
+    const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_v1/copy");
+
+    auto rowset_meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(rowset_meta, 1, 1);
+    rowset_meta->set_num_segments(3);
+    BetaRowset rowset(create_index_schema(InvertedIndexStorageFormatPB::V1), rowset_meta, src_dir);
+
+    // segment 0 has the files of both indexes, segment 1 of the index 10001, segment 2 of none
+    for (int seg = 0; seg < 3; ++seg) {
+        write_test_file(fmt::format("{}/540085_{}.dat", src_dir, seg),
+                        fmt::format("segment {}", seg));
+    }
+    write_test_file(src_dir + "/540085_0_10000.idx", "index 0 10000");
+    write_test_file(src_dir + "/540085_0_10001.idx", "index 0 10001");
+    write_test_file(src_dir + "/540085_1_10001.idx", "index 1 10001");
+
+    RowsetId new_rowset_id;
+    new_rowset_id.init(540086);
+    Status st = rowset.link_files_to(link_dir, new_rowset_id);
+    ASSERT_TRUE(st.ok()) << st;
+    st = rowset.copy_files_to(copy_dir, new_rowset_id);
+    ASSERT_TRUE(st.ok()) << st;
+
+    const std::vector<std::string> expected = {"540086_0.dat",       "540086_0_10000.idx",
+                                               "540086_0_10001.idx", "540086_1.dat",
+                                               "540086_1_10001.idx", "540086_2.dat"};
+    EXPECT_EQ(expected, test_dir_files(link_dir));
+    EXPECT_EQ(expected, test_dir_files(copy_dir));
+    for (const auto& name : expected) {
+        EXPECT_EQ(test_file_md5(link_dir + "/" + name), test_file_md5(copy_dir + "/" + name))
+                << name;
+    }
+}
+
+// The V2 index file of every segment is copied, as a file of its own and not as a link.
+TEST_F(BetaRowsetTest, CopyFilesToCopiesV2IndexFiles) {
+    const std::string src_dir = make_test_dir(kTestDir + "/copy_files_v2/src");
+    const std::string link_dir = make_test_dir(kTestDir + "/copy_files_v2/link");
+    const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_v2/copy");
+
+    auto rowset_meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(rowset_meta, 1, 1);
+    rowset_meta->set_num_segments(2);
+    BetaRowset rowset(create_index_schema(InvertedIndexStorageFormatPB::V2), rowset_meta, src_dir);
+
+    for (int seg = 0; seg < 2; ++seg) {
+        write_test_file(fmt::format("{}/540085_{}.dat", src_dir, seg),
+                        fmt::format("segment {}", seg));
+        write_test_file(fmt::format("{}/540085_{}.idx", src_dir, seg),
+                        fmt::format("index {}", seg));
+    }
+
+    RowsetId new_rowset_id;
+    new_rowset_id.init(540086);
+    Status st = rowset.link_files_to(link_dir, new_rowset_id);
+    ASSERT_TRUE(st.ok()) << st;
+    st = rowset.copy_files_to(copy_dir, new_rowset_id);
+    ASSERT_TRUE(st.ok()) << st;
+
+    const std::vector<std::string> expected = {"540086_0.dat", "540086_0.idx", "540086_1.dat",
+                                               "540086_1.idx"};
+    EXPECT_EQ(expected, test_dir_files(link_dir));
+    EXPECT_EQ(expected, test_dir_files(copy_dir));
+    for (const auto& name : expected) {
+        EXPECT_EQ(test_file_md5(link_dir + "/" + name), test_file_md5(copy_dir + "/" + name))
+                << name;
+        EXPECT_EQ(1U, std::filesystem::hard_link_count(copy_dir + "/" + name)) << name;
+    }
+}
+
+// The V2 index file of a segment has to be there for link_files_to, and for copy_files_to as well.
+// Neither leaves a file of the segments before it.
+TEST_F(BetaRowsetTest, CopyFilesToFailsLikeLinkOnMissingV2IndexFile) {
+    const std::string src_dir = make_test_dir(kTestDir + "/copy_files_v2_missing/src");
+    const std::string link_dir = make_test_dir(kTestDir + "/copy_files_v2_missing/link");
+    const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_v2_missing/copy");
+
+    auto rowset_meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(rowset_meta, 1, 1);
+    rowset_meta->set_num_segments(2);
+    BetaRowset rowset(create_index_schema(InvertedIndexStorageFormatPB::V2), rowset_meta, src_dir);
+
+    write_test_file(src_dir + "/540085_0.dat", "segment 0");
+    write_test_file(src_dir + "/540085_0.idx", "index 0");
+    write_test_file(src_dir + "/540085_1.dat", "segment 1");
+
+    RowsetId new_rowset_id;
+    new_rowset_id.init(540086);
+    EXPECT_FALSE(rowset.link_files_to(link_dir, new_rowset_id).ok());
+    Status st = rowset.copy_files_to(copy_dir, new_rowset_id);
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.is<NOT_FOUND>()) << st;
+    EXPECT_TRUE(test_dir_files(link_dir).empty());
+    EXPECT_TRUE(test_dir_files(copy_dir).empty());
+    EXPECT_EQ(3U, test_dir_files(src_dir).size());
+}
+
+// What a failed copy_files_to has copied is removed, and nothing else: the files which are in the
+// directory already stay.
+TEST_F(BetaRowsetTest, CopyFilesToRemovesTheCopiedFilesOnFailure) {
+    const std::string src_dir = make_test_dir(kTestDir + "/copy_files_failure/src");
+
+    auto rowset_meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(rowset_meta, 1, 1);
+    rowset_meta->set_num_segments(3);
+    BetaRowset rowset(create_index_schema(InvertedIndexStorageFormatPB::V1), rowset_meta, src_dir);
+    RowsetId new_rowset_id;
+    new_rowset_id.init(540086);
+
+    // the data file of segment 2 is lost
+    write_test_file(src_dir + "/540085_0.dat", "segment 0");
+    write_test_file(src_dir + "/540085_0_10000.idx", "index 0 10000");
+    write_test_file(src_dir + "/540085_0_10001.idx", "index 0 10001");
+    write_test_file(src_dir + "/540085_1.dat", "segment 1");
+    write_test_file(src_dir + "/540085_1_10000.idx", "index 1 10000");
+    {
+        const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_failure/lost");
+        write_test_file(copy_dir + "/other.txt", "other");
+        Status st = rowset.copy_files_to(copy_dir, new_rowset_id);
+        ASSERT_FALSE(st.ok());
+        EXPECT_TRUE(st.is<NOT_FOUND>()) << st;
+        EXPECT_EQ(std::vector<std::string> {"other.txt"}, test_dir_files(copy_dir));
+    }
+
+    write_test_file(src_dir + "/540085_2.dat", "segment 2");
+    // a file of the destination which the rowset would be copied to: segment 1, and an index file
+    for (const std::string& existing : {"540086_1.dat", "540086_0_10001.idx"}) {
+        const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_failure/exists");
+        write_test_file(copy_dir + "/" + existing, "somebody else's");
+        const std::string md5 = test_file_md5(copy_dir + "/" + existing);
+        Status st = rowset.copy_files_to(copy_dir, new_rowset_id);
+        ASSERT_FALSE(st.ok()) << existing;
+        EXPECT_TRUE(st.is<FILE_ALREADY_EXIST>()) << existing << " " << st;
+        EXPECT_EQ(std::vector<std::string> {existing}, test_dir_files(copy_dir)) << existing;
+        EXPECT_EQ(md5, test_file_md5(copy_dir + "/" + existing)) << existing;
+    }
+
+    // all of the files are there now: the same rowset is copied
+    const std::string copy_dir = make_test_dir(kTestDir + "/copy_files_failure/complete");
+    Status st = rowset.copy_files_to(copy_dir, new_rowset_id);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ((std::vector<std::string> {"540086_0.dat", "540086_0_10000.idx", "540086_0_10001.idx",
+                                         "540086_1.dat", "540086_1_10000.idx", "540086_2.dat"}),
+              test_dir_files(copy_dir));
 }
 
 } // namespace doris

@@ -1364,6 +1364,7 @@ relationPrimary
     : multipartIdentifier optScanParams? materializedViewName? tableSnapshot? specifiedPartition?
        tabletList? tableAlias sample? relationHint? lateralView*                           #tableName
     | LEFT_PAREN query RIGHT_PAREN tableAlias lateralView*                                 #aliasedQuery
+    | UNNEST LEFT_PAREN expression RIGHT_PAREN tableAlias                                   #unnestFunction
     | tvfName=identifier LEFT_PAREN
       (properties=propertyItemList)?
       RIGHT_PAREN tableAlias                                                               #tableValuedFunction
@@ -2137,6 +2138,7 @@ nonReserved
     | TYPES
     | UNCOMMITTED
     | UNLOCK
+    | UNNEST
     | UNSET
     | UP
     | USER

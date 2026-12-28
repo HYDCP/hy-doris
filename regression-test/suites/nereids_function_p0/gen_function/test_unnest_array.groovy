@@ -1,0 +1,368 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_unnest_array") {
+    order_qt_select "SELECT UNNEST([1, 2, 2])"
+    order_qt_from "SELECT u.code FROM UNNEST(['001', '002']) AS u(code)"
+    order_qt_star "SELECT * FROM UNNEST([1, NULL, 2])"
+    order_qt_nested_array "SELECT u.* FROM UNNEST([[1, 2], [3]]) AS u"
+    order_qt_empty "SELECT UNNEST([])"
+    order_qt_null_array "SELECT UNNEST(CAST(NULL AS ARRAY<INT>))"
+    order_qt_null_item "SELECT UNNEST([NULL, 2, NULL])"
+    order_qt_alias "SELECT UNNEST(STRING_TO_ARRAY('001, 002, 002', ', '))"
+    order_qt_alias_empty "SELECT UNNEST(STRING_TO_ARRAY('', ', '))"
+    order_qt_distinct "SELECT DISTINCT UNNEST([1, 2, 2]) AS code ORDER BY code"
+    order_qt_expression "SELECT UNNEST([1, 2, 2]) + 1 AS code ORDER BY code"
+    order_qt_identifier "SELECT unnest FROM (SELECT 7 AS unnest) t"
+    order_qt_in """
+        SELECT id FROM (
+            SELECT 1 AS id, '001' AS org_code
+            UNION ALL SELECT 2, '002'
+            UNION ALL SELECT 3, '003'
+        ) AS src
+        WHERE org_code IN (SELECT UNNEST(SPLIT_BY_STRING('001, 002, 002', ', ')))
+        ORDER BY id
+    """
+
+    sql "DROP TABLE IF EXISTS test_unnest_orgs"
+    sql """
+        CREATE TABLE test_unnest_orgs (
+            id INT, dept_code_lv1 STRING, region_num STRING, branch_num STRING,
+            region_branch_num STRING, belong_org_num STRING, oper_no STRING, codes ARRAY<STRING>
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO test_unnest_orgs VALUES
+            (1, '001', NULL, NULL, NULL, NULL, NULL, ['001', '002', '002']),
+            (2, NULL, '002', NULL, NULL, NULL, NULL, []),
+            (3, NULL, NULL, '001', NULL, NULL, NULL, NULL),
+            (4, NULL, NULL, NULL, '002', NULL, NULL, [NULL, '003']),
+            (5, NULL, NULL, NULL, NULL, '001', NULL, [NULL]),
+            (6, NULL, NULL, NULL, NULL, NULL, '002', ['002']),
+            (7, '002', '001', '002', '001', '002', '001', []),
+            (8, '1', '2', '01', '02', '003', '004', []),
+            (9, NULL, NULL, NULL, NULL, NULL, NULL, [])
+    """
+    // Each field alone can match. Overlapping matches and duplicate parameters must not duplicate row 7.
+    def orgList = """(SELECT UNNEST(STRING_TO_ARRAY(
+            REPLACE(REPLACE('[001, 002, 002]', '[', ''), ']', ''), ', ')))"""
+    // A separate IN subquery may expand a list inside a conditional filter on an aggregate query.
+    def filteredCount = sql """
+        SELECT CAST(COUNT(*) AS STRING) FROM test_unnest_orgs
+        WHERE CASE WHEN '001' = '空值' THEN TRUE ELSE dept_code_lv1 IN ${orgList} END
+    """
+    assertEquals([["2"]], filteredCount)
+    order_qt_six_in """
+        SELECT id FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN ${orgList} OR region_num IN ${orgList}
+           OR branch_num IN ${orgList} OR region_branch_num IN ${orgList}
+           OR belong_org_num IN ${orgList} OR oper_no IN ${orgList}
+        ORDER BY id
+    """
+    order_qt_null_in """
+        SELECT id FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN (SELECT UNNEST(['001', NULL]))
+           OR region_num IN (SELECT UNNEST(['002', NULL]))
+        ORDER BY id
+    """
+    order_qt_empty_in """
+        SELECT COUNT(*) FROM test_unnest_orgs
+        WHERE dept_code_lv1 IN (SELECT UNNEST(CAST(NULL AS ARRAY<STRING>)))
+           OR region_num IN (SELECT UNNEST([]))
+    """
+    order_qt_select_column "SELECT id, UNNEST(codes) AS code FROM test_unnest_orgs ORDER BY id, code"
+    order_qt_from_column """
+        SELECT id, u.code FROM test_unnest_orgs t, UNNEST(t.codes) AS u(code) ORDER BY id, u.code
+    """
+    order_qt_cross """
+        SELECT id, u.code FROM test_unnest_orgs t CROSS JOIN UNNEST(t.codes) u(code) ORDER BY id, u.code
+    """
+    order_qt_explode """
+        SELECT id, u.code FROM test_unnest_orgs t LATERAL VIEW EXPLODE(t.codes) u AS code ORDER BY id, u.code
+    """
+    order_qt_split_column """
+        SELECT id, UNNEST(STRING_TO_ARRAY(dept_code_lv1, ', ')) AS code FROM test_unnest_orgs ORDER BY id, code
+    """
+
+    def lateralCodes = sql """
+        SELECT u.code FROM test_unnest_orgs t LATERAL VIEW UNNEST(t.codes) u AS code
+        WHERE t.id = 1 ORDER BY u.code
+    """
+    assertEquals([["001"], ["002"], ["002"]], lateralCodes)
+    // A single ARRAY of STRUCT produces one column. Multi-array EXPLODE still exposes both aliases.
+    def structItems = sql """
+        SELECT struct_element(u.item, 'k'), struct_element(u.item, 'v')
+        FROM (SELECT ARRAY(NAMED_STRUCT('k', 'key', 'v', '001')) AS items) t
+        LATERAL VIEW UNNEST(t.items) u AS item ORDER BY 1, 2
+    """
+    assertEquals([["key", "001"]], structItems)
+    def explodedPairs = sql """
+        SELECT u.n, u.code FROM (SELECT ['1', '2'] AS nums, ['001', '002'] AS codes) t
+        LATERAL VIEW EXPLODE(t.nums, t.codes) u AS n, code ORDER BY u.n
+    """
+    assertEquals([["1", "001"], ["2", "002"]], explodedPairs)
+
+    // The comma joins a with the whole right-hand relation. Only u is null-extended.
+    def rightRows = sql """
+        SELECT a.k, u.x, b.z
+        FROM (SELECT 'a1' AS k UNION ALL SELECT 'a2') a,
+             UNNEST(['x']) u(x) RIGHT JOIN (SELECT 'z' AS z) b ON FALSE
+        ORDER BY a.k
+    """
+    assertEquals([["a1", null, "z"], ["a2", null, "z"]], rightRows)
+    def semiRows = sql """
+        SELECT * FROM (SELECT 'a1' AS k UNION ALL SELECT 'a2') a,
+             UNNEST(['x']) u(x) RIGHT SEMI JOIN (SELECT 'x' AS z) b ON u.x = b.z
+        ORDER BY a.k
+    """
+    assertEquals([["a1", "x"], ["a2", "x"]], semiRows)
+    test {
+        sql "SELECT * FROM (SELECT 10 k) a, UNNEST([1]) u(x) JOIN (SELECT 10 k) b USING(k)"
+        exception "Unknown column 'k'"
+    }
+    test {
+        sql "SELECT * FROM (SELECT 10 k) a, UNNEST([1]) u(x) JOIN (SELECT 10 z) b ON a.k = b.z"
+        exception "Unknown column 'k'"
+    }
+
+    // A real source column can have the same name as the temporary SELECT UNNEST slot.
+    def sortedCodes = sql '''
+        SELECT UNNEST(arr) AS v
+        FROM (SELECT 1 AS `$c$1`, ['009'] AS arr UNION ALL SELECT 2, ['001']) t
+        ORDER BY `$c$1` LIMIT 1
+    '''
+    assertEquals([["009"]], sortedCodes)
+    def filteredCodes = sql '''
+        SELECT UNNEST(arr) AS v
+        FROM (SELECT 1 AS `$c$1`, ['009'] AS arr UNION ALL SELECT 2, ['001']) t
+        HAVING `$c$1` = 1 ORDER BY v
+    '''
+    assertEquals([["009"]], filteredCodes)
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v ORDER BY `$c$1`'
+        exception "Unknown column"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v HAVING `$c$1` = 1'
+        exception "Unknown column"
+    }
+
+    // A quoted zero must refer to a real column, never the synthetic one-row input.
+    test {
+        sql 'SELECT x FROM UNNEST(ARRAY(`0`)) u(x)'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT a.`0` FROM (SELECT 7 AS `0`) a WHERE 0 IN (SELECT UNNEST(ARRAY(`0`)))'
+        exception "UNNEST cannot reference an outer query column"
+    }
+    test {
+        sql 'SELECT a.`0` FROM (SELECT 7 AS `0`) a WHERE 0 IN (SELECT x FROM UNNEST(ARRAY(`0`)) u(x))'
+        exception "UNNEST cannot reference an outer query column"
+    }
+    test {
+        sql 'SELECT UNNEST([1]) WHERE TRUE OR `0` = 1'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v WHERE `0` = 1'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1]) WHERE EXISTS (SELECT 1 FROM test_unnest_orgs WHERE id = `0`)'
+        exception "Unknown column '0'"
+    }
+    test {
+        sql 'SELECT UNNEST([1, 2]) AS v ORDER BY `0`'
+        exception "Unknown column '0'"
+    }
+    def realZero = sql '''
+        SELECT a.`0`, u.x FROM (SELECT '007' AS `0`) a, UNNEST(ARRAY(`0`)) u(x) ORDER BY u.x
+    '''
+    assertEquals([["007", "007"]], realZero)
+
+    // A qualified star must not merge UNNEST and another relation with the same alias.
+    test {
+        sql "SELECT t.* FROM UNNEST([1]) t(id) JOIN (SELECT 3 z) t ON TRUE"
+        exception "Not unique table/alias"
+    }
+    test {
+        sql "SELECT u.* FROM UNNEST([1]) u(x), UNNEST([2]) u(y)"
+        exception "Not unique table/alias"
+    }
+    test {
+        sql "SELECT u.* FROM test_unnest_orgs u CROSS JOIN UNNEST(u.codes) U(code)"
+        exception "Not unique table/alias"
+    }
+    def scopedAliases = sql """
+        SELECT u.* FROM (SELECT u.y FROM UNNEST(['inner']) u(y)) t, UNNEST(['outer']) u(x) ORDER BY u.x
+    """
+    assertEquals([["outer"]], scopedAliases)
+
+    // Put the window and the expansion in separate stages to choose which rows to count.
+    test {
+        sql "SELECT UNNEST([1, 2]), COUNT(*) OVER ()"
+        exception "UNNEST and window functions"
+    }
+    test {
+        sql "SELECT ROW_NUMBER() OVER (ORDER BY id), UNNEST(codes) FROM test_unnest_orgs"
+        exception "UNNEST and window functions"
+    }
+    def countBefore = sql """
+        SELECT UNNEST(['a', 'b']) AS v, CAST(n AS STRING)
+        FROM (SELECT COUNT(*) OVER () AS n FROM (SELECT 1 AS id) s) t ORDER BY v
+    """
+    assertEquals([["a", "1"], ["b", "1"]], countBefore)
+    def countAfter = sql """
+        SELECT v, CAST(COUNT(*) OVER () AS STRING) FROM UNNEST(['a', 'b']) u(v) ORDER BY v
+    """
+    assertEquals([["a", "2"], ["b", "2"]], countAfter)
+
+    test {
+        sql "SELECT UNNEST(42)"
+        exception "UNNEST requires an ARRAY"
+    }
+    test {
+        sql "SELECT UNNEST([1]), UNNEST([2])"
+        exception "Only one UNNEST"
+    }
+    test {
+        sql "SELECT * FROM UNNEST([1]) AS u(code, extra)"
+        exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT * FROM test_unnest_orgs t LATERAL VIEW UNNEST(t.codes) u AS code, extra"
+        exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT * FROM (SELECT 1) t LATERAL VIEW UNNEST(ARRAY(STRUCT(1, 2))) u AS a, b"
+        exception "exactly one column alias"
+    }
+    test {
+        sql "SELECT COUNT(*, UNNEST([1, 2]))"
+        exception "requires '*' as its only argument"
+    }
+    test {
+        sql "SELECT COUNT(UNNEST([1, 2]), *) OVER ()"
+        exception "requires '*' as its only argument"
+    }
+    test {
+        sql "SELECT CASE WHEN FALSE THEN UNNEST([1, 2]) ELSE 3 END"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT IF(FALSE, UNNEST([]), 1)"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT COALESCE(3, UNNEST([]))"
+        exception "UNNEST is not supported in conditional branches"
+    }
+    test {
+        sql "SELECT ARRAY_MAP(x -> UNNEST(x), [[1, 2], [3]])"
+        exception "UNNEST is not supported in a lambda body"
+    }
+    test {
+        sql "SELECT EXTRACT(UNNEST FROM [1, 2])"
+        exception "UNNEST is not a valid EXTRACT field"
+    }
+    test {
+        sql "SELECT TRUE OR EXTRACT(UNNEST FROM [TRUE, FALSE])"
+        exception "UNNEST is not a valid EXTRACT field"
+    }
+    def years = sql """
+        SELECT CAST(EXTRACT(YEAR FROM u.unnest) AS STRING)
+        FROM UNNEST(ARRAY(CAST('2025-05-29' AS DATE))) u(unnest) ORDER BY 1
+    """
+    assertEquals([["2025"]], years)
+
+    // The generated column is unused, but LEADING must preserve the number of rows.
+    def leadingCount = sql """
+        SELECT /*+ LEADING(a b c) */ CAST(COUNT(*) AS STRING)
+        FROM (SELECT 1 k) a, (SELECT 2 k) b, UNNEST(ARRAY(a.k, b.k)) u(v), (SELECT 3 k) c
+    """
+    assertEquals([["2"]], leadingCount)
+    def leadingRows = sql """
+        SELECT /*+ LEADING(a b c) */ CAST(a.k + b.k + c.k AS STRING)
+        FROM (SELECT 1 k) a CROSS JOIN (SELECT 2 k) b
+        CROSS JOIN UNNEST(ARRAY(a.k, b.k)) u(v) CROSS JOIN (SELECT 3 k) c ORDER BY 1
+    """
+    assertEquals([["6"], ["6"]], leadingRows)
+
+    def previousCache = sql("SELECT @@enable_sql_cache")[0][0]
+    try {
+        sql "SET enable_sql_cache = true"
+        def nullRows = sql "SELECT (UNNEST([1, 2]) + NULL) + RAND() AS v ORDER BY v"
+        assertEquals([[null], [null]], nullRows)
+        def emptyRows = sql "SELECT (UNNEST(CAST([] AS ARRAY<INT>)) + NULL) + RAND() AS v"
+        assertEquals([], emptyRows)
+        test {
+            sql "SELECT IF(TRUE, (UNNEST([1, 2]) + NULL) + RAND(), 0)"
+            exception "UNNEST is not supported in conditional branches"
+        }
+    } finally {
+        sql "SET enable_sql_cache = ${previousCache}"
+    }
+
+    def previousMode = sql("SELECT @@sql_mode")[0][0]
+    try {
+        sql "SET sql_mode = ''"
+        test {
+            sql "SELECT UNNEST([7, 7]) AS v, COUNT(*) AS n FROM (SELECT 1 AS k) t"
+            exception "UNNEST and aggregate functions"
+        }
+        def beforeExpansion = sql """
+            SELECT CAST(UNNEST([7, 7]) AS STRING) AS v, CAST(n AS STRING)
+            FROM (SELECT COUNT(*) AS n FROM (SELECT 1 AS k) t) s ORDER BY v
+        """
+        assertEquals([["7", "1"], ["7", "1"]], beforeExpansion)
+        assertEquals([["2"]], sql("SELECT CAST(COUNT(*) AS STRING) FROM UNNEST([7, 7]) u(v)"))
+    } finally {
+        sql "SET sql_mode = '${previousMode}'"
+    }
+
+    test {
+        sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"
+        exception "UNNEST is not supported in both BETWEEN bounds"
+    }
+    test {
+        sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND UNNEST([1, 2])"
+        exception "UNNEST is not supported in both BETWEEN bounds"
+    }
+    test {
+        sql 'SELECT *, ``.UNNEST([1, 2]) AS v'
+        exception "UNNEST cannot have an empty database name"
+    }
+    test {
+        sql 'SELECT TRUE OR ``.UNNEST([TRUE, FALSE])'
+        exception "UNNEST cannot have an empty database name"
+    }
+
+    test {
+        sql "SELECT FALSE AND UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
+    }
+    test {
+        sql "SELECT TRUE OR UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
+    }
+    test {
+        sql "SELECT id FROM test_unnest_orgs WHERE FALSE AND UNNEST([TRUE, FALSE])"
+        exception "UNNEST is not supported inside AND/OR"
+    }
+}

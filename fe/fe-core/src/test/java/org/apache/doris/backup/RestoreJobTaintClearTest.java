@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.IndexChangeJob;
 import org.apache.doris.catalog.CatalogTestUtil;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -33,6 +34,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.SerializedJournalEntity;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -178,6 +180,55 @@ public class RestoreJobTaintClearTest {
         Assertions.assertTrue(PartitionStateToken.isTainted(part2));
     }
 
+    // What a frontend that started from its image has of an inverted index job that was not done: the id of the job
+    // pending in the state token of the partition, and no job (the jobs are not in the image). Nothing is kept from a
+    // backup while it is pending, and a download of the partition as a whole clears it as it clears a taint.
+    @Test
+    public void testTheDownloadClearsTheIndexChangeJobsPendingInTheTokenAsATaint() throws Exception {
+        PartitionStateToken.addPendingIndexJob(part1, 11L);
+        PartitionStateToken.addPendingIndexJob(part1, 12L);
+        // as the image of the frontend has it
+        String image = GsonUtils.GSON.toJson(part1.getStateToken());
+        Assertions.assertTrue(image.contains("\"pij\":[11,12]"), image);
+        part1.setStateToken(GsonUtils.GSON.fromJson(image, PartitionStateToken.class));
+        Assertions.assertEquals(Sets.newHashSet(11L, 12L), PartitionStateToken.getPendingIndexJobIds(part1));
+        Assertions.assertFalse(PartitionStateToken.isTainted(part1));
+        RestoreJob job = newJob();
+        job.waitingAllSnapshotsFinished();
+        // ordered against an operation that changes the token, as a taint is: table1 is locked until logged
+        Assertions.assertSame(job, journals.get(0));
+        Assertions.assertEquals(Lists.newArrayList("table1"), lockedWhileLogging);
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part1));
+        Assertions.assertFalse(PartitionStateToken.isTainted(part1));
+        Assertions.assertNull(PartitionStateToken.effective(part1));
+        Assertions.assertEquals(Sets.newHashSet(part1.getId()), taintCleared(job));
+        Assertions.assertEquals(Sets.newHashSet(part1.getId()), taintCleared(readDownloadJournal()));
+
+        // a follower has the ids by the logs of the creation of the jobs, or by its image, and clears them too
+        RestoreJob replayed = readDownloadJournal();
+        PartitionStateToken.addPendingIndexJob(part1, 11L);
+        PartitionStateToken.addPendingIndexJob(part1, 12L);
+        replayed.replayClearTaintOfDownloadedPartitions(db);
+        Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part1));
+        Assertions.assertFalse(PartitionStateToken.isTainted(part1));
+        // the other partition, which had none, is not touched
+        Assertions.assertNull(part2.getStateToken());
+    }
+
+    // a restore that does not download the partition keeps what it has, a job that is pending included
+    @Test
+    public void testTheIndexChangeJobsPendingInTheTokenOfAPartitionThatIsNotDownloadedAreKept() throws Exception {
+        PartitionStateToken.addPendingIndexJob(part2, 21L);
+        RestoreJob job = newJob();
+        com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo
+                = Deencapsulation.getField(job, "restoredVersionInfo");
+        restoredVersionInfo.remove(table2.getId(), part2.getId());
+        job.waitingAllSnapshotsFinished();
+        Assertions.assertTrue(lockedWhileLogging.isEmpty(), lockedWhileLogging.toString());
+        Assertions.assertTrue(taintCleared(job).isEmpty());
+        Assertions.assertEquals(Sets.newHashSet(21L), PartitionStateToken.getPendingIndexJobIds(part2));
+    }
+
     @Test
     public void testReplayOfALogWithoutClearedPartitionsKeepsTheTaints() throws Exception {
         RestoreJob job = newJob();
@@ -188,5 +239,40 @@ public class RestoreJobTaintClearTest {
         replayed.replayClearTaintOfDownloadedPartitions(db);
         Assertions.assertTrue(PartitionStateToken.isTainted(part1));
         Assertions.assertTrue(PartitionStateToken.isTainted(part2));
+    }
+
+    @Test
+    public void testTheDownloadDoesNotClearPendingIndexJobWhileIndexChangeJobIsUnfinished() throws Exception {
+        // part1 has a live unfinished IndexChangeJob in SchemaChangeHandler; part2 has an orphaned pij left over
+        // from an earlier FE restart (no live job). Downloading both must preserve part1's pij and clear part2's.
+        IndexChangeJob liveJob = new IndexChangeJob();
+        Deencapsulation.setField(liveJob, "jobId", 31L);
+        Deencapsulation.setField(liveJob, "dbId", db.getId());
+        Deencapsulation.setField(liveJob, "tableId", table1.getId());
+        Deencapsulation.setField(liveJob, "tableName", table1.getName());
+        liveJob.setPartitionId(part1.getId());
+        env.getSchemaChangeHandler().getIndexChangeJobs().put(liveJob.getJobId(), liveJob);
+        try {
+            PartitionStateToken.addPendingIndexJob(part1, 31L);
+            PartitionStateToken.addPendingIndexJob(part2, 41L);
+
+            RestoreJob job = newJob();
+            job.waitingAllSnapshotsFinished();
+
+            Assertions.assertEquals(Lists.newArrayList("table2"), lockedWhileLogging);
+            Assertions.assertEquals(Sets.newHashSet(31L), PartitionStateToken.getPendingIndexJobIds(part1));
+            Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part2));
+            Assertions.assertEquals(Sets.newHashSet(part2.getId()), taintCleared(job));
+            Assertions.assertEquals(Sets.newHashSet(part2.getId()), taintCleared(readDownloadJournal()));
+
+            // Follower replay clears only part2 and preserves part1's pending index job id.
+            RestoreJob replayed = readDownloadJournal();
+            PartitionStateToken.addPendingIndexJob(part2, 41L);
+            replayed.replayClearTaintOfDownloadedPartitions(db);
+            Assertions.assertEquals(Sets.newHashSet(31L), PartitionStateToken.getPendingIndexJobIds(part1));
+            Assertions.assertFalse(PartitionStateToken.hasPendingIndexJob(part2));
+        } finally {
+            env.getSchemaChangeHandler().getIndexChangeJobs().remove(liveJob.getJobId());
+        }
     }
 }

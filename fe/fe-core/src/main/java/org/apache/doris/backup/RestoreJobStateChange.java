@@ -18,6 +18,7 @@
 package org.apache.doris.backup;
 
 import org.apache.doris.backup.RestoreJob.RestoreJobState;
+import org.apache.doris.backup.RestoreJob.RestoredOlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.Table;
@@ -96,6 +97,10 @@ public class RestoreJobStateChange implements Writable {
     RestoreReuseResult reuseResult;
     @SerializedName("ctp")
     Set<Long> taintClearedPartitionIds;
+    @SerializedName("rot")
+    Map<String, RestoredOlapTable> restoredOlapTables;
+    @SerializedName("klat")
+    Boolean keptLoadAtSnapshot;
     // Not a field of RestoreJob: the tablets whose logical digests the job info keeps after the master released its
     // digests, null if it has not. The replay releases the same digests of the job info of the creation journal.
     @SerializedName("kld")

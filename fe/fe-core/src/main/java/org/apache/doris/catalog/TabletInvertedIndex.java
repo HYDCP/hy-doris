@@ -153,6 +153,27 @@ public class TabletInvertedIndex {
                              List<TTabletMetaInfo> tabletToUpdate,
                              List<CooldownConf> cooldownConfToPush,
                              List<CooldownConf> cooldownConfToUpdate) {
+        tabletReport(backendId, backendTablets, backendPartitionsVersion, storageMediumMap,
+                tabletSyncMap, tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
+                partitionVersionSyncMap, transactionsToPublish, transactionsToClear, tabletRecoveryMap,
+                tabletToUpdate, cooldownConfToPush, cooldownConfToUpdate, null);
+    }
+
+    public void tabletReport(long backendId, Map<Long, TTablet> backendTablets,
+                             Map<Long, Long> backendPartitionsVersion,
+                             final HashMap<Long, TStorageMedium> storageMediumMap,
+                             ListMultimap<Long, Long> tabletSyncMap,
+                             ListMultimap<Long, Long> tabletDeleteFromMeta,
+                             Set<Long> tabletFoundInMeta,
+                             ListMultimap<TStorageMedium, Long> tabletMigrationMap,
+                             Map<Long, Long> partitionVersionSyncMap,
+                             Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish,
+                             SetMultimap<Long, Long> transactionsToClear,
+                             ListMultimap<Long, Long> tabletRecoveryMap,
+                             List<TTabletMetaInfo> tabletToUpdate,
+                             List<CooldownConf> cooldownConfToPush,
+                             List<CooldownConf> cooldownConfToUpdate,
+                             Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs) {
         List<Pair<TabletMeta, TTabletInfo>> cooldownTablets = new ArrayList<>();
         long feTabletNum = 0;
         long stamp = readLock();
@@ -169,7 +190,7 @@ public class TabletInvertedIndex {
                 processTabletReportAsync(backendId, backendTablets, backendPartitionsVersion, storageMediumMap,
                         tabletSyncMap, tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
                         partitionVersionSyncMap, transactionsToPublish, transactionsToClear, tabletRecoveryMap,
-                        tabletToUpdate, cooldownTablets, replicaMetaWithBackend);
+                        tabletToUpdate, cooldownTablets, partitionRestoreEpochs, replicaMetaWithBackend);
             }
         } finally {
             readUnlock(stamp);
@@ -200,6 +221,7 @@ public class TabletInvertedIndex {
                                           ListMultimap<Long, Long> tabletRecoveryMap,
                                           List<TTabletMetaInfo> tabletToUpdate,
                                           List<Pair<TabletMeta, TTabletInfo>> cooldownTablets,
+                                          Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs,
                                           Map<Long, Replica> replicaMetaWithBackend) {
         // Calculate optimal chunk size to balance task granularity and concurrency
         // For large tablet counts (40W-50W), we want smaller chunks to maximize parallelism
@@ -231,7 +253,7 @@ public class TabletInvertedIndex {
                     processTabletEntry(backendId, backendTablets, storageMediumMap, tabletSyncMap,
                             tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
                             transactionsToPublish, transactionsToClear, tabletRecoveryMap,
-                            tabletToUpdate, cooldownTablets, entry);
+                            tabletToUpdate, cooldownTablets, partitionRestoreEpochs, entry);
                 }
             }, taskPool);
 
@@ -262,6 +284,7 @@ public class TabletInvertedIndex {
                                      ListMultimap<Long, Long> tabletRecoveryMap,
                                      List<TTabletMetaInfo> tabletToUpdate,
                                      List<Pair<TabletMeta, TTabletInfo>> cooldownTablets,
+                                     Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs,
                                      Map.Entry<Long, Replica> entry) {
         Long tabletKey = entry.getKey();
         long tabletId = tabletKey;
@@ -280,7 +303,7 @@ public class TabletInvertedIndex {
 
             processExistingTablet(backendId, tabletId, replica, tabletMeta, backendTabletInfo,
                     storageMediumMap, tabletSyncMap, tabletMigrationMap, transactionsToPublish,
-                    transactionsToClear, tabletRecoveryMap, tabletToUpdate, cooldownTablets);
+                    transactionsToClear, tabletRecoveryMap, tabletToUpdate, cooldownTablets, partitionRestoreEpochs);
         } else {
             // Tablet exists in FE but not in BE - may need deletion
             processDeletedTablet(backendId, tabletId, tabletMeta, tabletDeleteFromMeta);
@@ -299,7 +322,8 @@ public class TabletInvertedIndex {
                                         SetMultimap<Long, Long> transactionsToClear,
                                         ListMultimap<Long, Long> tabletRecoveryMap,
                                         List<TTabletMetaInfo> tabletToUpdate,
-                                        List<Pair<TabletMeta, TTabletInfo>> cooldownTablets) {
+                                        List<Pair<TabletMeta, TTabletInfo>> cooldownTablets,
+                                        Map<Long, Map<Long, Map<Long, Long>>> partitionRestoreEpochs) {
         // Check and prepare tablet meta info update
         TTabletMetaInfo tabletMetaInfo = prepareTabletMetaInfo(replica, tabletMeta, backendTabletInfo);
 
@@ -338,6 +362,18 @@ public class TabletInvertedIndex {
         if (backendTabletInfo.isSetTransactionIds()) {
             handleBackendTransactions(backendId, backendTabletInfo.getTransactionIds(), tabletId,
                     tabletMeta, transactionsToPublish, transactionsToClear);
+        }
+
+        // Collect non-zero restore epochs reported by BE so ReportHandler can calibrate Partition.restoreEpoch
+        // (e.g., if FE was downgraded to an older version that wrote an image without Partition.rse and upgraded back).
+        if (partitionRestoreEpochs != null && backendTabletInfo.isSetRestoreEpoch()
+                && backendTabletInfo.getRestoreEpoch() > 0) {
+            synchronized (partitionRestoreEpochs) {
+                partitionRestoreEpochs
+                        .computeIfAbsent(tabletMeta.getDbId(), k -> Maps.newHashMap())
+                        .computeIfAbsent(tabletMeta.getTableId(), k -> Maps.newHashMap())
+                        .merge(tabletMeta.getPartitionId(), backendTabletInfo.getRestoreEpoch(), Math::max);
+            }
         }
 
         // Update replica version count

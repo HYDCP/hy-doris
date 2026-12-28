@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -335,7 +336,12 @@ public:
 
     Status process_index_change_task(const TAlterInvertedIndexReq& reqest);
 
-    void gc_binlogs(const std::unordered_map<int64_t, int64_t>& gc_tablet_infos);
+    struct TabletGcBinlogInfo {
+        int64_t version = -1;
+        std::optional<int64_t> restore_epoch;
+    };
+
+    void gc_binlogs(const std::unordered_map<int64_t, TabletGcBinlogInfo>& gc_tablet_infos);
 
     void add_async_publish_task(int64_t partition_id, int64_t tablet_id, int64_t publish_version,
                                 int64_t transaction_id, bool is_recover);

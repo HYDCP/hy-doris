@@ -23,8 +23,6 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.statistics.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.AnalysisInfo.JobType;
 
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import mockit.Mock;
 import mockit.MockUp;
@@ -64,16 +62,17 @@ class TableStatsMetaTest {
 
         tableMeta.update(builder.setAnalysisMethod(AnalysisMethod.SAMPLE).setEnablePartition(true).build(), table);
         ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setForceFull(true).setAnalysisMethod(AnalysisMethod.FULL).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
 
-        builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE);
+        builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE).setUpdateRows(12);
         tableMeta.update(builder.setEnablePartition(false).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(12, columnMeta.updatedRows);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
         tableMeta.update(builder.setEnablePartition(true).build(), table);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
     }
 
     @Test
@@ -88,66 +87,62 @@ class TableStatsMetaTest {
 
         tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
         ColStatsMeta columnMeta = tableMeta.findColumnStatsMeta(column.first, column.second);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setPartitionNames(Collections.emptySet()).build(), table);
-        Assertions.assertTrue(columnMeta.fullPartitionSnapshot);
+        Assertions.assertEquals(0L, columnMeta.partitionSnapshotRows);
 
         tableMeta.update(builder.setPartitionNames(Collections.singleton("p")).build(), table);
-        Assertions.assertFalse(columnMeta.fullPartitionSnapshot);
+        Assertions.assertNull(columnMeta.partitionSnapshotRows);
     }
 
     @Test
-    void testSampleRepairSourceRoundTripAndReplacement() throws IOException {
-        Pair<String, String> replaced = Pair.of("t", "v");
-        Pair<String, String> unaffected = Pair.of("rollup", "v");
-        AnalysisInfo job = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM).setAnalysisMethod(AnalysisMethod.SAMPLE)
-                .setJobColumns(ImmutableSet.of(replaced, unaffected)).build();
-        job.sampleRepairSources = ImmutableMap.of(replaced, "base-source", unaffected, "rollup-source");
+    void testPartitionSnapshotSurvivesSampleAndReload() throws IOException {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.isPartitionedTable()).thenReturn(true);
         TableStatsMeta meta = new TableStatsMeta();
-        meta.update(job, null);
-
+        AnalysisInfoBuilder builder = new AnalysisInfoBuilder().setJobType(JobType.SYSTEM)
+                .setJobColumns(Collections.singleton(Pair.of("t", "v"))).setEnablePartition(true)
+                .setUpdateRows(60).setPartitionUpdateRows(Collections.singletonMap(1L, 60L))
+                .setForceFull(true).setAnalysisMethod(AnalysisMethod.FULL);
+        meta.update(builder.build(), table);
+        meta.update(builder.setForceFull(false).setAnalysisMethod(AnalysisMethod.SAMPLE)
+                .setEnablePartition(false).setUpdateRows(80).build(), table);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             meta.write(out);
         }
-        TableStatsMeta recovered = readFrom(bytes);
-        Assertions.assertEquals("base-source", recovered.findColumnStatsMeta("t", "v").sampleRepairSource);
-        Assertions.assertEquals("rollup-source", recovered.findColumnStatsMeta("rollup", "v").sampleRepairSource);
-
-        AnalysisInfo partitionOnly = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
-                .setAnalysisMethod(AnalysisMethod.FULL).setJobColumns(Collections.singleton(replaced))
-                .setPartitionNames(Collections.singleton("p")).build();
-        partitionOnly.sampleRepairUnchangedColumns = Collections.singleton(replaced);
-        recovered.update(partitionOnly, null);
-        Assertions.assertEquals("base-source", recovered.findColumnStatsMeta("t", "v").sampleRepairSource);
-
-        AnalysisInfo newerJob = new AnalysisInfoBuilder().setJobType(JobType.MANUAL)
-                .setAnalysisMethod(AnalysisMethod.FULL).setJobColumns(Collections.singleton(replaced)).build();
-        recovered.update(newerJob, null);
-        ColStatsMeta replacedMeta = recovered.findColumnStatsMeta("t", "v");
-        Assertions.assertEquals(AnalysisMethod.FULL, replacedMeta.analysisMethod);
-        Assertions.assertNull(replacedMeta.sampleRepairSource);
-        Assertions.assertEquals("rollup-source", recovered.findColumnStatsMeta("rollup", "v").sampleRepairSource);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            ColStatsMeta column = TableStatsMeta.read(in).findColumnStatsMeta("t", "v");
+            Assertions.assertEquals(80, column.updatedRows);
+            Assertions.assertEquals(60L, column.partitionSnapshotRows);
+            Assertions.assertFalse(column.canReusePartitionStats(builder.build()));
+        }
     }
 
     @Test
-    void testLegacyMetadataWithoutSampleRepairSource() throws IOException {
+    void testReadLegacyStatisticsWithObsoleteSource() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             Text.writeString(out, "{\"colToColStatsMeta\":[[{\"first\":\"t\",\"second\":\"v\"},"
-                    + "{\"updateTime\":42,\"method\":\"SAMPLE\",\"rowCount\":10}]]}");
+                    + "{\"updateTime\":42,\"method\":\"SAMPLE\",\"rowCount\":10,"
+                    + "\"sampleRepairSource\":\"legacy\",\"fullPartitionSnapshot\":true}]]}");
         }
-        ColStatsMeta column = readFrom(bytes).findColumnStatsMeta("t", "v");
+        TableStatsMeta restored;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            restored = TableStatsMeta.read(in);
+        }
+        ColStatsMeta column = restored.findColumnStatsMeta("t", "v");
         Assertions.assertEquals(42, column.updatedTime);
         Assertions.assertEquals(10, column.rowCount);
         Assertions.assertEquals(AnalysisMethod.SAMPLE, column.analysisMethod);
-        Assertions.assertNull(column.sampleRepairSource);
-    }
-
-    private static TableStatsMeta readFrom(ByteArrayOutputStream bytes) throws IOException {
+        Assertions.assertNull(column.partitionSnapshotRows);
+        bytes.reset();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            restored.write(out);
+        }
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
-            return TableStatsMeta.read(in);
+            Assertions.assertFalse(Text.readString(in).contains("sampleRepairSource"));
         }
     }
 

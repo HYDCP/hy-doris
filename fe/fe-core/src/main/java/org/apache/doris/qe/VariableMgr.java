@@ -157,6 +157,10 @@ public class VariableMgr {
         return defaultSessionVariable;
     }
 
+    public static boolean isFalseValue(String value) {
+        return value.equalsIgnoreCase("OFF") || value.equalsIgnoreCase("FALSE") || value.equals("0");
+    }
+
     // Set value to a variable
     private static boolean setValue(Object obj, SessionVariableField sessionVariableField, String value)
             throws DdlException {
@@ -197,9 +201,7 @@ public class VariableMgr {
                                 || value.equalsIgnoreCase("TRUE")
                                 || value.equalsIgnoreCase("1")) {
                             field.setBoolean(obj, true);
-                        } else if (value.equalsIgnoreCase("OFF")
-                                || value.equalsIgnoreCase("FALSE")
-                                || value.equalsIgnoreCase("0")) {
+                        } else if (isFalseValue(value)) {
                             field.setBoolean(obj, false);
                         } else {
                             throw new IllegalAccessException();
@@ -895,6 +897,10 @@ public class VariableMgr {
 
         public Field getField() {
             return field;
+        }
+
+        public String getName() {
+            return field.getAnnotation(VarAttr.class).name();
         }
 
         public Object getObj() {

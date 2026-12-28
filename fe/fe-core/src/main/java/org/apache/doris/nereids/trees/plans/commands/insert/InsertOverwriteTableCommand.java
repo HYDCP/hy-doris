@@ -25,6 +25,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.InternalDatabaseUtil;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
@@ -92,6 +93,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
     private Optional<String> labelName;
     private final Optional<LogicalPlan> cte;
     private AtomicBoolean isCancelled = new AtomicBoolean(false);
+    private boolean emptyInsert;
     private AtomicBoolean isRunning = new AtomicBoolean(false);
     private Optional<String> branchName;
 
@@ -106,6 +108,11 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
         this.labelName = Objects.requireNonNull(labelName, "labelName should not be null");
         this.cte = cte;
         this.branchName = branchName;
+    }
+
+    /** Reuse the parsed query, but keep the normalized plan and cancellation state local to each EXECUTE. */
+    public InsertOverwriteTableCommand copyForExecution() {
+        return new InsertOverwriteTableCommand(originLogicalQuery, labelName, cte, branchName);
     }
 
     public void setLabelName(Optional<String> labelName) {
@@ -199,40 +206,37 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
         insertOverwriteManager.recordRunningTableOrException(targetTable.getDatabase(), targetTable);
         isRunning.set(true);
         long taskId = 0;
+        boolean autoDetect = isAutoDetectOverwrite(logicalQuery);
+        boolean tempPartitionCreationStarted = false;
         try {
-            if (isAutoDetectOverwrite(getLogicalQuery())) {
+            if (autoDetect) {
+                checkCancelledBeforeWrite(ctx, targetTable, "registerTaskGroup");
                 // taskId here is a group id. it contains all replace tasks made and registered in rpc process.
                 taskId = insertOverwriteManager.registerTaskGroup(targetTable.getId());
                 // When inserting, BE will call to replace partition by FrontendService. FE will register new temp
                 // partitions and return. for transactional, the replacement will really occur when insert successed,
                 // i.e. `insertInto` finished. then we call taskGroupSuccess to make replacement.
+                checkCancelledBeforeWrite(ctx, targetTable, "insertInto");
                 insertIntoAutoDetect(ctx, executor, taskId);
+                if (emptyInsert) {
+                    checkCancelledBeforeWrite(ctx, targetTable, "publishEmpty");
+                }
                 insertOverwriteManager.taskGroupSuccess(taskId, (OlapTable) targetTable);
             } else {
                 // it's overwrite table(as all partitions) or specific partition(s)
                 List<String> tempPartitionNames = InsertOverwriteUtil.generateTempPartitionNames(partitionNames);
-                if (isCancelled.get()) {
-                    LOG.info("insert overwrite is cancelled before registerTask, queryId: {}",
-                            ctx.getQueryIdentifier());
-                    return;
-                }
+                checkCancelledBeforeWrite(ctx, targetTable, "registerTask");
                 taskId = insertOverwriteManager
                         .registerTask(targetTable.getDatabase().getId(), targetTable.getId(), tempPartitionNames);
-                if (isCancelled.get()) {
-                    LOG.info("insert overwrite is cancelled before addTempPartitions, queryId: {}",
-                            ctx.getQueryIdentifier());
-                    // not need deal temp partition
-                    insertOverwriteManager.taskSuccess(taskId);
-                    return;
-                }
+                checkCancelledBeforeWrite(ctx, targetTable, "addTempPartitions");
+                // A later partition may fail after earlier ones have already been created.
+                tempPartitionCreationStarted = true;
                 InsertOverwriteUtil.addTempPartitions(targetTable, partitionNames, tempPartitionNames);
-                if (isCancelled.get()) {
-                    LOG.info("insert overwrite is cancelled before insertInto, queryId: {}", ctx.getQueryIdentifier());
-                    insertOverwriteManager.taskFail(taskId);
-                    return;
-                }
+                checkCancelledBeforeWrite(ctx, targetTable, "insertInto");
                 insertIntoPartitions(ctx, executor, tempPartitionNames, wholeTable);
-                if (isCancelled.get()) {
+                if (emptyInsert) {
+                    checkCancelledBeforeWrite(ctx, targetTable, "publishEmpty");
+                } else if (isCancelled.get()) {
                     LOG.info("insert overwrite is cancelled before replacePartition, queryId: {}",
                             ctx.getQueryIdentifier());
                     insertOverwriteManager.taskFail(taskId);
@@ -247,11 +251,17 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
                 insertOverwriteManager.taskSuccess(taskId);
             }
         } catch (Exception e) {
-            LOG.warn("insert into overwrite failed with task(or group) id " + taskId);
-            if (isAutoDetectOverwrite(getLogicalQuery())) {
-                insertOverwriteManager.taskGroupFail(taskId);
-            } else {
-                insertOverwriteManager.taskFail(taskId);
+            LOG.warn("insert overwrite failed with task (or group) id {}", taskId, e);
+            // Cancellation before registration leaves no task or group to roll back.
+            if (taskId != 0) {
+                if (autoDetect) {
+                    insertOverwriteManager.taskGroupFail(taskId);
+                } else if (tempPartitionCreationStarted) {
+                    insertOverwriteManager.taskFail(taskId);
+                } else {
+                    // A partition with a planned name may belong to another operation.
+                    insertOverwriteManager.removeTask(taskId);
+                }
             }
             throw e;
         } finally {
@@ -259,6 +269,26 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             insertOverwriteManager
                     .dropRunningRecord(targetTable.getDatabase().getId(), targetTable.getId());
             isRunning.set(false);
+        }
+    }
+
+    void beforeTransaction(ConnectContext ctx, TableIf targetTable, boolean emptyInsert) throws UserException {
+        // An empty plan skips the transaction but may still replace partitions when the inner insert returns.
+        this.emptyInsert = emptyInsert;
+        checkCancelledBeforeWrite(ctx, targetTable, "beginTransaction");
+    }
+
+    // Only valid before the inner insert can write. Once rows may have committed, cancellation
+    // alone cannot tell us whether the temporary partitions can be discarded.
+    private void checkCancelledBeforeWrite(ConnectContext ctx, TableIf targetTable, String stage)
+            throws UserException {
+        if (targetTable.getName().equals(DebugPointUtil.getDebugParamOrDefault(
+                "InsertOverwriteTableCommand.cancelBefore." + stage, "table_name", ""))) {
+            cancel();
+        }
+        if (isCancelled.get()) {
+            throw new UserException("insert overwrite is cancelled before " + stage
+                    + ", queryId: " + ctx.getQueryIdentifier());
         }
     }
 
@@ -332,7 +362,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             // 1. when overwrite table, allow auto partition or not is controlled by session variable.
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = wholeTable && ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
-            insertCtx = new OlapInsertCommandContext(allowAutoPartition, true);
+            insertCtx = new OlapInsertCommandContext(allowAutoPartition, false, 0, this);
         } else if (logicalQuery instanceof UnboundHiveTableSink) {
             UnboundHiveTableSink<?> sink = (UnboundHiveTableSink<?>) logicalQuery;
             copySink = (UnboundLogicalSink<?>) UnboundTableSinkCreator.createUnboundTableSink(
@@ -382,7 +412,7 @@ public class InsertOverwriteTableCommand extends Command implements ForwardWithS
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
             insertCtx = new OlapInsertCommandContext(allowAutoPartition,
-                    ((UnboundTableSink<?>) logicalQuery).isAutoDetectPartition(), groupId, true);
+                    ((UnboundTableSink<?>) logicalQuery).isAutoDetectPartition(), groupId, this);
         } else if (logicalQuery instanceof UnboundHiveTableSink) {
             insertCtx = new HiveInsertCommandContext();
             ((HiveInsertCommandContext) insertCtx).setOverwrite(true);

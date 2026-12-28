@@ -171,15 +171,6 @@ public class AnalysisInfo implements Writable {
     @SerializedName("createTime")
     public final long createTime = System.currentTimeMillis();
 
-    // Only the live automatic job needs its setting and the repair's source result.
-    transient boolean sampleRepairAllowed;
-    transient SampleStatsRepair sampleRepair;
-    transient SampleRepairRecord sampleRepairClaim;
-    transient Map<Pair<String, String>, String> sampleRepairSources;
-    transient Set<Pair<String, String>> sampleRepairUnchangedColumns;
-    transient volatile boolean sampleRepairCancelled;
-    transient volatile boolean suppressSampleRepairRetry;
-
     @SerializedName("startTime")
     public long startTime;
 

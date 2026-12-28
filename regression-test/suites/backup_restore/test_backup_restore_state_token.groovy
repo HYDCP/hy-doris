@@ -28,7 +28,7 @@ import groovy.json.JsonSlurper
 //   4. Backed up with the tracking off: the backup records no token, no partition is kept by its token.
 // The ReuseEstimate column of SHOW RESTORE has the counts (kept_token, token_equal); the per partition reasons are in
 // the fe.log ("restore reuse: partition ..."). Single replica, auto compaction off.
-suite("test_backup_restore_state_token", "backup_restore") {
+suite("test_backup_restore_state_token", "backup_restore,nonConcurrent") {
     setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,
             restore_reuse_min_partition_bytes: 0, restore_state_token_track: false,
             restore_reuse_trust_state_token: false, restore_reset_index_id: false]) {

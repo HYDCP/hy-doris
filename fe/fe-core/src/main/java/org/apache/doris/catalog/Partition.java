@@ -112,6 +112,23 @@ public class Partition extends MetaObject {
     // The state token of the partition, null if it never got one. See PartitionStateToken.
     @SerializedName(value = "stk")
     private PartitionStateToken stateToken;
+    // The commit seq that separates the binlogs written before the version of the partition was last reset to
+    // another version (by a restore, see updateVersionForRestore, or ADMIN SET PARTITION VERSION) from the ones
+    // written after it: the UPSERT binlogs of the partition with a commit seq not larger than it carry the versions
+    // of the sequence before the reset, which are not the versions of the partition now, see BinlogGcer.
+    // The master sets it to the largest journal id when it resets the version, the replay to the last journal
+    // replayed, which is not smaller than the master's, so a binlog written just after the reset may be taken as
+    // written before it. A skipped binlog is never deleted by mistake, but its BE files are only recycled when a
+    // later UPSERT binlog of the partition is recycled, so they stay if the partition is not written again.
+    // Only the last reset is kept, as it is after all the earlier ones. Null if the version of the partition was
+    // never reset, which is not written to the image.
+    @SerializedName(value = "vrcs")
+    private Long versionResetCommitSeq;
+    // The job id of the last non-atomic overwrite restore on this partition, null if never overwritten by a
+    // non-atomic restore (not written to the image when null). Sent with BE GC_BINLOG tasks so BE can reject
+    // stale in-flight tasks built before the restore once the tablet meta records the new restore epoch.
+    @SerializedName(value = "rse")
+    private Long restoreEpoch;
 
     protected Partition() {
     }
@@ -508,5 +525,21 @@ public class Partition extends MetaObject {
 
     public void setStateToken(PartitionStateToken stateToken) {
         this.stateToken = stateToken;
+    }
+
+    public Long getVersionResetCommitSeq() {
+        return versionResetCommitSeq;
+    }
+
+    public void setVersionResetCommitSeq(Long versionResetCommitSeq) {
+        this.versionResetCommitSeq = versionResetCommitSeq;
+    }
+
+    public Long getRestoreEpoch() {
+        return restoreEpoch;
+    }
+
+    public void setRestoreEpoch(Long restoreEpoch) {
+        this.restoreEpoch = restoreEpoch;
     }
 }

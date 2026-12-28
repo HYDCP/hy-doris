@@ -200,6 +200,10 @@ public class BackupHandler extends MasterDaemon implements Writable {
 
     public void setEnv(Env env) {
         this.env = env;
+        // After image load, DDL can check restore protection before the first scheduler tick.
+        for (AbstractJob job : getAllCurrentJobs()) {
+            job.setEnv(env);
+        }
     }
 
     @Override
@@ -253,6 +257,15 @@ public class BackupHandler extends MasterDaemon implements Writable {
     /** Whether some running restore job loads staging partitions from a local source. Lock free. */
     public boolean hasJobsWithLocalSource() {
         return !jobsWithLocalSource.isEmpty();
+    }
+
+    /**
+     * Whether dropping this table must be rejected because an active logged restore job owns it while the cluster
+     * has frontends without cancel-by-id capability (see {@link RestoreJob#isTableProtectedByMixedVersionCancel}).
+     */
+    public boolean isTableProtectedByMixedVersionRestore(long dbId, long tableId) {
+        AbstractJob job = getCurrentJob(dbId);
+        return job instanceof RestoreJob && ((RestoreJob) job).isTableProtectedByMixedVersionCancel(tableId);
     }
 
     @VisibleForTesting
@@ -1445,6 +1458,18 @@ public class BackupHandler extends MasterDaemon implements Writable {
         }
     }
 
+    private static boolean matchesCancellation(AbstractJob current, AbstractJob cancelled) {
+        if (current.getType() != cancelled.getType()) {
+            return false;
+        }
+        // The leader can assign a job ID after logging PENDING and cancel before logging the next state.
+        if (current.isPending()) {
+            return current.getCreateTime() == cancelled.getCreateTime()
+                    && current.getLabel().equals(cancelled.getLabel());
+        }
+        return current.getJobId() == cancelled.getJobId();
+    }
+
     private void replayAddJobInternal(AbstractJob job) {
         LOG.info("replay backup/restore job: {}", job);
 
@@ -1455,8 +1480,17 @@ public class BackupHandler extends MasterDaemon implements Writable {
                         existingJob, job);
                 return;
             }
+            // A newer job in the same database can be logged before the old job's cancellation.
+            if (!matchesCancellation(existingJob, job)) {
+                LOG.warn("skip stale cancellation for {}, current job: {}", job, existingJob);
+                return;
+            }
             existingJob.setEnv(env);
-            existingJob.replayCancel();
+            if (job instanceof RestoreJob) {
+                ((RestoreJob) existingJob).replayCancel((RestoreJob) job);
+            } else {
+                existingJob.replayCancel();
+            }
         } else if (!job.isPending()) {
             AbstractJob existingJob = getCurrentJob(job.getDbId());
             if (existingJob == null || existingJob.isDone()) {
@@ -1469,6 +1503,9 @@ public class BackupHandler extends MasterDaemon implements Writable {
             // for example: In restore job, PENDING will transfer to SNAPSHOTING, not DOWNLOAD.
             job.setEnv(env);
             job.replayRun();
+            if (job instanceof RestoreJob) {
+                ((RestoreJob) job).refreshLoggedRestoredTableIds();
+            }
         }
 
         addBackupOrRestoreJob(job.getDbId(), job);

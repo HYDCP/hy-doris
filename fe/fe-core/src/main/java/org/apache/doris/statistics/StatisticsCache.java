@@ -47,6 +47,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -197,6 +198,17 @@ public class StatisticsCache {
         }
         partitionColumnStatisticCache.synchronous().invalidate(
             new PartitionColumnStatisticCacheKey(ctlId, dbId, tblId, idxId, partName, colName));
+    }
+
+    // Scan only on catalog lookup failure. Include in-flight loads as well as completed entries.
+    void invalidateByKey(long catalogId, long dbId, long tableId, Set<String> columns, Set<String> partitions) {
+        if (partitions == null) {
+            columnStatisticsCache.asMap().keySet().removeIf(key -> key.catalogId == catalogId && key.dbId == dbId
+                    && key.tableId == tableId && (columns == null || columns.contains(key.colName)));
+        }
+        partitionColumnStatisticCache.asMap().keySet().removeIf(key -> key.catalogId == catalogId && key.dbId == dbId
+                && key.tableId == tableId && (columns == null || columns.contains(key.colName))
+                && (partitions == null || partitions.contains(key.partId)));
     }
 
     public void invalidateAllPartitionStatsCache() {

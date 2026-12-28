@@ -48,6 +48,7 @@ import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -717,7 +718,16 @@ public class BinlogManager {
             try {
                 BinlogWriter writer = new BinlogWriter();
                 for (TBinlog binlog : binlogs) {
-                    writer.write(dos, binlog);
+                    TBinlog toWrite = binlog;
+                    if (binlog.getType() == TBinlogType.DUMMY && binlog.getBelong() == -1) {
+                        DBBinlog dbBinlog = dbBinlogMap.get(binlog.getDbId());
+                        Preconditions.checkState(dbBinlog != null, "dbBinlog not found for dbId: %s",
+                                binlog.getDbId());
+                        // Stamp the conservative GC boundary on a copy so the in-memory dummy is untouched.
+                        toWrite = new TBinlog(binlog);
+                        toWrite.setBinlogGcUntrackedCommitSeq(dbBinlog.getUntrackedGcCommitSeq());
+                    }
+                    writer.write(dos, toWrite);
                 }
             } catch (TException e) {
                 throw new IOException("failed to serialize binlog", e);
@@ -759,6 +769,10 @@ public class BinlogManager {
     // |        Unnecessary        |     Necessary    |             Unnecessary           |
     // +---------------------------+------------------+-----------------------------------+
     public long read(DataInputStream dis, long checksum) throws IOException {
+        return read(dis, checksum, -1L);
+    }
+
+    public long read(DataInputStream dis, long checksum, long imageSeq) throws IOException {
         // Step 1: read binlogs length
         int size = dis.readInt();
         LOG.info("read binlogs length: {}", size);
@@ -766,6 +780,8 @@ public class BinlogManager {
         // Step 2: read all binlogs from dis
         long currentDbId = -1;
         boolean currentDbBinlogEnable = false;
+        boolean currentDbFromUntrackedImage = false;
+        DBBinlog currentDbBinlog = null;
         List<TBinlog> tableDummies = Lists.newArrayList();
         try {
             for (int i = 0; i < size; i++) {
@@ -792,6 +808,8 @@ public class BinlogManager {
                     }
                     currentDbId = dbId;
                     currentDbBinlogEnable = db.getBinlogConfig().isEnable();
+                    currentDbFromUntrackedImage = false;
+                    currentDbBinlog = null;
                     tableDummies = Lists.newArrayList();
                 }
 
@@ -799,9 +817,26 @@ public class BinlogManager {
                 if (binlog.getType() == TBinlogType.DUMMY) {
                     // collect tableDummyBinlogs and dbDummyBinlog to recover DBBinlog and TableBinlog
                     if (binlog.getBelong() == -1) {
+                        // An image written by an older FE has no binlog_gc_untracked_commit_seq on the db dummy
+                        // because that FE did not persist Partition#versionResetCommitSeq (vrcs). Treat all
+                        // binlogs up to imageSeq (and any recovered binlog in this image) as untracked so GC does
+                        // not send potentially pre-reset versions to BE.
+                        boolean hasBoundary = binlog.isSetBinlogGcUntrackedCommitSeq();
+                        long untrackedCommitSeq = hasBoundary ? binlog.getBinlogGcUntrackedCommitSeq() : imageSeq;
+                        if (hasBoundary) {
+                            binlog.unsetBinlogGcUntrackedCommitSeq();
+                        }
                         DBBinlog dbBinlog = DBBinlog.recoverDbBinlog(binlogConfigCache, binlog, tableDummies,
                                 currentDbBinlogEnable);
+                        dbBinlog.setUntrackedGcCommitSeq(untrackedCommitSeq);
                         dbBinlogMap.put(dbId, dbBinlog);
+                        currentDbFromUntrackedImage = !hasBoundary;
+                        currentDbBinlog = dbBinlog;
+                        if (currentDbFromUntrackedImage) {
+                            LOG.info("recovered db binlog from older image without version reset boundary, "
+                                    + "set conservative binlog gc start commitSeq: {}, dbId: {}",
+                                    untrackedCommitSeq, dbId);
+                        }
                     } else {
                         tableDummies.add(binlog);
                     }
@@ -814,6 +849,10 @@ public class BinlogManager {
                     }
                     binlog.setTableRef(0);
                     dbBinlog.recoverBinlog(binlog, currentDbBinlogEnable);
+                    if (currentDbFromUntrackedImage && dbBinlog == currentDbBinlog
+                            && binlog.getCommitSeq() > dbBinlog.getUntrackedGcCommitSeq()) {
+                        dbBinlog.setUntrackedGcCommitSeq(binlog.getCommitSeq());
+                    }
                 }
             }
         } catch (TException e) {

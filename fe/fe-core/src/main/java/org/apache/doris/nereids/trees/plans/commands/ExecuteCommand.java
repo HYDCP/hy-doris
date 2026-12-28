@@ -24,6 +24,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertOverwriteTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.OlapGroupCommitInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
@@ -76,6 +77,12 @@ public class ExecuteCommand extends Command {
         LogicalPlan logicalPlan = prepareCommand.getLogicalPlan();
         if (logicalPlan instanceof LogicalSqlCache) {
             throw new AnalysisException("Unsupported sql cache for server prepared statement");
+        }
+        if (logicalPlan instanceof InsertOverwriteTableCommand) {
+            // The prepared handle reuses its StatementContext across executions.
+            statementContext.clearQueryTablesAndSnapshots();
+            // Isolate cancellation before setParsedStmt exposes this execution to StmtExecutor.cancel().
+            logicalPlan = ((InsertOverwriteTableCommand) logicalPlan).copyForExecution();
         }
         LogicalPlanAdapter planAdapter = new LogicalPlanAdapter(
                 logicalPlan, executor.getContext().getStatementContext());

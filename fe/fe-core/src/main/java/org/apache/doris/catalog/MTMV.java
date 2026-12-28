@@ -332,7 +332,10 @@ public class MTMV extends OlapTable {
                 false, connectionContext);
         writeMvLock();
         try {
-            this.cache = mtmvCache;
+            // A concurrent refresh or another cold lookup may have already published a valid plan.
+            if (cache == null) {
+                cache = mtmvCache;
+            }
             return cache;
         } finally {
             writeMvUnlock();

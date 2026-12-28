@@ -25,7 +25,7 @@ import groovy.json.JsonSlurper
 //   2. Restore the metadata only into a new table: the partitions are empty.
 //   3. Restore the data onto it: nothing is kept by a token, the rows equal the source.
 //   4. The data again: now every partition is kept by its token.
-suite("test_backup_restore_token_metadata_only", "backup_restore") {
+suite("test_backup_restore_token_metadata_only", "backup_restore,nonConcurrent") {
     setFeConfigTemporary([enable_restore_partition_reuse: true, restore_reuse_min_partition_bytes: 0,
             restore_state_token_track: true, restore_reuse_trust_state_token: true,
             restore_reset_index_id: false]) {

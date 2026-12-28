@@ -2410,7 +2410,7 @@ public class Env {
 
     // load binlogs
     public long loadBinlogs(DataInputStream dis, long checksum) throws IOException {
-        binlogManager.read(dis, checksum);
+        binlogManager.read(dis, checksum, replayedJournalId.get());
         LOG.info("finished replay binlogMgr from image");
         return checksum;
     }
@@ -4726,6 +4726,17 @@ public class Env {
         return this.replayedJournalId.get();
     }
 
+    /**
+     * Returns an in-memory monotonic upper bound of all journal ids written or replayed on this FE.
+     * Unlike {@link #getMaxJournalId()}, this never performs BDBJE/disk IO, never returns -1 on BDBJE
+     * errors or lag, never falls back to a previous database id, and works with LocalJournal.
+     */
+    public long getLastKnownJournalId() {
+        long replayed = this.replayedJournalId.get();
+        long written = this.editLog == null ? 0L : this.editLog.getLastWrittenJournalId();
+        return Math.max(replayed, written);
+    }
+
     public HAProtocol getHaProtocol() {
         return this.haProtocol;
     }
@@ -5001,6 +5012,11 @@ public class Env {
                 if (table instanceof OlapTable) {
                     OlapTable olapTable = (OlapTable) table;
                     olapTable.checkNormalStateForAlter();
+                }
+                if (getBackupHandler().isTableProtectedByMixedVersionRestore(db.getId(), table.getId())) {
+                    throw new DdlException("The table [" + table.getName() + "] is created or modified by an active "
+                            + "restore job and cannot be renamed while the cluster has frontends without "
+                            + "cancel-by-id capability; please cancel the restore job first.");
                 }
 
                 String oldTableName = table.getName();
@@ -6564,7 +6580,8 @@ public class Env {
      * An admin operation on a replica of the tablet outside of the versions: the replicas may not agree any more,
      * so the partition is tainted (see PartitionStateToken). Called with the write lock of the table, on the master
      * and on replay, by the operations that log themselves. The tablet of a partition in the recycle bin is still
-     * in the inverted index: such a partition is not in the table and is not tainted.
+     * in the inverted index: such a partition is not in the table and is not tainted here, RECOVER PARTITION taints
+     * it (CatalogRecycleBin#recoverPartition).
      */
     private static void taintPartitionOfTablet(Table table, TabletMeta meta) {
         Partition partition = ((OlapTable) table).getPartition(meta.getPartitionId());
@@ -6675,7 +6692,8 @@ public class Env {
 
     /**
      * Master only, before a backup takes the versions of the table: gives a new state token to the partitions that
-     * have none (see PartitionStateToken#effective) and are not tainted and logs the tokens, at most
+     * have none (see PartitionStateToken#effective) and are not tainted, and have no inverted index job that is not
+     * done (PartitionStateToken#isTaintedOrHasPendingIndexJob), and logs the tokens, at most
      * MAX_PARTITIONS_PER_STATE_TOKEN_LOG partitions in a log. The backup then records a token for them, the
      * partitions restored from it adopt that token, and they are kept the next time. The tokens are set and logged
      * with the write lock of the table, as every other change of them, so that the log has them in the order they
@@ -6703,7 +6721,11 @@ public class Env {
         try {
             Map<Long, PartitionStateToken> tokens = Maps.newHashMap();
             for (Partition partition : olapTable.getPartitions()) {
-                if (PartitionStateToken.effective(partition) != null || PartitionStateToken.isTainted(partition)) {
+                // A tainted partition, and one that has an inverted index job that is not done (which has no
+                // effective token either), are not named: the names would not hold, and a token that replaces the
+                // one of the partition would forget the job.
+                if (PartitionStateToken.effective(partition) != null
+                        || PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
                     continue;
                 }
                 long version = partition.getVisibleVersion();
@@ -6727,7 +6749,9 @@ public class Env {
      * Master only, the caller holds the write lock of the table: a lost replica of the partition is replaced by an
      * empty one at the visible version (Config#recover_with_empty_tablet), so the partition lost data and kept its
      * version, and its state token no longer names it: the partition is tainted. A partition with no token or EMPTY
-     * is not touched: it has no name to lose, or it has no data.
+     * is not touched: it has no name to lose, or it has no data. An inverted index job that is not done does not
+     * make the partition lose its name, it keeps it from being given out (PartitionStateToken#effective): the
+     * partition is tainted, and the job stays pending.
      *
      * <p>The recovery sets the replica good again when the empty one is created (MasterImpl) and writes no edit log.
      * So the taint is logged here as the replica set to the status it has (OP_SET_REPLICA_STATUS), as ADMIN SET
@@ -6738,8 +6762,21 @@ public class Env {
      * logged with the tracking off. It reads this one, and its replay leaves the replica as it is.
      */
     public void taintPartitionOfLostReplica(Partition partition, long tabletId, long backendId, Replica replica) {
-        String name = PartitionStateToken.effective(partition);
-        if (name == null || PartitionStateToken.EMPTY.equals(name)) {
+        if (PartitionStateToken.isTainted(partition)) {
+            return;
+        }
+        // the name that an inverted index job that is not done keeps from being given out is lost as well.
+        // While state token tracking is on, any non-empty partition (even if its token was invalidated or has a
+        // pending index job) must be tainted on replica loss so subsequent backups/writes cannot name it as clean;
+        // with tracking off, also taint a partition with a pending index job whose earlier token is still present.
+        String name = PartitionStateToken.effectiveIgnoringPendingIndexJobs(partition);
+        boolean hasEffectiveName = name != null && !PartitionStateToken.EMPTY.equals(name);
+        boolean trackOrPendingNamed = partition.getVisibleVersion() > Partition.PARTITION_INIT_VERSION
+                && (Config.restore_state_token_track
+                        || (PartitionStateToken.hasPendingIndexJob(partition)
+                                && partition.getStateToken() != null
+                                && partition.getStateToken().getToken() != null));
+        if (!hasEffectiveName && !trackOrPendingNamed) {
             return;
         }
         // the status the replica has: the replay leaves it as it is, the recovery sets it good when the empty
@@ -6797,6 +6834,11 @@ public class Env {
                             entry.getKey(), olapTable.getId());
                     continue;
                 }
+                if (PartitionStateToken.isTaintedOrHasPendingIndexJob(partition)) {
+                    LOG.info("partition {} of table {} is tainted or has pending index job, skip replaying state token",
+                            partition.getId(), olapTable.getId());
+                    continue;
+                }
                 partition.setStateToken(entry.getValue().boundTo(partition));
             }
             LOG.info("replay the state tokens given to {} partitions of table {}: {}", log.getTokens().size(),
@@ -6849,8 +6891,12 @@ public class Env {
     }
 
     public void replaySetPartitionVersion(SetPartitionVersionOperationLog log) throws DdlException {
+        replaySetPartitionVersion(log, getReplayedJournalId());
+    }
+
+    public void replaySetPartitionVersion(SetPartitionVersionOperationLog log, long logId) throws DdlException {
         int setSuccess = setPartitionVersionInternal(log.getDatabase(), log.getTable(),
-                log.getPartitionId(), log.getVisibleVersion(), true);
+                log.getPartitionId(), log.getVisibleVersion(), true, logId);
         if (setSuccess == -1) {
             LOG.warn("Failed to set partition visible version to {}. "
                     + "Database {}, Table {}, Partition {} not exists.", log.getDatabase(), log.getTable(),
@@ -6860,6 +6906,13 @@ public class Env {
 
     public int setPartitionVersionInternal(String database, String table, long partitionId,
                                            long visibleVersion, boolean isReplay) throws DdlException {
+        return setPartitionVersionInternal(database, table, partitionId, visibleVersion, isReplay,
+                isReplay ? getReplayedJournalId() : -1L);
+    }
+
+    private int setPartitionVersionInternal(String database, String table, long partitionId,
+                                            long visibleVersion, boolean isReplay, long replayLogId)
+            throws DdlException {
         int result = -1;
         Database db = getInternalCatalog().getDbOrDdlException(database);
         OlapTable olapTable = db.getOlapTableOrDdlException(table);
@@ -6873,11 +6926,20 @@ public class Env {
                 // the version no longer names the data of the partition: no state token until the next write
                 PartitionStateToken.invalidate(partition);
                 result = 0;
+                // The binlogs written before the reset carry the versions of the sequence before it, see
+                // Partition#getVersionResetCommitSeq. The master uses the exact logId returned by writing
+                // OP_SET_PARTITION_VERSION while holding the table write lock, and replay uses the same logId
+                // from the journal: every earlier UPSERT binlog of this table has a smaller logId and every
+                // later one gets a larger logId.
+                long versionResetCommitSeq;
                 if (!isReplay) {
                     SetPartitionVersionOperationLog log = new SetPartitionVersionOperationLog(
                             database, table, partitionId, visibleVersion);
-                    getEditLog().logSetPartitionVersion(log);
+                    versionResetCommitSeq = getEditLog().logSetPartitionVersion(log);
+                } else {
+                    versionResetCommitSeq = replayLogId;
                 }
+                partition.setVersionResetCommitSeq(versionResetCommitSeq);
                 LOG.info("set partition {} visible version from {} to {}. Database {}, Table {}, is replay:"
                         + " {}.", partitionId, oldVersion, visibleVersion, database, table, isReplay);
             }

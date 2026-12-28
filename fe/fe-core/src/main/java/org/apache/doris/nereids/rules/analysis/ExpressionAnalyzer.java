@@ -70,6 +70,7 @@ import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StructElement;
@@ -183,6 +184,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             hasNondeterministic = false;
             StatementContext statementContext = context.cascadesContext.getStatementContext();
             SqlCacheContext sqlCacheContext = statementContext.getSqlCacheContext().get();
+            // NULL propagation can erase UNNEST before BindExpression validates and lowers it to Generate.
+            if (analyzeResult.containsType(Unnest.class)) {
+                sqlCacheContext.setCannotProcessExpression(true);
+                return analyzeResult;
+            }
             Expression foldNondeterministic = new FoldConstantRuleOnFE(true) {
                 @Override
                 public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {

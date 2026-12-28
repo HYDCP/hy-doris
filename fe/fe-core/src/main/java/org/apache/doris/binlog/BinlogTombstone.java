@@ -39,9 +39,19 @@ public class BinlogTombstone {
     private Map<Long, Long> tableCommitSeqMap;
 
     @SerializedName(value = "tableVersionMap")
-    // this map keep last upsert record <tableId, UpsertRecord>
+    // this map keep the partitions of all the recycled upsert binlogs <tableId, TableRecord>,
+    // each partition once with the version of its last recycled upsert binlog
     // only for master fe to send be gc task, not need persist
     private Map<Long, UpsertRecord.TableRecord> tableVersionMap = Maps.newHashMap();
+
+    // The commit seq of the upsert binlog that each version in tableVersionMap comes from <partitionId, commitSeq>.
+    // The master fe uses it to skip the versions written before a partition was reset to a lower version,
+    // see Partition#getVersionResetCommitSeq. Only for master fe to send be gc task, never persisted: it has no
+    // SerializedName, so that the log of the gc keeps its format.
+    private transient Map<Long, Long> partitionCommitSeqMap = Maps.newHashMap();
+
+    protected BinlogTombstone() {
+    }
 
     public BinlogTombstone(long dbId, boolean isDbTombstone) {
         this.dbBinlogTombstone = isDbTombstone;
@@ -57,14 +67,16 @@ public class BinlogTombstone {
         this.tableCommitSeqMap = Collections.singletonMap(tableId, commitSeq);
     }
 
-    public void addTableRecord(long tableId, UpsertRecord upsertRecord) {
-        Map<Long, UpsertRecord.TableRecord> tableRecords = upsertRecord.getTableRecords();
-        UpsertRecord.TableRecord tableRecord = tableRecords.get(tableId);
+    // partitionCommitSeqs: the commit seqs of the versions of the partitions in the record, see partitionCommitSeqMap
+    public void addTableRecord(long tableId, UpsertRecord.TableRecord tableRecord,
+            Map<Long, Long> partitionCommitSeqs) {
         tableVersionMap.put(tableId, tableRecord);
+        partitionCommitSeqMap.putAll(partitionCommitSeqs);
     }
 
-    public void addTableRecord(Map<Long, UpsertRecord.TableRecord> records) {
+    public void addTableRecord(Map<Long, UpsertRecord.TableRecord> records, Map<Long, Long> partitionCommitSeqs) {
         tableVersionMap.putAll(records);
+        partitionCommitSeqMap.putAll(partitionCommitSeqs);
     }
 
     // Can only be used to merge tombstone of the same db
@@ -102,9 +114,21 @@ public class BinlogTombstone {
         return tableVersionMap;
     }
 
+    public Map<Long, Long> getPartitionCommitSeqMap() {
+        if (partitionCommitSeqMap == null) {
+            partitionCommitSeqMap = Maps.newHashMap();
+        }
+        return partitionCommitSeqMap;
+    }
+
     // only call when log editlog
     public void clearTableVersionMap() {
-        tableVersionMap.clear();
+        if (tableVersionMap != null) {
+            tableVersionMap.clear();
+        }
+        if (partitionCommitSeqMap != null) {
+            partitionCommitSeqMap.clear();
+        }
     }
 
     public String toJson() {

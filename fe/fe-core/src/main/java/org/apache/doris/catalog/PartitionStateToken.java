@@ -23,6 +23,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * The state token of a partition: the name of the logical content of the partition at its visible version. Two
@@ -69,13 +72,36 @@ import java.security.SecureRandom;
  *
  * <p>A tainted partition (see {@link #taint}) had an operation on one of its replicas outside of the versions (ADMIN
  * SET REPLICA VERSION, ADMIN SET REPLICA STATUS to BAD or OK), a consistency check that failed, a lost replica made
- * empty (Config#recover_with_empty_tablet), or a cancelled inverted index job (its tasks may have changed the index
- * files of some of its replicas, in any state of the job): its replicas may not agree any more or lost data, so no name
- * may be given to it, for another cluster would adopt a name of content this cluster does not have on every replica. A
- * write keeps the taint (and names nothing), a backup names nothing, an invalidation keeps it. Only a restore that
- * adopts the token of the backup for the partition clears it: a restore keeps the local data of a partition by its
- * token or by the digest of every replica (unless Config#restore_reuse_allow_unverified_keep, for experiments only),
- * and a tainted partition has no token, so it is downloaded or proved the same on every replica.
+ * empty (Config#recover_with_empty_tablet), a cancelled inverted index job (its tasks may have changed the index files
+ * of some of its replicas, in any state of the job), or the recovery from the recycle bin (RECOVER PARTITION: nothing
+ * watched its replicas there, and an admin operation on a replica does not find the partition of its tablet in the
+ * table): its replicas may not agree any more or lost data, or the files of a backup of it are not the ones that its
+ * token names, so no name may be given to it, for another cluster would adopt a name of content this cluster does not
+ * have on every replica. A write keeps the taint (and names nothing), a backup names nothing, an invalidation keeps
+ * it. Only a restore that adopts the token of the backup for the partition clears it: a restore keeps the local data
+ * of a partition by its token or by the digest of every replica (unless Config#restore_reuse_allow_unverified_keep,
+ * for experiments only), and a tainted partition has no token, so it is downloaded or proved the same on every
+ * replica.
+ *
+ * <p>An inverted index job of BUILD INDEX or DROP INDEX that is not done does not taint its partition, nor invalidate
+ * its token, though its tasks write or delete the index files of the replicas in place, one replica after the other,
+ * while the table stays NORMAL: a taint is cleared only by a download, and a DROP INDEX makes a job for every partition
+ * of the table, so one would cost the whole table its tokens for good, and a job that finishes invalidates the token
+ * and the next write gives a new one. It marks the partition instead: the id of the job is in the pending index jobs of
+ * the token ({@link #addPendingIndexJob}), from the creation of the job to its end, which removes it and invalidates
+ * the token (finished, {@link #invalidateAfterIndexJob}) or taints the partition (cancelled,
+ * {@link #taintAfterIndexJob}). A partition with a pending job has no effective token, a write or a backup gives it
+ * none, a backup records none, and a restore does not keep it or append to it, by its token or by its digest
+ * (RestoreReuseJudge#checkIndexChangeJob). The jobs are asked as well, by the paths that take the files as they are: a
+ * backup records no token of a partition that has a job that ended since the backup was created
+ * (BackupJob#omitStateTokenOfTaintedPartitions). The mark is made and removed whether or not the tokens are tracked
+ * (Config#restore_state_token_track), as a taint and an invalidation are: that switch is for the names given only.
+ *
+ * <p>The jobs are in the memory of the frontend, not in the image, and the mark is in the token of the partition, so
+ * it is: a job that was created before the last image and is not done when the frontend restarts is not known any
+ * more, and its mark stays. It is removed when the log of the end of the job is replayed (a job that ends after the
+ * image), or when a restore downloads the partition as a whole, as a taint is. Until then the partition is not kept
+ * from a backup, nor named.
  *
  * <p>The object is immutable. The serialized names are part of the persisted metadata and must not be changed.
  */
@@ -109,8 +135,23 @@ public class PartitionStateToken {
     // the replicas of the partition may not agree, see the class comment: no token until a restore downloads it
     @SerializedName("tnt")
     private boolean tainted;
+    // the ids of the inverted index jobs of the partition that are not done, see the class comment: no token until
+    // they end or a restore downloads the partition. Null if there is none (never an empty set), which is not
+    // serialized, so a token of a partition without a pending job is as it was before the field was added, and a
+    // frontend that does not know the field ignores it.
+    @SerializedName("pij")
+    private Set<Long> pendingIndexJobIds;
 
     private PartitionStateToken() {
+    }
+
+    private PartitionStateToken(PartitionStateToken other) {
+        this.token = other.token;
+        this.boundVersion = other.boundVersion;
+        this.boundVersionTime = other.boundVersionTime;
+        this.bad = other.bad;
+        this.tainted = other.tainted;
+        this.pendingIndexJobIds = other.pendingIndexJobIds;
     }
 
     public PartitionStateToken(String token, long boundVersion, long boundVersionTime) {
@@ -120,7 +161,11 @@ public class PartitionStateToken {
         this.bad = false;
     }
 
-    /** A token that makes the partition have no effective token, until the next write, restore or backup. */
+    /**
+     * A token that makes the partition have no effective token, until the next write, restore or backup. It has
+     * neither a taint nor a pending index job: a restore that downloads the partition as a whole sets it to clear
+     * them.
+     */
     public static PartitionStateToken invalid() {
         PartitionStateToken t = new PartitionStateToken();
         t.bad = true;
@@ -129,27 +174,118 @@ public class PartitionStateToken {
 
     /**
      * Invalidates the state token of the partition: no token until the next write, restore or backup. A tainted
-     * partition stays tainted. The caller holds the write lock of the table, on the master and on replay.
+     * partition stays tainted, and the inverted index jobs of the partition that are not done stay pending. The
+     * caller holds the write lock of the table, on the master and on replay.
      */
     public static void invalidate(Partition partition) {
         if (!isTainted(partition)) {
-            partition.setStateToken(invalid());
+            PartitionStateToken t = invalid();
+            t.pendingIndexJobIds = pendingIndexJobIdsOf(partition.getStateToken());
+            partition.setStateToken(t);
         }
     }
 
     /**
-     * Taints the partition, see the class comment. The caller holds the write lock of the table, on the master and
-     * on replay.
+     * Taints the partition, see the class comment. The inverted index jobs of the partition that are not done stay
+     * pending. The caller holds the write lock of the table, on the master and on replay.
      */
     public static void taint(Partition partition) {
         PartitionStateToken t = new PartitionStateToken();
         t.tainted = true;
+        t.pendingIndexJobIds = pendingIndexJobIdsOf(partition.getStateToken());
         partition.setStateToken(t);
     }
 
     public static boolean isTainted(Partition partition) {
         PartitionStateToken explicit = partition.getStateToken();
         return explicit != null && explicit.tainted;
+    }
+
+    /** Whether the partition has an inverted index job that is not done, see the class comment. */
+    public static boolean hasPendingIndexJob(Partition partition) {
+        PartitionStateToken explicit = partition.getStateToken();
+        return explicit != null && explicit.hasPendingIndexJob();
+    }
+
+    /**
+     * Whether a write and a backup give the partition no token, which only a restore that downloads it as a whole
+     * clears (the end of a job clears its own mark, see {@link #invalidateAfterIndexJob}): it is tainted, or it has
+     * an inverted index job that is not done, which may be one that a restart lost.
+     */
+    public static boolean isTaintedOrHasPendingIndexJob(Partition partition) {
+        return isTainted(partition) || hasPendingIndexJob(partition);
+    }
+
+    /**
+     * The ids of the inverted index jobs of the partition that are not done, in the order they were added. Empty if
+     * there is none.
+     */
+    public static Set<Long> getPendingIndexJobIds(Partition partition) {
+        PartitionStateToken explicit = partition.getStateToken();
+        return explicit == null || !explicit.hasPendingIndexJob() ? Collections.emptySet()
+                : Collections.unmodifiableSet(explicit.pendingIndexJobIds);
+    }
+
+    /**
+     * An inverted index job of the partition is created: its id is pending until the job ends, see the class
+     * comment. The token of the partition is kept, it is not effective while a job is pending. Adding an id that is
+     * pending changes nothing, as the log of the creation of a job is replayed by a frontend whose image has the id.
+     * The caller holds the write lock of the table, on the master and on replay.
+     */
+    public static void addPendingIndexJob(Partition partition, long jobId) {
+        PartitionStateToken old = partition.getStateToken();
+        PartitionStateToken t = old == null ? new PartitionStateToken() : new PartitionStateToken(old);
+        Set<Long> pending = pendingIndexJobIdsOf(old);
+        Set<Long> ids = pending == null ? new LinkedHashSet<>() : new LinkedHashSet<>(pending);
+        ids.add(jobId);
+        t.pendingIndexJobIds = ids;
+        partition.setStateToken(t);
+    }
+
+    /**
+     * An inverted index job of the partition finished: its tasks wrote or deleted the index files of the replicas at
+     * the version of the partition, so the token no longer names the files (as {@link #invalidate}), and the job is
+     * no longer pending. The other jobs of the partition that are not done stay pending. The caller holds the write
+     * lock of the table, on the master and on replay.
+     */
+    public static void invalidateAfterIndexJob(Partition partition, long jobId) {
+        PartitionStateToken old = partition.getStateToken();
+        // one change of the token: a reader that takes no lock never sees the job gone and the token not invalidated
+        PartitionStateToken t = isTainted(partition) ? new PartitionStateToken(old) : invalid();
+        t.pendingIndexJobIds = withoutPendingIndexJob(old, jobId);
+        partition.setStateToken(t);
+    }
+
+    /**
+     * An inverted index job of the partition was cancelled: its tasks may have changed the files of some replicas, so
+     * the partition is tainted (as {@link #taint}), and the job is no longer pending. The other jobs of the partition
+     * that are not done stay pending. The caller holds the write lock of the table, on the master and on replay.
+     */
+    public static void taintAfterIndexJob(Partition partition, long jobId) {
+        PartitionStateToken t = new PartitionStateToken();
+        t.tainted = true;
+        t.pendingIndexJobIds = withoutPendingIndexJob(partition.getStateToken(), jobId);
+        partition.setStateToken(t);
+    }
+
+    private boolean hasPendingIndexJob() {
+        return pendingIndexJobIds != null && !pendingIndexJobIds.isEmpty();
+    }
+
+    // The set of the token, null if it has none. A set is never changed once a token has it.
+    private static Set<Long> pendingIndexJobIdsOf(PartitionStateToken token) {
+        return token == null || !token.hasPendingIndexJob() ? null : token.pendingIndexJobIds;
+    }
+
+    // The pending jobs of the token but the job, null if there is none left.
+    private static Set<Long> withoutPendingIndexJob(PartitionStateToken token, long jobId) {
+        Set<Long> pending = pendingIndexJobIdsOf(token);
+        if (pending == null) {
+            return null;
+        }
+        Set<Long> ids = new LinkedHashSet<>(pending);
+        ids.remove(jobId);
+        return ids.isEmpty() ? null : ids;
     }
 
     public String getToken() {
@@ -197,9 +333,19 @@ public class PartitionStateToken {
     /**
      * The effective token of the partition, null if it has none. Null never equals any token: the explicit token
      * while it is bound to the visible version and version time of the partition, EMPTY if the partition has no
-     * explicit token and is at the initial version, otherwise null. An invalidated or tainted partition has none.
+     * explicit token and is at the initial version, otherwise null. An invalidated or tainted partition has none, nor
+     * has one that has an inverted index job that is not done.
      */
     public static String effective(Partition partition) {
+        return hasPendingIndexJob(partition) ? null : effectiveIgnoringPendingIndexJobs(partition);
+    }
+
+    /**
+     * The effective token of the partition as if it had no inverted index job that is not done: the name that the
+     * partition has until the job ends, which the job only keeps from being given out or recorded. For what asks
+     * whether the name of the partition is lost by an event of its replicas (Env#taintPartitionOfLostReplica).
+     */
+    public static String effectiveIgnoringPendingIndexJobs(Partition partition) {
         PartitionStateToken explicit = partition.getStateToken();
         if (explicit == null) {
             return partition.getVisibleVersion() == Partition.PARTITION_INIT_VERSION ? EMPTY : null;
@@ -242,6 +388,7 @@ public class PartitionStateToken {
 
     @Override
     public String toString() {
-        return tainted ? "tainted" : bad ? "invalid" : token + "@" + boundVersion + "/" + boundVersionTime;
+        String state = tainted ? "tainted" : bad ? "invalid" : token + "@" + boundVersion + "/" + boundVersionTime;
+        return hasPendingIndexJob() ? state + ", pending index jobs " + pendingIndexJobIds : state;
     }
 }

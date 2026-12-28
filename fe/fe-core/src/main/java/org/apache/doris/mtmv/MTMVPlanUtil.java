@@ -163,7 +163,7 @@ public class MTMVPlanUtil {
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         StatementContext original = ctx.getStatementContext();
-        try (StatementContext tempCtx = new StatementContext()) {
+        try (StatementContext tempCtx = new StatementContext(ctx, null)) {
             ctx.setStatementContext(tempCtx);
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
@@ -199,7 +199,7 @@ public class MTMVPlanUtil {
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
         StatementContext original = ctx.getStatementContext();
-        try (StatementContext tempCtx = new StatementContext()) {
+        try (StatementContext tempCtx = new StatementContext(ctx, null)) {
             ctx.setStatementContext(tempCtx);
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());

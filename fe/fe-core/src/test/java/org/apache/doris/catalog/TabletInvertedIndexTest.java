@@ -127,7 +127,7 @@ public class TabletInvertedIndexTest {
                         new HashMap<>(), new HashMap<>(), ArrayListMultimap.create(),
                         ArrayListMultimap.create(), new HashSet<>(), ArrayListMultimap.create(),
                         new HashMap<>(), HashMultimap.create(), ArrayListMultimap.create(),
-                        new ArrayList<>(), new ArrayList<>(), entry));
+                        new ArrayList<>(), new ArrayList<>(), new HashMap<>(), entry));
         Assert.assertEquals("tablet 9223372036854775807 not exists, backend -9223372036854775808",
                 exception.getMessage());
     }

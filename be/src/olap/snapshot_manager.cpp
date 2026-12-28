@@ -205,7 +205,8 @@ Status SnapshotManager::release_snapshot(const string& snapshot_path) {
 Result<std::vector<PendingRowsetGuard>> SnapshotManager::convert_rowset_ids(
         const std::string& clone_dir, int64_t tablet_id, int64_t replica_id, int64_t table_id,
         int64_t partition_id, int32_t schema_hash, bool reset_restore_stage,
-        const RestoreStagePB* restore_stage, std::string_view meta_file_suffix) {
+        const RestoreStagePB* restore_stage, std::string_view meta_file_suffix,
+        bool reset_restore_epoch, int64_t restore_epoch) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
     std::vector<PendingRowsetGuard> guards;
     // check clone dir existed
@@ -246,6 +247,15 @@ Result<std::vector<PendingRowsetGuard>> SnapshotManager::convert_rowset_ids(
         new_tablet_meta_pb.clear_restore_stage();
         if (restore_stage != nullptr) {
             *new_tablet_meta_pb.mutable_restore_stage() = *restore_stage;
+        }
+    }
+    if (reset_restore_epoch) {
+        // Drop any restore epoch inherited from the backup source, and record the epoch of this
+        // non-atomic overwrite restore (if any). Clone and storage migration leave it intact.
+        if (restore_epoch > 0) {
+            new_tablet_meta_pb.set_restore_epoch(restore_epoch);
+        } else {
+            new_tablet_meta_pb.clear_restore_epoch();
         }
     }
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();

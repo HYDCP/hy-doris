@@ -1692,6 +1692,9 @@ void Tablet::build_tablet_report_info(TTabletInfo* tablet_info,
     tablet_info->__set_local_segment_size(_tablet_meta->tablet_local_segment_size());
     tablet_info->__set_remote_index_size(_tablet_meta->tablet_remote_index_size());
     tablet_info->__set_remote_segment_size(_tablet_meta->tablet_remote_segment_size());
+    if (_tablet_meta->restore_epoch() > 0) {
+        tablet_info->__set_restore_epoch(_tablet_meta->restore_epoch());
+    }
 }
 
 void Tablet::report_error(const Status& st) {
@@ -2615,12 +2618,45 @@ void Tablet::set_binlog_config(BinlogConfig binlog_config) {
     tablet_meta()->set_binlog_config(binlog_config);
 }
 
-void Tablet::gc_binlogs(int64_t version) {
+void Tablet::gc_binlogs(int64_t version, std::optional<int64_t> restore_epoch) {
     auto meta = _data_dir->get_meta();
     DCHECK(meta != nullptr);
 
     const auto& tablet_uid = this->tablet_uid();
     const auto tablet_id = this->tablet_id();
+
+    int64_t current_restore_epoch = 0;
+    int64_t max_version = 0;
+    {
+        std::shared_lock rdlock(_meta_lock);
+        current_restore_epoch = _tablet_meta->restore_epoch();
+        max_version = max_version_unlocked();
+    }
+
+    // An old FE's queued task can outlive an overwrite restore and match a new version.
+    // Treat a missing epoch as zero. During an FE downgrade, restored tablets wait for
+    // a later GC with the current epoch to reclaim the skipped versions.
+    const auto task_restore_epoch = restore_epoch.value_or(0);
+    if (current_restore_epoch > task_restore_epoch) {
+        LOG(INFO) << fmt::format(
+                "skip gc binlog, tablet {} restore epoch {} is newer than task restore epoch "
+                "{} (version {})",
+                tablet_id, current_restore_epoch, task_restore_epoch, version);
+        return;
+    }
+
+    // FE tells a version not larger than the visible version of the partition, so a version larger
+    // than the max version of the tablet comes either from a task FE made before a version reset
+    // (e.g., an older FE before restore_epoch, or ADMIN SET PARTITION VERSION), or from a replica
+    // that misses the latest versions. Skip it in both cases: the binlogs are recycled when a later
+    // UPSERT binlog of the partition is recycled.
+    if (version > max_version) {
+        LOG(INFO) << fmt::format(
+                "skip gc binlog, version {} is larger than the max version {} of tablet {}",
+                version, max_version, tablet_id);
+        return;
+    }
+
     std::string begin_key = make_binlog_meta_key_prefix(tablet_uid);
     std::string end_key = make_binlog_meta_key_prefix(tablet_uid, version + 1);
     LOG(INFO) << fmt::format("gc binlog meta, tablet_id:{}, begin_key:{}, end_key:{}", tablet_id,

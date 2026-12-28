@@ -1908,7 +1908,9 @@ void move_dir_callback(StorageEngine& engine, ExecEnv* env, const TAgentTaskRequ
                                                                : nullptr,
                     move_dir_req.__isset.local_source_loaded && move_dir_req.local_source_loaded);
         } else {
-            status = loader.move(move_dir_req.src, tablet, true);
+            int64_t restore_epoch =
+                    move_dir_req.__isset.restore_epoch ? move_dir_req.restore_epoch : 0;
+            status = loader.move(move_dir_req.src, tablet, true, restore_epoch);
         }
     }
 
@@ -2608,7 +2610,7 @@ void alter_cloud_tablet_callback(CloudStorageEngine& engine, const TAgentTaskReq
 }
 
 void gc_binlog_callback(StorageEngine& engine, const TAgentTaskRequest& req) {
-    std::unordered_map<int64_t, int64_t> gc_tablet_infos;
+    std::unordered_map<int64_t, StorageEngine::TabletGcBinlogInfo> gc_tablet_infos;
     if (!req.__isset.gc_binlog_req) {
         LOG(WARNING) << "gc binlog task is not valid";
         return;
@@ -2620,8 +2622,12 @@ void gc_binlog_callback(StorageEngine& engine, const TAgentTaskRequest& req) {
 
     const auto& tablet_gc_binlog_infos = req.gc_binlog_req.tablet_gc_binlog_infos;
     for (auto&& tablet_info : tablet_gc_binlog_infos) {
-        // gc_tablet_infos.emplace(tablet_info.tablet_id, tablet_info.schema_hash);
-        gc_tablet_infos.emplace(tablet_info.tablet_id, tablet_info.version);
+        StorageEngine::TabletGcBinlogInfo gc_info;
+        gc_info.version = tablet_info.version;
+        if (tablet_info.__isset.restore_epoch) {
+            gc_info.restore_epoch = tablet_info.restore_epoch;
+        }
+        gc_tablet_infos.emplace(tablet_info.tablet_id, gc_info);
     }
 
     engine.gc_binlogs(gc_tablet_infos);

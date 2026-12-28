@@ -312,10 +312,10 @@ public class CloudRestoreJob extends RestoreJob {
     }
 
     @Override
-    protected void cleanMetaObjects(boolean isReplay) {
-        super.cleanMetaObjects(isReplay);
+    protected void cleanExternalMetaObjects(List<Table> savedRestoredTbls,
+            List<Pair<String, Partition>> savedRestoredPartitions) {
         try {
-            handleMetaObject(MetaSeriviceOperation.DROP);
+            handleMetaObject(MetaSeriviceOperation.DROP, savedRestoredTbls, savedRestoredPartitions);
         } catch (Exception e) {
             status = new Status(Status.ErrCode.COMMON_ERROR, e.getMessage());
         }
@@ -428,12 +428,17 @@ public class CloudRestoreJob extends RestoreJob {
     }
 
     private void handleMetaObject(MetaSeriviceOperation operation) throws DdlException {
+        handleMetaObject(operation, restoredTbls, restoredPartitions);
+    }
+
+    private void handleMetaObject(MetaSeriviceOperation operation, List<Table> targetRestoredTbls,
+            List<Pair<String, Partition>> targetRestoredPartitions) throws DdlException {
         Database db = env.getInternalCatalog().getDbNullable(dbId);
         if (db == null) {
             throw new DdlException("database " + dbId + " does not exist");
         }
         // 1. for restoring tables for remote tables
-        for (Table table : restoredTbls) {
+        for (Table table : targetRestoredTbls) {
             if (table.getType() == TableIf.TableType.OLAP) {
                 OlapTable olapTable = (OlapTable) table;
                 handleOlapTableMeta(operation, olapTable, olapTable.getAllPartitions());
@@ -442,7 +447,7 @@ public class CloudRestoreJob extends RestoreJob {
         // 2. for restoring partitions for local tables
         // group partition ids by local table
         Map<String, Collection<Partition>> localTableToPartitions = new HashMap<>();
-        for (Pair<String, Partition> entry : restoredPartitions) {
+        for (Pair<String, Partition> entry : targetRestoredPartitions) {
             localTableToPartitions.computeIfAbsent(entry.first, k -> Lists.newArrayList())
                     .add(entry.second);
         }

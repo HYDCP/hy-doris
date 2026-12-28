@@ -424,6 +424,7 @@ TabletMeta::TabletMeta(const TabletMeta& b)
           _binlog_config(b._binlog_config),
           _restore_stage(b._restore_stage),
           _has_restore_stage(b._has_restore_stage),
+          _restore_epoch(b._restore_epoch),
           _compaction_policy(b._compaction_policy),
           _time_series_compaction_goal_size_mbytes(b._time_series_compaction_goal_size_mbytes),
           _time_series_compaction_file_count_threshold(
@@ -803,6 +804,7 @@ void TabletMeta::init_from_pb(const TabletMetaPB& tablet_meta_pb) {
         _restore_stage.Clear();
         _has_restore_stage = false;
     }
+    _restore_epoch = tablet_meta_pb.has_restore_epoch() ? tablet_meta_pb.restore_epoch() : 0;
     _compaction_policy = tablet_meta_pb.compaction_policy();
     _time_series_compaction_goal_size_mbytes =
             tablet_meta_pb.time_series_compaction_goal_size_mbytes();
@@ -900,6 +902,9 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb) {
     _binlog_config.to_pb(tablet_meta_pb->mutable_binlog_config());
     if (_has_restore_stage) {
         *tablet_meta_pb->mutable_restore_stage() = _restore_stage;
+    }
+    if (_restore_epoch > 0) {
+        tablet_meta_pb->set_restore_epoch(_restore_epoch);
     }
     tablet_meta_pb->set_compaction_policy(compaction_policy());
     tablet_meta_pb->set_time_series_compaction_goal_size_mbytes(
@@ -1162,6 +1167,7 @@ bool operator==(const TabletMeta& a, const TabletMeta& b) {
         a._restore_stage.SerializeAsString() != b._restore_stage.SerializeAsString()) {
         return false;
     }
+    if (a._restore_epoch != b._restore_epoch) return false;
     if (a._compaction_policy != b._compaction_policy) return false;
     if (a._time_series_compaction_goal_size_mbytes != b._time_series_compaction_goal_size_mbytes)
         return false;
@@ -1251,6 +1257,7 @@ DeleteBitmap::DeleteBitmap(const DeleteBitmap& o) {
     std::shared_lock l1(o.lock);
     delete_bitmap = o.delete_bitmap;
     _tablet_id = o._tablet_id;
+    _use_agg_cache = o._use_agg_cache;
 }
 
 DeleteBitmap& DeleteBitmap::operator=(const DeleteBitmap& o) {
@@ -1260,11 +1267,13 @@ DeleteBitmap& DeleteBitmap::operator=(const DeleteBitmap& o) {
         std::shared_lock l2(o.lock);
         delete_bitmap = o.delete_bitmap;
         _tablet_id = o._tablet_id;
+        _use_agg_cache = o._use_agg_cache;
     } else {
         std::shared_lock l2(o.lock);
         std::unique_lock l1(lock);
         delete_bitmap = o.delete_bitmap;
         _tablet_id = o._tablet_id;
+        _use_agg_cache = o._use_agg_cache;
     }
     return *this;
 }
@@ -1273,6 +1282,7 @@ DeleteBitmap::DeleteBitmap(DeleteBitmap&& o) noexcept {
     std::scoped_lock l(o.lock, o._rowset_cache_version_lock);
     delete_bitmap = std::move(o.delete_bitmap);
     _tablet_id = std::move(o._tablet_id);
+    _use_agg_cache = o._use_agg_cache;
     o._rowset_cache_version.clear();
 }
 
@@ -1281,6 +1291,7 @@ DeleteBitmap& DeleteBitmap::operator=(DeleteBitmap&& o) noexcept {
     std::scoped_lock l(lock, o.lock, o._rowset_cache_version_lock);
     delete_bitmap = std::move(o.delete_bitmap);
     _tablet_id = std::move(o._tablet_id);
+    _use_agg_cache = o._use_agg_cache;
     o._rowset_cache_version.clear();
     return *this;
 }
@@ -1616,7 +1627,14 @@ void DeleteBitmap::set_tablet_id(int64_t tablet_id) {
     _tablet_id = tablet_id;
 }
 
+void DeleteBitmap::disable_agg_cache() {
+    _use_agg_cache = false;
+}
+
 std::shared_ptr<roaring::Roaring> DeleteBitmap::get_agg(const BitmapKey& bmk) const {
+    if (!_use_agg_cache) {
+        return get_agg_without_cache(bmk);
+    }
     std::string key_str = agg_cache_key(_tablet_id, bmk); // Cache key container
     CacheKey key(key_str);
     Cache::Handle* handle = DeleteBitmapAggCache::instance()->lookup(key);

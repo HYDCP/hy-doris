@@ -20,7 +20,7 @@ import groovy.json.JsonSlurper
 // The restore lineage of a partition is not shown anywhere, so it is checked through the ReuseEstimate
 // column of SHOW RESTORE: restoring the same backup again without any write is only counted as reusable
 // if the previous restore wrote the lineage of that backup to the partitions.
-suite("test_backup_restore_lineage_stamp", "backup_restore") {
+suite("test_backup_restore_lineage_stamp", "backup_restore,nonConcurrent") {
     // The switches of the reuse that change what the case checks are set to their defaults for the whole case
     // (restored when the case ends), so the case does not depend on the config of the cluster. The body is not
     // indented, to keep the diff small.

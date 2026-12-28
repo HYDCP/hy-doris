@@ -38,7 +38,7 @@ import groovy.json.JsonSlurper
 //   6. restore S2 onto B with reuse_check_level = full: no partition is kept, they fail the digest check
 //      (download_digest_mismatch), and B holds Y, row by row. Restoring S2 once more keeps everything.
 // Auto compaction is off, so the rowsets of T are what the loads made.
-suite("test_backup_restore_digest_cache_replace", "backup_restore") {
+suite("test_backup_restore_digest_cache_replace", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The body is not indented, to keep the diff small.
     setFeConfigTemporary([enable_backup_manifest: true, enable_restore_partition_reuse: false,

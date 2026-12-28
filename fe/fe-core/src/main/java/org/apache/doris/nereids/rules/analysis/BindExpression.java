@@ -33,6 +33,7 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.hint.Hint;
 import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -42,6 +43,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BoundStar;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -57,9 +59,15 @@ import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StructElement;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -106,6 +114,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -257,6 +266,18 @@ public class BindExpression implements AnalysisRuleFactory {
                 throw new AnalysisException(boundGenerator.toSql() + " is not a TableGeneratingFunction");
             }
             Function generator = (Function) boundGenerator;
+            if (generator instanceof Unnest) {
+                // LATERAL VIEW bypasses the FROM UNNEST alias check. Even a STRUCT element is one column.
+                if (i < generate.getExpandColumnAlias().size() && generate.getExpandColumnAlias().get(i).size() > 1) {
+                    throw new AnalysisException("UNNEST of one ARRAY requires exactly one column alias");
+                }
+                generator = lowerUnnest((Unnest) generator, cascadesContext);
+                // LEADING rebuilds joins from relation IDs. Generate shares its child's IDs and would be lost.
+                if (cascadesContext.isLeadingJoin()) {
+                    cascadesContext.getHintMap().get("Leading").setStatus(Hint.HintStatus.UNUSED);
+                    cascadesContext.setLeadingJoin(false);
+                }
+            }
             boundGenerators.add(generator);
 
             Slot boundSlot = new SlotReference(slot.getNameParts().get(1), generator.getDataType(),
@@ -374,9 +395,7 @@ public class BindExpression implements AnalysisRuleFactory {
         // bind slot by child.output first
         Scope childOutput = toScope(cascadesContext, childPlan.getOutput());
         // then bind slot by child.children.output
-        Supplier<Scope> childChildrenOutput = Suppliers.memoize(() ->
-                toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(childPlan.children()))
-        );
+        Supplier<Scope> childChildrenOutput = Suppliers.memoize(() -> selectInputScope(cascadesContext, childPlan));
         LogicalHaving<Plan> boundHaving = bindHavingByScopes(having, having.child(),
                 cascadesContext, childOutput, childChildrenOutput);
         if (!SqlModeHelper.hasOnlyFullGroupBy() && childPlan instanceof LogicalProject) {
@@ -422,8 +441,7 @@ public class BindExpression implements AnalysisRuleFactory {
 
         // keep same behavior as mysql
         Supplier<CustomSlotBinderAnalyzer> bindByAggChild = Suppliers.memoize(() -> {
-            Scope aggChildOutputScope
-                    = toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(aggregate.children()));
+            Scope aggChildOutputScope = selectInputScope(cascadesContext, aggregate);
             return (analyzer, unboundSlot) -> analyzer.bindSlotByScope(unboundSlot, aggChildOutputScope);
         });
 
@@ -666,13 +684,18 @@ public class BindExpression implements AnalysisRuleFactory {
         Builder<NamedExpression> boundProjectionsBuilder
                 = ImmutableList.builderWithExpectedSize(project.getProjects().size());
         StatementContext statementContext = ctx.statementContext;
+        boolean hasUnnest = false;
         for (Expression expression : project.getProjects()) {
             Expression expr = analyzer.analyze(expression);
+            hasUnnest = hasUnnest || expr.anyMatch(Unnest.class::isInstance);
             if (!(expr instanceof BoundStar)) {
                 boundProjectionsBuilder.add((NamedExpression) expr);
             } else {
                 BoundStar boundStar = (BoundStar) expr;
                 List<Slot> slots = boundStar.getSlots();
+                if (slots.isEmpty() && hasUnnestDummyInput(project.child())) {
+                    throw new AnalysisException("SELECT * requires a FROM clause with UNNEST");
+                }
                 if (!excepts.isEmpty()) {
                     slots = Utils.filterImmutableList(slots, slot -> !boundExcepts.get().contains(slot));
                 }
@@ -687,7 +710,70 @@ public class BindExpression implements AnalysisRuleFactory {
             }
         }
         List<NamedExpression> projects = adjustProjectionAggNullable(boundProjectionsBuilder.build());
-        return project.withProjects(projects);
+        if (!hasUnnest) {
+            return project.withProjects(projects);
+        }
+        // Window extraction runs after binding. Adding Generate here would make a window
+        // in the same SELECT list see expanded rows instead of the original input.
+        if (ExpressionUtils.containsWindowExpression(projects)) {
+            throw new AnalysisException("UNNEST and window functions are not supported in the same SELECT list");
+        }
+        // ProjectToGlobalAggregate would aggregate the expanded rows, even with ONLY_FULL_GROUP_BY disabled.
+        if (ExpressionUtils.hasNonWindowAggregateFunction(projects)) {
+            throw new AnalysisException("UNNEST and aggregate functions are not supported in the same SELECT list");
+        }
+        // Bind the original SELECT list first so that SELECT * cannot see the internal generator slot.
+        List<Unnest> unnests = new ArrayList<>(1);
+        for (NamedExpression projectExpr : projects) {
+            collectProjectUnnests(projectExpr, unnests);
+        }
+        if (unnests.size() != 1) {
+            throw new AnalysisException("Only one UNNEST is supported per SELECT list");
+        }
+        Unnest unnest = unnests.get(0);
+        Explode explode = lowerUnnest(unnest, cascadesContext);
+        Slot output = new SlotReference(statementContext.generateColumnName(),
+                explode.getDataType(), explode.nullable());
+        LogicalGenerate<Plan> generate = new LogicalGenerate<>(ImmutableList.of(explode),
+                ImmutableList.of(output), project.child());
+        return project.withProjectsAndChild(
+                ExpressionUtils.replaceNamedExpressions(projects, ImmutableMap.of(unnest, output)), generate);
+    }
+
+    private void collectProjectUnnests(Expression expr, List<Unnest> unnests) {
+        if (expr instanceof Unnest) {
+            unnests.add((Unnest) expr);
+            return;
+        }
+        // Generate runs before the projection. Hoisting a conditional branch can change the row count
+        // even when it is not taken, and a lambda body must be evaluated in its own scope.
+        boolean conditional = expr instanceof If || expr instanceof Coalesce || expr instanceof Nvl
+                || expr instanceof NullIf;
+        for (int i = 0; i < expr.arity(); i++) {
+            Expression child = expr.child(i);
+            if (expr instanceof CaseWhen || (conditional && i > 0)) {
+                if (child.containsType(Unnest.class)) {
+                    throw new AnalysisException("UNNEST is not supported in conditional branches");
+                }
+            } else if (expr instanceof Lambda && i == 0) {
+                if (child.containsType(Unnest.class)) {
+                    throw new AnalysisException("UNNEST is not supported in a lambda body");
+                }
+            } else {
+                collectProjectUnnests(child, unnests);
+            }
+        }
+    }
+
+    private Explode lowerUnnest(Unnest unnest, CascadesContext cascadesContext) {
+        if (unnest.child().containsType(TableGeneratingFunction.class)) {
+            throw new AnalysisException("Nested table generating functions are not supported in UNNEST");
+        }
+        if (cascadesContext.getOuterScope().isPresent() && !Sets.intersection(
+                cascadesContext.getOuterScope().get().getCorrelatedSlots(), unnest.getInputSlots()).isEmpty()) {
+            throw new AnalysisException("UNNEST cannot reference an outer query column");
+        }
+        return new Explode(new Expression[] {unnest.child()});
     }
 
     private List<NamedExpression> adjustProjectionAggNullable(List<NamedExpression> expressions) {
@@ -939,8 +1025,7 @@ public class BindExpression implements AnalysisRuleFactory {
         Scope inputScope = toScope(cascadesContext, inputSlots);
 
         final Plan finalInput = input;
-        Supplier<Scope> inputChildrenScope = Suppliers.memoize(
-                () -> toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(finalInput.children())));
+        Supplier<Scope> inputChildrenScope = Suppliers.memoize(() -> selectInputScope(cascadesContext, finalInput));
         SimpleExprAnalyzer bindInInputScopeThenInputChildScope = buildCustomSlotBinderAnalyzer(
                 sort, cascadesContext, inputScope, true, false,
                 (self, unboundSlot) -> {
@@ -1057,6 +1142,32 @@ public class BindExpression implements AnalysisRuleFactory {
         return expression;
     }
 
+    private Scope selectInputScope(CascadesContext cascadesContext, Plan plan) {
+        // ORDER BY and HAVING can look past the SELECT list. Only bindProject creates an unqualified
+        // generator slot. It is internal, while FROM and LATERAL VIEW outputs are SQL-visible.
+        if (plan.arity() == 1 && plan.child(0) instanceof LogicalGenerate) {
+            LogicalGenerate<?> generate = (LogicalGenerate<?>) plan.child(0);
+            if (generate.getGeneratorOutput().get(0).getQualifier().isEmpty()) {
+                return inputScope(cascadesContext, generate.children());
+            }
+        }
+        return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(plan.children()));
+    }
+
+    private boolean hasUnnestDummyInput(Plan input) {
+        Plan relation = input instanceof LogicalFilter ? input.child(0) : input;
+        return relation instanceof LogicalOneRowRelation
+                && relation.getMutableState(LogicalPlanBuilder.UNNEST_DUMMY_INPUT).isPresent();
+    }
+
+    private Scope inputScope(CascadesContext cascadesContext, List<Plan> children) {
+        // Keep the physical one-row input, but never expose its placeholder to SQL name resolution.
+        if (children.size() == 1 && hasUnnestDummyInput(children.get(0))) {
+            return toScope(cascadesContext, ImmutableList.of());
+        }
+        return toScope(cascadesContext, PlanUtils.fastGetChildrenOutputs(children));
+    }
+
     private Scope toScope(CascadesContext cascadesContext, List<? extends Slot> slots) {
         Optional<Scope> outerScope = cascadesContext.getOuterScope();
         if (outerScope.isPresent()) {
@@ -1069,8 +1180,7 @@ public class BindExpression implements AnalysisRuleFactory {
     private SimpleExprAnalyzer buildSimpleExprAnalyzer(
             Plan currentPlan, CascadesContext cascadesContext, List<Plan> children,
             boolean enableExactMatch, boolean bindSlotInOuterScope) {
-        List<Slot> childrenOutputs = PlanUtils.fastGetChildrenOutputs(children);
-        Scope scope = toScope(cascadesContext, childrenOutputs);
+        Scope scope = inputScope(cascadesContext, children);
         return buildSimpleExprAnalyzer(currentPlan, cascadesContext, scope, enableExactMatch, bindSlotInOuterScope);
     }
 

@@ -25,9 +25,21 @@ public class OlapInsertCommandContext extends InsertCommandContext {
     private final boolean autoDetectOverwrite;
     private final long overwriteGroupId;
     private final boolean isOverwrite;
+    private final InsertOverwriteTableCommand overwriteCommand;
 
     public OlapInsertCommandContext(boolean allowAutoPartition, boolean autoDetectOverwrite, long overwriteGroupId,
             boolean isOverwrite) {
+        this(allowAutoPartition, autoDetectOverwrite, overwriteGroupId, isOverwrite, null);
+    }
+
+    OlapInsertCommandContext(boolean allowAutoPartition, boolean autoDetectOverwrite, long overwriteGroupId,
+            InsertOverwriteTableCommand overwriteCommand) {
+        this(allowAutoPartition, autoDetectOverwrite, overwriteGroupId, true, overwriteCommand);
+    }
+
+    private OlapInsertCommandContext(boolean allowAutoPartition, boolean autoDetectOverwrite, long overwriteGroupId,
+            boolean isOverwrite, InsertOverwriteTableCommand overwriteCommand) {
+        this.overwriteCommand = overwriteCommand;
         this.allowAutoPartition = allowAutoPartition;
         this.autoDetectOverwrite = autoDetectOverwrite;
         this.overwriteGroupId = overwriteGroupId;
@@ -40,6 +52,10 @@ public class OlapInsertCommandContext extends InsertCommandContext {
 
     public OlapInsertCommandContext(boolean allowAutoPartition, boolean isOverwrite) {
         this(allowAutoPartition, false, 0, isOverwrite);
+    }
+
+    InsertOverwriteTableCommand getOverwriteCommand() {
+        return overwriteCommand;
     }
 
     public boolean isAllowAutoPartition() {

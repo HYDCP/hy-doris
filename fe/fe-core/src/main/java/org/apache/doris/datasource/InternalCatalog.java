@@ -962,6 +962,13 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             }
 
+            if (Env.getCurrentEnv().getBackupHandler().isTableProtectedByMixedVersionRestore(
+                    db.getId(), table.getId())) {
+                throw new DdlException("The table [" + tableName + "] is created or modified by an active "
+                        + "restore job and cannot be dropped while the cluster has frontends without "
+                        + "cancel-by-id capability; please cancel the restore job first.");
+            }
+
             if (table.isTemporary()) {
                 dropTableInternal(db, table, false, true, watch, costTimes);
             } else {

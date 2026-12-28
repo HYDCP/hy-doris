@@ -265,6 +265,8 @@ public class AdminStmtTest extends TestWithFeService {
                 + partitionId + "', " + "'visible_version' = '" + newVersion + "');";
         Assertions.assertNotNull(getSqlStmtExecutor(adminStmt));
         Assertions.assertEquals(newVersion, partition.getVisibleVersion());
+        // the binlogs written before the reset are bounded, see PartitionVersionResetTest
+        Assertions.assertNotNull(partition.getVersionResetCommitSeq());
         adminStmt = "admin set table test.tbl2 partition version properties ('partition_id' = '"
                 + partitionId + "', " + "'visible_version' = '" + oldVersion + "');";
         Assertions.assertNotNull(getSqlStmtExecutor(adminStmt));

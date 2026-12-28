@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
@@ -242,6 +243,28 @@ bool is_rowset_file(const std::string& file_name, const std::string& rowset_id);
 Status cut_manifest_to_increment(const SnapshotManifest& manifest, const TabletMetaPB& increment,
                                  const std::vector<std::string>& rowset_ids, SnapshotManifest* cut);
 
+// A set of version ranges [start, end] (both included), which tells whether some range of the set overlaps a
+// query range, in O(log n) after an O(n log n) build, instead of looking at all the ranges for every query.
+// The ranges which start no later than the end of the query are a prefix of the ranges sorted by start, and one
+// of them overlaps the query iff the largest end among them is not less than the start of the query.
+class VersionRangeIndex {
+public:
+    explicit VersionRangeIndex(std::vector<std::pair<int64_t, int64_t>> ranges);
+
+    // Whether some range [s, e] of the set has s <= end and e >= start.
+    bool overlaps(int64_t start, int64_t end) const;
+
+    // The number of ranges looked at by all the overlaps() so far, so that a test can check the complexity.
+    int64_t probes() const { return _probes; }
+
+private:
+    // sorted by start
+    std::vector<std::pair<int64_t, int64_t>> _ranges;
+    // _max_ends[i] is the largest end of _ranges[0 .. i]
+    std::vector<int64_t> _max_ends;
+    mutable int64_t _probes = 0;
+};
+
 // Count the rowsets of the remote tablet which have no lineage match in the local tablet, with the reason.
 // A remote rowset matches if a local rowset has it as source_rowset_id, or it has a local rowset as
 // source_rowset_id, with the same version range. Rowsets without segments and remote storage rowsets
@@ -251,6 +274,8 @@ Status cut_manifest_to_increment(const SnapshotManifest& manifest, const TabletM
 //    this rowset (e.g. the source rowset was compacted in the snapshot);
 //  - no_source_rowset_id: otherwise, a local rowset overlapping its version range has no source, or no
 //    local rowset overlaps it.
+// The lineage is found by id, and the overlaps by VersionRangeIndex, so the cost is O((n + m) log m) for n
+// remote and m local rowsets, whatever the number of the rowsets without match.
 void count_unmatched_rowsets(const TabletMetaPB& local_meta, const TabletMetaPB& remote_meta,
                              SnapshotDownloadStats* stats);
 
@@ -328,12 +353,15 @@ public:
     // An empty snapshot dir (no tablet meta, no data file) is the one of a tablet which the snapshot task loaded
     // from the local source itself (TSnapshotRequest.restore_kept_load): nothing is moved, the evidence of the load
     // of this job in the tablet meta is checked instead, an error with kRestoreNotRetryable if it is not there.
-    Status move(const std::string& snapshot_path, TabletSharedPtr tablet, bool overwrite);
+    Status move(const std::string& snapshot_path, TabletSharedPtr tablet, bool overwrite,
+                int64_t restore_epoch = 0);
 
     // move(), the tablet meta saved with the loaded tablet has restore_stage as the evidence of the restore job
-    // (none if null). The restore stage of the source snapshot is always dropped.
+    // (none if null) and restore_epoch as its non-atomic overwrite restore epoch (0 to clear). The restore stage
+    // and restore epoch of the source snapshot are always dropped.
     Status move_with_restore_stage(const std::string& snapshot_path, TabletSharedPtr tablet,
-                                   bool overwrite, const RestoreStagePB* restore_stage);
+                                   bool overwrite, const RestoreStagePB* restore_stage,
+                                   int64_t restore_epoch = 0);
 
     // Atomic restore with partition level reuse, a tablet whose increment is to be downloaded, or a kept tablet
     // (request.restore_kept_load): the tablet being replaced (request.ref_tablet_id) is the source of the data up to

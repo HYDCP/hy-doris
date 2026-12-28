@@ -37,6 +37,9 @@ public class DirMoveTask extends AgentTask {
     // The tablet of a kept partition of the atomic restore: the snapshot task may have loaded it, then the backend
     // only checks the evidence. Not sent to the backend, which tells the case by the snapshot dir.
     private boolean localSourceKept = false;
+    // Non-atomic overwrite restore of an existing partition: the restore epoch (jobId) recorded in the reloaded
+    // tablet meta to reject stale in-flight binlog GC tasks. Null otherwise.
+    private Long restoreEpoch;
 
     public DirMoveTask(TResourceInfo resourceInfo, long backendId, long signature, long jobId, long dbId,
             long tableId, long partitionId, long indexId, long tabletId, String src, int schemaHash,
@@ -98,6 +101,14 @@ public class DirMoveTask extends AgentTask {
         return backupLogicalDigest;
     }
 
+    public void setRestoreEpoch(long restoreEpoch) {
+        this.restoreEpoch = restoreEpoch;
+    }
+
+    public Long getRestoreEpoch() {
+        return restoreEpoch;
+    }
+
     public TMoveDirReq toThrift() {
         TMoveDirReq req = new TMoveDirReq(tabletId, schemaHash, src, jobId, overwrite);
         if (incrementalRange != null) {
@@ -108,6 +119,8 @@ public class DirMoveTask extends AgentTask {
             if (backupLogicalDigest != null) {
                 req.setBackupLogicalDigest(backupLogicalDigest);
             }
+        } else if (restoreEpoch != null) {
+            req.setRestoreEpoch(restoreEpoch);
         }
         return req;
     }

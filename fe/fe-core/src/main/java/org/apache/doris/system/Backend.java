@@ -163,6 +163,10 @@ public class Backend implements Writable {
     // The version of the restore reuse protocol the backend reports in the heartbeat, 0 for an old backend and before
     // the first heartbeat. Only the master handles it, it is not persisted.
     private volatile int restoreReuseCapability = 0;
+    // Whether the current master has received at least one successful heartbeat from this backend (so
+    // restoreReuseCapability reflects the backend's actual version rather than the pre-heartbeat default 0).
+    // Only the master handles it, not persisted.
+    private volatile boolean restoreReuseCapabilityReported = false;
 
     private long nextForceEditlogHeartbeatTime = System.currentTimeMillis() + (new SecureRandom()).nextInt(60 * 1000);
 
@@ -518,9 +522,19 @@ public class Backend implements Writable {
         return restoreReuseCapability;
     }
 
+    public boolean hasReportedRestoreReuseCapability() {
+        return restoreReuseCapabilityReported;
+    }
+
     @VisibleForTesting
     public void setRestoreReuseCapability(int restoreReuseCapability) {
         this.restoreReuseCapability = restoreReuseCapability;
+        this.restoreReuseCapabilityReported = true;
+    }
+
+    @VisibleForTesting
+    public void resetRestoreReuseCapabilityReported() {
+        this.restoreReuseCapabilityReported = false;
     }
 
     public int getPipelineExecutorSize() {
@@ -926,6 +940,7 @@ public class Backend implements Writable {
 
             if (!isReplay) {
                 this.restoreReuseCapability = hbResponse.getRestoreReuseCapability();
+                this.restoreReuseCapabilityReported = true;
             }
 
             this.lastUpdateMs = hbResponse.getHbTime();

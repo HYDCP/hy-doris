@@ -58,13 +58,27 @@ public class ColStatsMeta {
     @SerializedName("pur")
     public ConcurrentMap<Long, Long> partitionUpdateRows = new ConcurrentHashMap<>();
 
-    // Legacy jobs can record counters for partitions whose statistics were skipped.
-    @SerializedName("fullPartitionSnapshot")
-    public volatile boolean fullPartitionSnapshot;
+    // Table update counter at the last complete partition scan. A table-level sample advances
+    // updatedRows independently. Legacy snapshots without this counter must be rebuilt once.
+    @SerializedName("partitionSnapshotRows")
+    public volatile Long partitionSnapshotRows;
 
-    // Identifies an anomalous automatic sample in the existing column statistics row.
-    @SerializedName("sampleRepairSource")
-    volatile String sampleRepairSource;
+    boolean canReusePartitionStats(AnalysisInfo job) {
+        Long baseline = partitionSnapshotRows;
+        if (baseline == null || job.updateRows < baseline || partitionUpdateRows == null) {
+            return false;
+        }
+        long remaining = job.updateRows - baseline;
+        if (remaining == 0) {
+            return true;
+        }
+        // Table-only updates (e.g. cloud commits) cannot be attributed to individual partitions.
+        // The live table counters may already include a later load. Use the job snapshot here.
+        for (Map.Entry<Long, Long> entry : job.partitionUpdateRows.entrySet()) {
+            remaining -= entry.getValue() - partitionUpdateRows.getOrDefault(entry.getKey(), 0L);
+        }
+        return remaining == 0;
+    }
 
     public ColStatsMeta(long updatedTime, AnalysisMethod analysisMethod, AnalysisType analysisType,
                         JobType jobType, long queriedTimes, long rowCount, long updatedRows,

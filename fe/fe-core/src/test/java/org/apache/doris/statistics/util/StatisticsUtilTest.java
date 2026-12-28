@@ -419,7 +419,7 @@ class StatisticsUtilTest {
         Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, false));
         Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
         columnMeta.analysisMethod = AnalysisInfo.AnalysisMethod.FULL;
-        columnMeta.fullPartitionSnapshot = true;
+        columnMeta.partitionSnapshotRows = 0L;
         Assertions.assertFalse(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));
         columnMeta.partitionUpdateRows.put(1L, -1L);
         Assertions.assertTrue(StatisticsUtil.needAnalyzeColumn(table, column, AutoAnalyzeMode.FULL, true));

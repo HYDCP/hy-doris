@@ -105,7 +105,8 @@ public class CurrentQueryStatementsProcNode implements ProcNodeInterface {
         row.add(String.valueOf(statistics.getCpuMs()));
         row.add(QueryStatisticsFormatter.getScanBytes(statistics.getMaxPeakMemoryBytes()));
         row.add(QueryStatisticsFormatter.getScanBytes(statistics.getCurrentUsedMemoryBytes()));
-        row.add(String.valueOf(statistics.getWorkloadGroupId()));
+        long workloadGroupId = statistics.getWorkloadGroupId();
+        row.add(statistics.isSetWorkloadGroupId() && workloadGroupId > 0 ? String.valueOf(workloadGroupId) : "N/A");
         row.add(QueryStatisticsFormatter.getScanBytes(statistics.getShuffleSendBytes()));
         row.add(QueryStatisticsFormatter.getRowsReturned(statistics.getShuffleSendRows()));
         row.add(QueryStatisticsFormatter.getScanBytes(statistics.getScanBytesFromLocalStorage()));

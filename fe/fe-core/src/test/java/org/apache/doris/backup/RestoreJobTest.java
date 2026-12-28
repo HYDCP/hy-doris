@@ -17,6 +17,7 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.alter.Alter;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
@@ -102,6 +103,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -207,6 +209,8 @@ public class RestoreJobTest {
         repoMgr = new MockRepositoryMgr();
 
         Deencapsulation.setField(env, "backupHandler", backupHandler);
+        Deencapsulation.setField(env, "alter", new Alter());
+        Deencapsulation.setField(env, "frontends", Maps.newConcurrentMap());
 
         // partial on env, as in BackupJobTest: what is not recorded (getBackupHandler()) runs the real code, so that
         // the nudge of a job reaches the handler above (Thread is unmockable, it can not be cascaded)
@@ -1453,9 +1457,10 @@ public class RestoreJobTest {
         prepareDownloadOfRestoredTable();
         logCancelledJob();
 
-        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal. The FEs remove the
-        // table by name, as older FEs do when they replay the cancel. This removes the new table, which is a bug of
-        // older FEs that is kept so that the FEs of different versions do not differ during an upgrade.
+        // DROP TABLE FORCE, then CREATE TABLE with the same name, after the DOWNLOAD journal on a legacy job
+        // prepared without restoredOlapTables (rot == null). Followers upgraded before the master still remove
+        // by name for such legacy jobs so they stay consistent with the older master. Jobs with rot remove by id
+        // (see RestoreLineageTest#testCancelOfNewTableAfterDownloadKeepsReplacedTableOnMasterAndReplay).
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(expectedRestoreTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL2_ID);
@@ -1493,7 +1498,7 @@ public class RestoreJobTest {
         OlapTable localTbl = (OlapTable) db.getTableNullable(CatalogMocker.TEST_TBL_ID);
         logCancelledJob();
 
-        // as older FEs do when they replay the cancel
+        // Legacy job prepared without restoredOlapTables (rot == null): removes partition by name to match older FEs.
         Deencapsulation.setField(job, "state", RestoreJob.RestoreJobState.DOWNLOADING);
         db.unregisterTable(localTbl.getName());
         OlapTable newTbl = (OlapTable) CatalogMocker.mockDb().getTableNullable(CatalogMocker.TEST_TBL_ID);
@@ -1922,6 +1927,7 @@ public class RestoreJobTest {
         // 2. What checkAndPrepareMeta, the reuse decision and the snapshot tasks produce before the DOWNLOAD state.
         Deencapsulation.setField(job, "jobId", 60001L);
         job.metaPreparedTime = 1700000000000L;
+        Deencapsulation.setField(job, "keptLoadAtSnapshot", Boolean.FALSE);
         job.restoredPartitions.add(Pair.of(CatalogMocker.TEST_TBL_NAME, restoredPart));
         job.restoredTbls.add(expectedRestoreTbl);
         com.google.common.collect.Table<Long, Long, Long> restoredVersionInfo
@@ -2024,6 +2030,7 @@ public class RestoreJobTest {
         Assert.assertEquals(jobJsonsA.get(0), jobJsonsB.get(0));
         Assert.assertEquals(jobJsonsA.get(1), jobJsonsB.get(1));
         Assert.assertEquals(jobJsonsA.get(2), jobJsonsB.get(2));
+        Assert.assertEquals(Boolean.FALSE, Deencapsulation.getField(jobB, "keptLoadAtSnapshot"));
         Assert.assertTrue(jobJsonsB.get(1).contains("\"st\":\"DOWNLOAD\""));
         Assert.assertTrue(jobJsonsB.get(2).contains("\"st\":\"COMMIT\""));
         // the fields the reuse adds are in the journals, the digests and then the manifest roots are released
@@ -2056,6 +2063,64 @@ public class RestoreJobTest {
         Assert.assertSame(jobB, handlerB.getJob(db.getId()));
         Assert.assertSame(dbB.getTableNullable(CatalogMocker.TEST_TBL2_ID), jobB.restoredTbls.get(0));
         Assert.assertNotSame(dbA.getTableNullable(CatalogMocker.TEST_TBL2_ID), jobA.restoredTbls.get(0));
+    }
+
+    @Test
+    public void testCancelAfterDownloadStateChangeKeepsSameNameReplacement() throws Exception {
+        byte[] creationJournal = journalOf(job);
+        prepareDownloadOfRestoredTable();
+        long restoredTableId = expectedRestoreTbl.getId();
+        Partition restoredPartition = expectedRestoreTbl.getPartitions().iterator().next();
+        RestoreJob.RestoredOlapTable restoredTable = new RestoreJob.RestoredOlapTable(restoredTableId);
+        restoredTable.getPartitionIds().put(restoredPartition.getName(), restoredPartition.getId());
+        Deencapsulation.setField(job, "restoredOlapTables",
+                Collections.singletonMap(expectedRestoreTbl.getName(), restoredTable));
+        List<byte[]> journals = logStateChangeJournals();
+
+        boolean previous = Config.enable_restore_job_state_journal;
+        Config.enable_restore_job_state_journal = true;
+        try {
+            job.waitingAllSnapshotsFinished();
+            Assert.assertTrue(job.getStatus().ok());
+        } finally {
+            Config.enable_restore_job_state_journal = previous;
+        }
+        Assert.assertEquals(1, journals.size());
+        byte[] wholeDownloadJournal = journalOf(job);
+
+        for (boolean useDelta : new boolean[] {false, true}) {
+            Database followerDb = mockFollowerDb();
+            BackupHandler handler = new MockBackupHandler(env);
+            handler.replayAddJob(RestoreJob.read(journalInput(creationJournal)));
+            if (useDelta) {
+                handler.replayRestoreJobStateChange(readStateChangeJournal(out -> out.write(journals.get(0))));
+            } else {
+                handler.replayAddJob(RestoreJob.read(journalInput(wholeDownloadJournal)));
+            }
+            RestoreJob replayedJob = (RestoreJob) handler.getJob(db.getId());
+            Assert.assertEquals(Sets.newHashSet(restoredTableId),
+                    Deencapsulation.getField(replayedJob, "loggedRestoredTableIds"));
+            Assert.assertEquals(RestoreJob.RestoreJobState.DOWNLOAD, replayedJob.getState());
+
+            // Apply the catalog effect of DROP TABLE FORCE and CREATE TABLE after DOWNLOAD.
+            followerDb.unregisterTable(expectedRestoreTbl.getName());
+            OlapTable replacement = (OlapTable) CatalogMocker.mockDb().getTableNullable(restoredTableId);
+            long replacementTableId = restoredTableId + 100000;
+            Deencapsulation.setField(replacement, "id", replacementTableId);
+            Assert.assertTrue(followerDb.registerTable(replacement));
+            new Expectations() {
+                {
+                    catalog.getDbNullable(anyLong);
+                    minTimes = 0;
+                    result = followerDb;
+                }
+            };
+            Assert.assertFalse(replayedJob.checkRestoredOlapTables(followerDb).ok());
+            // The follower becomes master and cancels the restored job.
+            logCancelledJob();
+            Assert.assertTrue(replayedJob.cancel().ok());
+            Assert.assertSame(replacement, followerDb.getTableNullable(replacementTableId));
+        }
     }
 
     @Test

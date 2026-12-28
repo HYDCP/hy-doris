@@ -27,6 +27,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.ExternalSchemaCache.SchemaCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -41,6 +42,7 @@ import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.mtmv.MTMVTimestampSnapshot;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.statistics.AnalysisInfo;
 import org.apache.doris.statistics.BaseAnalysisTask;
 import org.apache.doris.statistics.ExternalAnalysisTask;
@@ -48,6 +50,7 @@ import org.apache.doris.thrift.THiveTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -69,6 +72,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -171,6 +175,36 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     public BaseAnalysisTask createAnalysisTask(AnalysisInfo info) {
         makeSureInitialized();
         return new ExternalAnalysisTask(info);
+    }
+
+    @VisibleForTesting
+    @Override
+    protected ExternalRowCountCache getRowCountCache() {
+        return super.getRowCountCache();
+    }
+
+    /** Load the same table-level estimate as getRowCount(), independently of the scan snapshot. */
+    public void preloadRowCount(StatementContext statement, boolean sync) {
+        if (statement.hasPreloadedRowCount(this)) {
+            return;
+        }
+        try {
+            makeSureInitialized();
+        } catch (Exception e) {
+            LOG.warn("Failed to initialize table {}.{}.{} during row count preload",
+                    catalog.getName(), dbName, name, e);
+            statement.putPreloadedRowCount(this, OptionalLong.of(UNKNOWN_ROW_COUNT));
+            return;
+        }
+        // A scan may still be eliminated. Leave a deferred validation error for the scan to report.
+        MvccSnapshot snapshot = statement.getSnapshot(this).orElse(null);
+        if (snapshot instanceof PaimonMvccSnapshot && ((PaimonMvccSnapshot) snapshot).hasValidationFailure()) {
+            statement.putPreloadedRowCount(this, OptionalLong.of(UNKNOWN_ROW_COUNT));
+            return;
+        }
+        long resolvedDbId = db != null ? db.getId() : dbId;
+        statement.putPreloadedRowCount(this, getRowCountCache().getOrLoadRowCount(
+                catalog.getId(), resolvedDbId, id, sync));
     }
 
     @Override

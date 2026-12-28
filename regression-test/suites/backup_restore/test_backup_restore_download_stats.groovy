@@ -21,7 +21,7 @@ import groovy.json.JsonSlurper
 // downloaded, linked_* is 0, and the reuse ratio is 0 (or near 0), also when the same snapshot is restored
 // again. The reuse of the http snapshot path (CCR full sync) needs an upstream cluster and is checked
 // outside of the regression tests.
-suite("test_backup_restore_download_stats", "backup_restore") {
+suite("test_backup_restore_download_stats", "backup_restore,nonConcurrent") {
     // enable_backup_manifest is off by default in branch-3.1: the case depends on the manifest of the backup,
     // turn it on for the whole case (restored when the case ends). The other switches of the reuse that change
     // what the case checks are set to their defaults, so the case does not depend on the config of the cluster.

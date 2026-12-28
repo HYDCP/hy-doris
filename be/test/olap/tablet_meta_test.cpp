@@ -363,4 +363,51 @@ TEST(TabletMetaTest, TestDeleteBitmap) {
     }
 }
 
+// A delete bitmap which does not use the aggregation cache aggregates the same bitmaps as one which
+// does, and puts nothing into the cache (the cache is global and keyed by tablet id).
+TEST(TabletMetaTest, DeleteBitmapWithoutAggCache) {
+    const RowsetId rowset_id {2, 0, 1, 7};
+    auto fill = [&](DeleteBitmap* bitmap) {
+        bitmap->add({rowset_id, 0, 1}, 1);
+        bitmap->add({rowset_id, 0, 2}, 2);
+        bitmap->add({rowset_id, 0, 5}, 5);
+        bitmap->add({rowset_id, 1, 1}, 9);
+    };
+    auto expect_aggregation = [&](const DeleteBitmap& bitmap) {
+        auto agg = bitmap.get_agg({rowset_id, 0, 2});
+        EXPECT_EQ(2U, agg->cardinality());
+        EXPECT_TRUE(agg->contains(1));
+        EXPECT_TRUE(agg->contains(2));
+        EXPECT_FALSE(agg->contains(5));
+        EXPECT_EQ(3U, bitmap.get_agg({rowset_id, 0, 1000})->cardinality());
+        EXPECT_EQ(0U, bitmap.get_agg({rowset_id, 2, 1000})->cardinality());
+    };
+
+    // the cache is used by default: the aggregations of the bitmap are in it
+    DeleteBitmap cached(98766);
+    fill(&cached);
+    expect_aggregation(cached);
+    EXPECT_FALSE(cached.agg_cache_snapshot().empty());
+
+    DeleteBitmap uncached(98767);
+    fill(&uncached);
+    uncached.disable_agg_cache();
+    expect_aggregation(uncached);
+    EXPECT_TRUE(uncached.agg_cache_snapshot().empty());
+
+    // The copies and the moved bitmaps do not use it either. They take the tablet id of their
+    // source, so everything they would put into the cache is seen as the entries of `uncached`.
+    DeleteBitmap copied(uncached);
+    expect_aggregation(copied);
+    DeleteBitmap assigned(98768);
+    assigned = uncached;
+    expect_aggregation(assigned);
+    DeleteBitmap moved(std::move(copied));
+    expect_aggregation(moved);
+    DeleteBitmap move_assigned(98769);
+    move_assigned = std::move(assigned);
+    expect_aggregation(move_assigned);
+    EXPECT_TRUE(uncached.agg_cache_snapshot().empty());
+}
+
 } // namespace doris

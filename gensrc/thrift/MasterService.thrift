@@ -54,6 +54,10 @@ struct TTabletInfo {
 
     // For cloud
     1000: optional bool is_persistent
+    // The overwrite-restore epoch (job_id) recorded in the tablet meta by the last non-atomic
+    // overwrite restore. Only set when > 0 so tablets never overwritten have no wire overhead.
+    // Used by FE to recover Partition.restoreEpoch if an older FE wrote an image without rse.
+    7601: optional i64 restore_epoch
 }
 
 // Statistics of a download task, summed over all the tablets (replicas) of the task. The bytes and files
