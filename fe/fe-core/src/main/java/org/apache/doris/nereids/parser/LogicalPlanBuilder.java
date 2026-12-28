@@ -233,6 +233,7 @@ import org.apache.doris.nereids.DorisParser.WithRemoteStorageSystemContext;
 import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundBetween;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundInlineTable;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -1504,6 +1505,24 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private boolean hasUnnestProjection(LogicalProject<?> project) {
         return ExpressionUtils.anyMatch(project.getProjects(), this::containsUnnest);
+    }
+
+    private boolean hasQualifiedFunction(Expression expression) {
+        return expression.anyMatch(node -> node instanceof UnboundFunction
+                && ((UnboundFunction) node).getDbName() != null);
+    }
+
+    // This comparison only decides whether to defer BETWEEN. Bind both original bounds, including
+    // their database qualifiers, before deciding whether the calls are actually equivalent.
+    private Expression withoutFunctionQualifiers(Expression bound) {
+        return bound.rewriteUp(expr -> {
+            if (expr instanceof UnboundFunction) {
+                UnboundFunction function = (UnboundFunction) expr;
+                return new UnboundFunction(function.getName().toLowerCase(Locale.ROOT),
+                        function.isDistinct(), function.children());
+            }
+            return expr;
+        });
     }
 
     private boolean containsUnnest(Expression expression) {
@@ -3489,11 +3508,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
                         }
                         outExpression = new EqualTo(valueExpression, lower);
+                    } else if ((hasQualifiedFunction(lower) || hasQualifiedFunction(upper))
+                            && withoutFunctionQualifiers(lower).equals(withoutFunctionQualifiers(upper))) {
+                        // f(x) and db.f(x) may resolve to the same alias. Splitting the predicate here
+                        // would duplicate RAND() or UNNEST on the left before we can tell.
+                        outExpression = new UnboundBetween(valueExpression, lower, upper);
                     } else {
-                        outExpression = new And(
-                                new GreaterThanEqual(valueExpression, getExpression(ctx.lower)),
-                                new LessThanEqual(valueExpression, getExpression(ctx.upper))
-                        );
+                        outExpression = new And(new GreaterThanEqual(valueExpression, lower),
+                                new LessThanEqual(valueExpression, upper));
                     }
                     break;
                 case DorisParser.LIKE:

@@ -456,6 +456,46 @@ suite("test_unnest_array") {
             LATERAL VIEW EXPLODE(a) u AS x ORDER BY v
         """
         assertEquals(explicitUnnest, explicitExplode)
+
+        // The short and qualified names bind to the same alias. The value can only be 0 or 2.
+        def db = context.config.getDbNameByFile(context.file)
+        def betweenCount = sql """
+            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
+            WHERE IF(RAND() < 0.5, 0, 2) BETWEEN unnest_alias_abs(number) AND ${db}.unnest_alias_abs(number)
+        """
+        assertEquals([["0"]], betweenCount)
+        def notBetweenCount = sql """
+            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
+            WHERE IF(RAND() < 0.5, 0, 2) NOT BETWEEN ${db}.unnest_alias_abs(number) AND unnest_alias_abs(number)
+        """
+        assertEquals([["4096"]], notBetweenCount)
+        def differentArguments = sql """
+            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="32")
+            WHERE RAND() BETWEEN unnest_alias_abs(0) AND ${db}.unnest_alias_abs(1)
+        """
+        assertEquals([["32"]], differentArguments)
+        def betweenValues = sql """
+            SELECT CAST(UNNEST([1,1,2,NULL]) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1) AS STRING) v
+            ORDER BY v NULLS LAST
+        """
+        assertEquals([["0"], ["1"], ["1"], [null]], betweenValues)
+        def notBetweenValues = sql """
+            SELECT CAST(UNNEST([1,1,2,NULL]) NOT BETWEEN ${db}.unnest_alias_abs(1) AND unnest_alias_abs(1) AS STRING) v
+            ORDER BY v NULLS LAST
+        """
+        assertEquals([["0"], ["0"], ["1"], [null]], notBetweenValues)
+        def emptyBetween = sql """
+            SELECT UNNEST(CAST([] AS ARRAY<INT>)) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1)
+        """
+        assertEquals([], emptyBetween)
+        test {
+            sql "SELECT 1 BETWEEN unnest_alias_expand(1) AND ${db}.unnest_alias_expand(1)"
+            exception "UNNEST is not supported in alias function"
+        }
+        test {
+            sql "SELECT UNNEST([1,2]), UNNEST([1,2]) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1)"
+            exception "Only one UNNEST"
+        }
     } finally {
         sql "DROP FUNCTION IF EXISTS unnest_alias_nested(INT)"
         sql "DROP FUNCTION IF EXISTS unnest_alias_expand(INT)"

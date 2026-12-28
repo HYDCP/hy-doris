@@ -18,10 +18,14 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SplitByString;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -373,6 +377,39 @@ class UnnestTest extends TestWithFeService {
             connectContext.getSessionVariable().preferUdfOverBuiltin = previous;
             connectContext.setDatabase(previousDb);
         }
+    }
+
+    @Test
+    void testBetweenWithQualifiedAlias() throws Exception {
+        createFunction("create alias function abs221(int) with parameter(n) as abs(n)");
+        createDatabase("between_other");
+        createFunction("create alias function between_other.abs221(int) with parameter(n) as abs(n + 2)");
+        for (String bounds : new String[] {"abs221(1) and unnest_db.abs221(1)",
+                "unnest_db.abs221(1) and abs221(1)", "abs(abs221(1)) and abs(unnest_db.abs221(1))",
+                "ABS221(1) and unnest_db.abs221(1)"}) {
+            for (String op : new String[] {" between ", " not between "}) {
+                singleGenerate(analyze("select unnest([1,1,2,null])" + op + bounds));
+                Plan plan = analyze("select id from orgs where if(rand() < 0.5, 0, 2)" + op + bounds);
+                LogicalFilter<?> filter = plan.<LogicalFilter<?>>collectToList(LogicalFilter.class::isInstance).get(0);
+                Assertions.assertEquals(1, filter.getConjuncts().size());
+                Assertions.assertTrue(filter.getConjuncts().iterator().next().containsType(EqualTo.class));
+            }
+        }
+        analyze("select rand() between 0 and unnest_db.abs221(1)");
+        analyze("select rand() between abs221(0) and unnest_db.abs221(1)");
+        String range = " between abs221(1) and between_other.abs221(1)";
+        Plan plan = analyze("select id from orgs where id" + range);
+        LogicalFilter<?> filter = plan.<LogicalFilter<?>>collectToList(LogicalFilter.class::isInstance).get(0);
+        Assertions.assertTrue(filter.getConjuncts().stream().anyMatch(e -> e.containsType(GreaterThanEqual.class)));
+        Assertions.assertTrue(filter.getConjuncts().stream().anyMatch(e -> e.containsType(LessThanEqual.class)));
+        for (String value : new String[] {"if(rand() < 0.5, 0, 4)", "unnest([1,2])"}) {
+            AnalysisException unsafe = Assertions.assertThrows(AnalysisException.class,
+                    () -> analyze("select " + value + range));
+            Assertions.assertTrue(unsafe.getMessage().contains("BETWEEN cannot evaluate"));
+        }
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> analyze("select unnest([1,2]), unnest([1,2]) between abs221(1) and unnest_db.abs221(1)"));
+        Assertions.assertTrue(error.getMessage().contains("Only one UNNEST"));
     }
 
     @Test

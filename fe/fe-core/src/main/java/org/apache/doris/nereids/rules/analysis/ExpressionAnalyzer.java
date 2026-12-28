@@ -30,6 +30,7 @@ import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundBetween;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
@@ -53,9 +54,11 @@ import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
+import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
@@ -69,8 +72,10 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
@@ -725,7 +730,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
         // expression is not subquery
         if (expr instanceof Not) {
-            Expression child = not.child().accept(this, context);
+            Expression child = expr.child(0);
             Expression newChild = TypeCoercionUtils.castIfNotSameType(child, BooleanType.INSTANCE);
             if (child != newChild) {
                 return expr.withChildren(newChild);
@@ -764,6 +769,26 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(id, (SlotReference) right);
             }
         }
+    }
+
+    @Override
+    public Expression visitUnboundBetween(UnboundBetween between, ExpressionRewriteContext context) {
+        Expression value = between.child(0).accept(this, context);
+        Expression lower = between.child(1).accept(this, context);
+        Expression upper = between.child(2).accept(this, context);
+        // Compare the expanded aliases only after both calls have been checked. Opaque UDFs can
+        // compare equal by name across databases, and two explicit generators must stay distinct.
+        if (lower.equals(upper) && !lower.containsType(Udf.class, TableGeneratingFunction.class)
+                && !lower.containsUniqueFunction()) {
+            return TypeCoercionUtils.processComparisonPredicate(new EqualTo(value, lower));
+        }
+        // The range form needs two comparisons. It cannot safely duplicate either of these values.
+        if (value.containsUniqueFunction() || value.containsType(Unnest.class)) {
+            throw new AnalysisException("BETWEEN cannot evaluate a non-repeatable function or UNNEST twice"
+                    + " with different bounds. Compute the value in a subquery first");
+        }
+        return new And(TypeCoercionUtils.processComparisonPredicate(new GreaterThanEqual(value, lower)),
+                TypeCoercionUtils.processComparisonPredicate(new LessThanEqual(value, upper)));
     }
 
     @Override
