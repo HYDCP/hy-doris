@@ -3484,8 +3484,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Expression lower = getExpression(ctx.lower);
                     Expression upper = getExpression(ctx.upper);
                     if (lower.equals(upper)) {
-                        // UnboundFunction equality ignores the database. Do not discard a call before binding.
-                        if (containsUnnest(lower) || containsUnnest(upper)) {
+                        // Do not merge two UNNEST calls into one before binding.
+                        if (containsUnnest(lower)) {
                             throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
                         }
                         outExpression = new EqualTo(valueExpression, lower);

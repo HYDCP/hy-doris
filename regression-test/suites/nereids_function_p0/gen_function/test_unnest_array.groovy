@@ -412,6 +412,58 @@ suite("test_unnest_array") {
         sql "DROP FUNCTION IF EXISTS unnest_hidden_sum(INT)"
     }
 
+    sql "DROP FUNCTION IF EXISTS unnest_alias_expand(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_nested(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
+    try {
+        sql "CREATE ALIAS FUNCTION unnest_alias_expand(INT) WITH PARAMETER(n) AS UNNEST(ARRAY(n, n))"
+        sql """CREATE ALIAS FUNCTION unnest_alias_nested(INT) WITH PARAMETER(n)
+               AS IF(TRUE OR unnest_alias_expand(n) = 1, 1, 0)"""
+        sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ABS(n)"
+        sql "CREATE ALIAS FUNCTION unnest_alias_fold(INT) WITH PARAMETER(n) AS IF(TRUE OR n = 1, 1, 0)"
+        sql """CREATE ALIAS FUNCTION unnest_alias_or(INT, INT) WITH PARAMETER(x, y)
+               AS IF(x = 1 OR y = 1, 1, 0)"""
+        def hiddenUnnestQueries = [
+            "SELECT unnest_alias_expand(7)",
+            "SELECT *, unnest_alias_expand(7)",
+            "SELECT TRUE OR unnest_alias_expand(1) = 1, COUNT(*) FROM test_unnest_orgs",
+            "SELECT FALSE AND unnest_alias_expand(1) = 1",
+            "SELECT 1 BETWEEN unnest_alias_expand(1) AND unnest_alias_expand(1)",
+            "SELECT unnest_alias_nested(1)"
+        ]
+        hiddenUnnestQueries.each { query ->
+            test {
+                sql query
+                exception "UNNEST is not supported in alias function"
+            }
+        }
+        test {
+            sql "SELECT unnest_alias_fold(UNNEST([1, 2]))"
+            exception "cannot discard UNNEST"
+        }
+        test {
+            sql "SELECT unnest_alias_or(UNNEST([1, 2]), UNNEST([1, 2]))"
+            exception "Only one UNNEST"
+        }
+        def explicitUnnest = sql """
+            SELECT CAST(unnest_alias_abs(UNNEST([-1, -1, -2])) AS STRING) AS v ORDER BY v
+        """
+        assertEquals([["1"], ["1"], ["2"]], explicitUnnest)
+        def explicitExplode = sql """
+            SELECT CAST(unnest_alias_abs(x) AS STRING) AS v FROM (SELECT [-1, -1, -2] a) t
+            LATERAL VIEW EXPLODE(a) u AS x ORDER BY v
+        """
+        assertEquals(explicitUnnest, explicitExplode)
+    } finally {
+        sql "DROP FUNCTION IF EXISTS unnest_alias_nested(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_expand(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
+    }
+
     def filteredDistinct = sql """
         SELECT DISTINCT UNNEST(['a', 'b', 'b']) AS v HAVING v > 'a' ORDER BY v
     """
@@ -437,7 +489,7 @@ suite("test_unnest_array") {
 
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"
-        exception "UNNEST is not supported in both BETWEEN bounds"
+        exception "missing_db.UNNEST"
     }
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND UNNEST([1, 2])"

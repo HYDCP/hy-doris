@@ -325,6 +325,75 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testUnnestInAliasFunction() throws Exception {
+        createFunction("create alias function alias_expand(int) with parameter(n) as unnest(array(n,n))");
+        createFunction("create alias function alias_empty(int) with parameter(n)"
+                + " as unnest(array_remove(array(n),n))");
+        createFunction("create alias function alias_nested(int) with parameter(n)"
+                + " as if(true or alias_expand(n) = 1, 1, 0)");
+        createFunction("create alias function alias_inline(int) with parameter(n) as abs(unnest(array(n,n)))");
+        for (String sql : new String[] {"select alias_expand(7)", "select alias_inline(1)", "select alias_nested(1)",
+                "select true or alias_empty(1) = 1", "select false and alias_empty(1) = 1",
+                "select true or alias_empty(1) = 1, count(*) from orgs",
+                "select *, alias_expand(7)", "select 1 between alias_expand(1) and alias_expand(1)",
+                "select 1 not between alias_expand(1) and alias_expand(1)",
+                "select id from orgs where true or alias_empty(id) = 1"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST is not supported in alias function"), sql);
+        }
+    }
+
+    @Test
+    void testUnnestAsAliasArgument() throws Exception {
+        createFunction("create alias function alias_fold(int) with parameter(n) as if(true or n = 1, 1, 0)");
+        createFunction("create alias function alias_abs(int) with parameter(n) as abs(n)");
+        createFunction("create alias function alias_or(int,int) with parameter(x,y) as if(x = 1 or y = 1, 1, 0)");
+        singleGenerate(analyze("select alias_abs(unnest([-1,-2]))"));
+        singleGenerate(analyze("select unnest(array(alias_abs(-1), alias_abs(-2)))"));
+        AnalysisException erased = Assertions.assertThrows(AnalysisException.class,
+                () -> analyze("select alias_fold(unnest([1,2]))"));
+        Assertions.assertTrue(erased.getMessage().contains("cannot discard UNNEST"));
+        AnalysisException merged = Assertions.assertThrows(AnalysisException.class,
+                () -> analyze("select alias_or(unnest([1,2]), unnest([1,2]))"));
+        Assertions.assertTrue(merged.getMessage().contains("Only one UNNEST"));
+    }
+
+    @Test
+    void testScalarAliasNamedUnnest() throws Exception {
+        String previousDb = connectContext.getDatabase();
+        boolean previous = connectContext.getSessionVariable().preferUdfOverBuiltin;
+        createDatabase("unnest_shadow");
+        try {
+            connectContext.setDatabase("unnest_shadow");
+            connectContext.getSessionVariable().preferUdfOverBuiltin = true;
+            createFunction("create alias function unnest(int) with parameter(n) as abs(n)");
+            createFunction("create alias function call_scalar(int) with parameter(n) as unnest(n)");
+            Assertions.assertFalse(analyze("select call_scalar(-7)").containsType(LogicalGenerate.class));
+        } finally {
+            connectContext.getSessionVariable().preferUdfOverBuiltin = previous;
+            connectContext.setDatabase(previousDb);
+        }
+    }
+
+    @Test
+    void testDifferentAliasFunctionsBeforeSimplification() throws Exception {
+        for (String sql : new String[] {"select 1 between unnest([1,2]) and missing_db.unnest([1,2])",
+                "select 1 between missing_db.unnest([1,2]) and unnest([1,2])"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("missing_db.unnest"), sql);
+        }
+        createDatabase("unnest_other");
+        createFunction("create alias function alias_same(int) with parameter(n) as abs(n)");
+        createFunction("create alias function unnest_other.alias_same(int) with parameter(n) as unnest(array(n,n))");
+        for (String sql : new String[] {
+                "select 1 between alias_same(1) and unnest_other.alias_same(1)",
+                "select 1 where alias_same(1) = 1 and unnest_other.alias_same(1) = 1"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("UNNEST is not supported in alias function"), sql);
+        }
+    }
+
+    @Test
     void testSelectUnnestWithHavingAndOrderByAggregates() {
         long previous = connectContext.getSessionVariable().getSqlMode();
         try {

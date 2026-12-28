@@ -22,10 +22,12 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.ReflectionUtils;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
@@ -104,7 +106,15 @@ public class AliasUdfBuilder extends UdfBuilder {
         });
 
         Map<UnboundSlot, Expression> paramSlotToRealInput = Maps.newHashMap();
+        boolean hasUnnestArgument = false;
         for (int i = 0; i < inputs.size(); ++i) {
+            // Equal arguments can be deduplicated when the alias body simplifies AND/OR.
+            if (inputs.get(i).containsType(Unnest.class)) {
+                if (hasUnnestArgument) {
+                    throw new AnalysisException("Only one UNNEST is supported per SELECT list");
+                }
+                hasUnnestArgument = true;
+            }
             String parameter = aliasUdf.getParameters().get(i);
             Preconditions.checkArgument(slots.containsKey(parameter));
             paramSlotToRealInput.put(slots.get(parameter), inputs.get(i));
@@ -119,6 +129,14 @@ public class AliasUdfBuilder extends UdfBuilder {
         };
 
         Expression body = udfAnalyzer.analyze(aliasUdf.getUnboundFunction());
+        // The caller's parser cannot validate a generator hidden inside a scalar alias.
+        if (udfAnalyzer.hasUnnest()) {
+            throw new AnalysisException("UNNEST is not supported in alias function " + aliasUdf.getName());
+        }
+        // Explicit UNNEST arguments are valid only if alias expansion preserves the generator.
+        if (hasUnnestArgument && !body.containsType(Unnest.class)) {
+            throw new AnalysisException("Alias function " + aliasUdf.getName() + " cannot discard UNNEST");
+        }
         onAnalyzed.accept(udfAnalyzer);
         return Pair.of(body, boundAliasFunction);
     }

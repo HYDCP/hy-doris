@@ -172,12 +172,13 @@ public class UnboundFunction extends Function implements Unbound, PropagateNulla
             return false;
         }
         UnboundFunction that = (UnboundFunction) o;
-        return isDistinct == that.isDistinct && getName().equals(that.getName());
+        // Before binding, BETWEEN and conjunct deduplication must not discard a different database's UDF.
+        return isDistinct == that.isDistinct && getName().equals(that.getName()) && Objects.equals(dbName, that.dbName);
     }
 
     @Override
     public int computeHashCode() {
-        return Objects.hash(getName(), isDistinct);
+        return Objects.hash(getName(), isDistinct, dbName);
     }
 
     public UnboundFunction withIndexInSql(Pair<Integer, Integer> index) {

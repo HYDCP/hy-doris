@@ -152,6 +152,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     // folding can remove a call before the enclosing SELECT list or clause is checked.
     private boolean hasAggregateFunction;
     private boolean hasWindowExpression;
+    private boolean hasUnnest;
 
     /** ExpressionAnalyzer */
     public ExpressionAnalyzer(Plan currentPlan, Scope scope,
@@ -172,10 +173,16 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         return hasWindowExpression;
     }
 
+    /** Check resolved calls before simplification, excluding values substituted for alias parameters. */
+    public boolean hasUnnest() {
+        return hasUnnest;
+    }
+
     // Lambdas and alias UDFs introduce a slot scope, but not a new query block.
     private void mergeFunctionFlags(ExpressionAnalyzer nested) {
         hasAggregateFunction |= nested.hasAggregateFunction;
         hasWindowExpression |= nested.hasWindowExpression;
+        hasUnnest |= nested.hasUnnest;
     }
 
     /** analyzeFunction */
@@ -569,6 +576,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             return buildResult.first;
         } else {
             hasAggregateFunction |= buildResult.first instanceof AggregateFunction;
+            hasUnnest |= buildResult.first instanceof Unnest;
             return TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
         }
     }
@@ -577,6 +585,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
         // COUNT(*) is already bound by the parser.
         hasAggregateFunction |= boundFunction instanceof AggregateFunction;
+        hasUnnest |= boundFunction instanceof Unnest;
         boundFunction = (BoundFunction) super.visitBoundFunction(boundFunction, context);
         return TypeCoercionUtils.processBoundFunction(boundFunction);
     }
