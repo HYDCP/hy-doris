@@ -332,7 +332,12 @@ class UnnestTest extends TestWithFeService {
     @Test
     void testRejectUnnestInAliasDefinition() throws Exception {
         for (String body : new String[] {"UnNeSt(array(n,n))", "abs(unnest(array(n)))",
-                "if(true or unnest(array(n)) = 1, 1, 0)", "cast(unnest(array(n)) as int)"}) {
+                "if(true or unnest(array(n)) = 1, 1, 0)", "cast(unnest(array(n)) as int)",
+                "array_map(x -> unnest(array(x, n)), array(n))",
+                "array_map((x, y) -> abs(UnNeSt(array(x, y))), array(n), array(n))",
+                "abs(unnest(array(n)) over ())",
+                "array_map(x -> abs(unnest(array(x)) over ()), array(n))",
+                "abs(sum(n) over (partition by unnest(array(n))))"}) {
             org.apache.doris.common.AnalysisException error = Assertions.assertThrows(
                     org.apache.doris.common.AnalysisException.class,
                     () -> createFunction("create alias function reject_expand(int) with parameter(n) as " + body));
@@ -395,6 +400,10 @@ class UnnestTest extends TestWithFeService {
             Assertions.assertThrows(org.apache.doris.common.AnalysisException.class, () ->
                     createFunction("create alias function call_scalar(int) with parameter(n) as unnest(n)"));
             createFunction("create alias function call_scalar(int) with parameter(n) as unnest_shadow.unnest(n)");
+            createFunction("create alias function map_scalar(int) with parameter(n)"
+                    + " as array_map(x -> unnest_shadow.unnest(x), array(n))");
+            parseAndAnalyzeStmt("create alias function window_scalar(int) with parameter(n)"
+                    + " as abs(unnest_shadow.unnest(n) over ())");
             replayAlias("old_scalar", "unnest(array(n,n))");
             Assertions.assertFalse(analyze("select call_scalar(-7)").containsType(LogicalGenerate.class));
             connectContext.getSessionVariable().preferUdfOverBuiltin = false;

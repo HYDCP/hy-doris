@@ -416,7 +416,9 @@ suite("test_unnest_array") {
     sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
     sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
     try {
-        ["UNNEST(ARRAY(n, n))", "ABS(UnNeSt(ARRAY(n)))", "IF(TRUE OR UNNEST(ARRAY(n)) = 1, 1, 0)"].each { body ->
+        ["UNNEST(ARRAY(n, n))", "ABS(UnNeSt(ARRAY(n)))", "IF(TRUE OR UNNEST(ARRAY(n)) = 1, 1, 0)",
+         "ARRAY_MAP(x -> UNNEST(ARRAY(x, n)), ARRAY(n))",
+         "ABS(UNNEST(ARRAY(n)) OVER ())"].each { body ->
             test {
                 sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ${body}"
                 exception "Unqualified UNNEST is not supported in alias function"

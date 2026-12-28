@@ -17,10 +17,12 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.AnalyticExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.FunctionName;
+import org.apache.doris.analysis.LambdaFunctionExpr;
 import org.apache.doris.analysis.SelectStmt;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SqlParser;
@@ -164,13 +166,7 @@ public class AliasFunction extends Function {
         }
         // An unqualified call can resolve to the builtin generator in a different session,
         // even if prefer_udf_over_builtin selects a scalar UDF when the alias is created.
-        if (originFunction.anyMatch(expr -> {
-            if (!(expr instanceof FunctionCallExpr)) {
-                return false;
-            }
-            FunctionName name = ((FunctionCallExpr) expr).getFnName();
-            return Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction());
-        })) {
+        if (containsUnqualifiedUnnest(originFunction)) {
             throw new AnalysisException("Unqualified UNNEST is not supported in alias function " + functionName()
                     + ". Qualify a scalar UDF with its database name or use UNNEST in the query");
         }
@@ -230,6 +226,26 @@ public class AliasFunction extends Function {
                         + typeDefParams.stream().map(String::toString).collect(Collectors.joining(", ")));
             }
         }
+    }
+
+    private static boolean containsUnqualifiedUnnest(Expr root) {
+        return root.anyMatch(expr -> {
+            // Before analysis, the parser stores the lambda body outside the ordinary children.
+            if (expr instanceof LambdaFunctionExpr) {
+                return ((LambdaFunctionExpr) expr).getSlotExprs().stream()
+                        .anyMatch(AliasFunction::containsUnqualifiedUnnest);
+            }
+            // AnalyticExpr already exposes the arguments and window clauses, but not the call itself.
+            if (expr instanceof AnalyticExpr) {
+                return isUnqualifiedUnnest(((AnalyticExpr) expr).getFnCall());
+            }
+            return expr instanceof FunctionCallExpr && isUnqualifiedUnnest((FunctionCallExpr) expr);
+        });
+    }
+
+    private static boolean isUnqualifiedUnnest(FunctionCallExpr call) {
+        FunctionName name = call.getFnName();
+        return Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction());
     }
 
     private boolean checkParams(Expr expr, String param) {
