@@ -397,6 +397,38 @@ suite("test_unnest_array") {
         sql "SET sql_mode = '${previousMode}'"
     }
 
+    // A qualified scalar alias and an unqualified aggregate can compare equal before binding.
+    sql "CREATE DATABASE IF NOT EXISTS test_unnest_shadow"
+    sql "CREATE ALIAS FUNCTION test_unnest_shadow.sum(INT) WITH PARAMETER(n) AS ABS(n)"
+    try {
+        def src = "FROM (SELECT 1 k UNION ALL SELECT 2) t"
+        def project = "SELECT UNNEST([7,7]) v ${src}"
+        def scalar = "test_unnest_shadow.sum(1)"
+        def bounds = "1 BETWEEN ${scalar} AND sum(1)"
+        ["${scalar}=1 AND sum(1)=1", "sum(1)=1 AND ${scalar}=1", bounds,
+         "1 BETWEEN sum(1) AND ${scalar}", "1 NOT BETWEEN ${scalar} AND sum(1)"].each { predicate ->
+            test {
+                sql "${project} HAVING ${predicate}"
+                exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+            }
+        }
+        test {
+            sql "SELECT UNNEST([7,7]), ${bounds} ${src}"
+            exception "UNNEST and aggregate functions"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([7,7]) v ${src} ORDER BY ${bounds}"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+        def scalarRows = sql """
+            SELECT CAST(UNNEST([7,7]) AS STRING) v ${src}
+            HAVING ${scalar}=1 AND (SELECT SUM(1))=1 ORDER BY v
+        """
+        assertEquals([["7"], ["7"], ["7"], ["7"]], scalarRows)
+    } finally {
+        sql "DROP FUNCTION test_unnest_shadow.sum(INT)"
+    }
+
     sql "DROP FUNCTION IF EXISTS unnest_hidden_sum(INT)"
     sql "CREATE ALIAS FUNCTION unnest_hidden_sum(INT) WITH PARAMETER(n) AS IF(TRUE OR SUM(n) = 1, 1, 0)"
     try {
@@ -422,6 +454,12 @@ suite("test_unnest_array") {
             test {
                 sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ${body}"
                 exception "Unqualified UNNEST is not supported in alias function"
+            }
+        }
+        ["(SELECT 42)", "(SELECT UNNEST(ARRAY(1,2)))"].each { subquery ->
+            test {
+                sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS IF(n=1, ${subquery}, 0)"
+                exception "Subqueries are not supported in alias function"
             }
         }
         sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ABS(n)"

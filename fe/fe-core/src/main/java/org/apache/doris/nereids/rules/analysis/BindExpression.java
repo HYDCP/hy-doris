@@ -715,6 +715,7 @@ public class BindExpression implements AnalysisRuleFactory {
         if (!hasUnnest) {
             return project.withProjects(projects);
         }
+        projectAnalyzer.checkFoldedBounds(rewriteContext);
         // Window extraction runs after binding. Adding Generate here would make a window
         // in the same SELECT list see expanded rows instead of the original input.
         if (projectAnalyzer.hasWindowExpression()) {
@@ -1222,9 +1223,14 @@ public class BindExpression implements AnalysisRuleFactory {
         };
         return expr -> {
             Expression bound = expressionAnalyzer.analyze(expr, rewriteContext);
-            if (rejectAggregate && expressionAnalyzer.hasAggregateFunction()) {
-                String clause = clausePlan instanceof LogicalHaving ? "HAVING" : "ORDER BY";
-                throw new AnalysisException("SELECT-list UNNEST does not support aggregate functions in " + clause);
+            if (rejectAggregate) {
+                expr.<List<Expression>>getMutableState(LogicalPlanBuilder.UNNEST_DROPPED_CONJUNCTS)
+                        .ifPresent(parts -> parts.forEach(part -> part.accept(expressionAnalyzer, rewriteContext)));
+                expressionAnalyzer.checkFoldedBounds(rewriteContext);
+                if (expressionAnalyzer.hasAggregateFunction()) {
+                    String clause = clausePlan instanceof LogicalHaving ? "HAVING" : "ORDER BY";
+                    throw new AnalysisException("SELECT-list UNNEST does not support aggregate functions in " + clause);
+                }
             }
             return bound;
         };

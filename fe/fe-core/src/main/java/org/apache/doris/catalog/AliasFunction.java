@@ -27,6 +27,7 @@ import org.apache.doris.analysis.SelectStmt;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SqlParser;
 import org.apache.doris.analysis.SqlScanner;
+import org.apache.doris.analysis.Subquery;
 import org.apache.doris.analysis.TypeDef;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.io.Text;
@@ -164,12 +165,7 @@ public class AliasFunction extends Function {
             throw new AnalysisException(
                     "Alias function [" + functionName() + "] args number is not equal to parameters number");
         }
-        // An unqualified call can resolve to the builtin generator in a different session,
-        // even if prefer_udf_over_builtin selects a scalar UDF when the alias is created.
-        if (containsUnqualifiedUnnest(originFunction)) {
-            throw new AnalysisException("Unqualified UNNEST is not supported in alias function " + functionName()
-                    + ". Qualify a scalar UDF with its database name or use UNNEST in the query");
-        }
+        validateAliasBody(originFunction);
         List<Expr> exprs;
         if (originFunction instanceof FunctionCallExpr) {
             exprs = ((FunctionCallExpr) originFunction).getFnParams().exprs();
@@ -228,24 +224,33 @@ public class AliasFunction extends Function {
         }
     }
 
-    private static boolean containsUnqualifiedUnnest(Expr root) {
-        return root.anyMatch(expr -> {
+    private void validateAliasBody(Expr root) throws AnalysisException {
+        root.foreach(expr -> {
+            // A subquery stores its statement outside children and cannot be replayed as an alias Expr.
+            if (expr instanceof Subquery) {
+                throw new AnalysisException("Subqueries are not supported in alias function " + functionName());
+            }
             // Before analysis, the parser stores the lambda body outside the ordinary children.
             if (expr instanceof LambdaFunctionExpr) {
-                return ((LambdaFunctionExpr) expr).getSlotExprs().stream()
-                        .anyMatch(AliasFunction::containsUnqualifiedUnnest);
+                for (Expr body : ((LambdaFunctionExpr) expr).getSlotExprs()) {
+                    validateAliasBody(body);
+                }
+            } else if (expr instanceof AnalyticExpr) {
+                // AnalyticExpr exposes the arguments and window clauses, but not the call itself.
+                checkUnnestName(((AnalyticExpr) expr).getFnCall());
+            } else if (expr instanceof FunctionCallExpr) {
+                checkUnnestName((FunctionCallExpr) expr);
             }
-            // AnalyticExpr already exposes the arguments and window clauses, but not the call itself.
-            if (expr instanceof AnalyticExpr) {
-                return isUnqualifiedUnnest(((AnalyticExpr) expr).getFnCall());
-            }
-            return expr instanceof FunctionCallExpr && isUnqualifiedUnnest((FunctionCallExpr) expr);
         });
     }
 
-    private static boolean isUnqualifiedUnnest(FunctionCallExpr call) {
+    private void checkUnnestName(FunctionCallExpr call) throws AnalysisException {
+        // A different session can resolve an unqualified call to the builtin generator.
         FunctionName name = call.getFnName();
-        return Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction());
+        if (Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction())) {
+            throw new AnalysisException("Unqualified UNNEST is not supported in alias function " + functionName()
+                    + ". Qualify a scalar UDF with its database name or use UNNEST in the query");
+        }
     }
 
     private boolean checkParams(Expr expr, String param) {

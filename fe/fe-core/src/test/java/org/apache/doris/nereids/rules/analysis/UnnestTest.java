@@ -330,6 +330,60 @@ class UnnestTest extends TestWithFeService {
     }
 
     @Test
+    void testRejectSubqueryInAliasDefinition() throws Exception {
+        String ddl = "create alias function reject_subquery(int) with parameter(n) as ";
+        for (String body : new String[] {"if(n = 1, (select unnest(array(1,2))), 0)",
+                "if(n = 1, (select 42), 0)", "array_map(x -> if(x=1, (select 42), 0), array(n))"}) {
+            org.apache.doris.common.AnalysisException error = Assertions.assertThrows(
+                    org.apache.doris.common.AnalysisException.class, () -> parseAndAnalyzeStmt(ddl + body));
+            Assertions.assertTrue(error.getMessage().contains("Subqueries are not supported in alias function"), body);
+        }
+        createFunction(ddl + "abs(n)");
+        analyze("select reject_subquery(-7)");
+    }
+
+    @Test
+    void testSelectUnnestWithShadowedAggregate() throws Exception {
+        boolean previous = connectContext.getSessionVariable().preferUdfOverBuiltin;
+        boolean cache = connectContext.getSessionVariable().isEnableSqlCache();
+        String db = connectContext.getDatabase();
+        createDatabase("unnest_agg_shadow");
+        try {
+            connectContext.setDatabase("unnest_agg_shadow");
+            connectContext.getSessionVariable().preferUdfOverBuiltin = false;
+            createFunction("create alias function sum(int) with parameter(n) as abs(n)");
+            createFunction("create alias function safe_abs(int) with parameter(n) as abs(n)");
+            String scalar = "unnest_agg_shadow.sum(1)";
+            String between = "1 between " + scalar + " and sum(1)";
+            String from = " from (select 1 k union all select 2) t";
+            String project = "select unnest([7,7]) v" + from;
+            for (boolean enabled : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setEnableSqlCache(enabled);
+                for (String sql : new String[] {project + " having " + scalar + "=1 and sum(1)=1",
+                        project + " having sum(1)=1 and " + scalar + "=1",
+                        project + " having " + between, project + " having 1 between sum(1) and " + scalar,
+                        project + " having 1 not between " + scalar + " and sum(1)",
+                        "select unnest([7,7]), " + between + from, project + " order by " + between,
+                        "select distinct unnest([7,7]) v" + from + " order by " + between,
+                        project + " having array_sum(array_map(x -> x between unnest_agg_shadow.sum(x)"
+                                + " and sum(x), [1])) > 0"}) {
+                    AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+                    Assertions.assertTrue(error.getMessage().contains("UNNEST"), sql + ": " + error.getMessage());
+                }
+            }
+            singleGenerate(analyze(project + " having 1 between safe_abs(1) and unnest_agg_shadow.safe_abs(1)"));
+            singleGenerate(analyze(project + " having " + scalar + "=1 and (select sum(1))=1"));
+            analyze("select 7" + from + " having " + between);
+            connectContext.getSessionVariable().preferUdfOverBuiltin = true;
+            singleGenerate(analyze(project + " having " + between));
+        } finally {
+            connectContext.getSessionVariable().setEnableSqlCache(cache);
+            connectContext.getSessionVariable().preferUdfOverBuiltin = previous;
+            connectContext.setDatabase(db);
+        }
+    }
+
+    @Test
     void testRejectUnnestInAliasDefinition() throws Exception {
         for (String body : new String[] {"UnNeSt(array(n,n))", "abs(unnest(array(n)))",
                 "if(true or unnest(array(n)) = 1, 1, 0)", "cast(unnest(array(n)) as int)",

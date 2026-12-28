@@ -526,6 +526,8 @@ import java.util.stream.Collectors;
 @SuppressWarnings({"OptionalUsedAsFieldOrParameterType", "OptionalGetWithoutIsPresent"})
 public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     public static final String UNNEST_DUMMY_INPUT = "unnest_dummy_input";
+    public static final String UNNEST_DROPPED_CONJUNCTS = "unnest_dropped_conjuncts";
+    public static final String UNNEST_FOLDED_BOUND = "unnest_folded_bound";
 
     // Sort the parameters with token position to keep the order with original placeholders
     // in prepared statement.Otherwise, the order maybe broken
@@ -1504,6 +1506,28 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private boolean hasUnnestProjection(LogicalProject<?> project) {
         return ExpressionUtils.anyMatch(project.getProjects(), this::containsUnnest);
+    }
+
+    private Set<Expression> havingConjuncts(LogicalProject<?> project, Expression condition) {
+        if (!(condition instanceof And) || !hasUnnestProjection(project) || !needsUnnestBindingCheck(condition)) {
+            return ExpressionUtils.extractConjunctionToSet(condition);
+        }
+        // UnboundFunction equality ignores the database. Keep the normal conjuncts, but remember
+        // discarded calls (e.g. db.sum(1)=1 AND sum(1)=1) until we know whether UNNEST is a generator.
+        Map<Expression, Expression> conjuncts = Maps.newLinkedHashMap();
+        for (Expression part : ExpressionUtils.extractConjunction(condition)) {
+            Expression retained = conjuncts.putIfAbsent(part, part);
+            if (retained != null && (needsUnnestBindingCheck(retained) || needsUnnestBindingCheck(part))) {
+                retained.<List<Expression>>getOrInitMutableState(UNNEST_DROPPED_CONJUNCTS, ArrayList::new).add(part);
+            }
+        }
+        return conjuncts.keySet();
+    }
+
+    private boolean needsUnnestBindingCheck(Expression expression) {
+        return expression.anyMatch(node -> (node instanceof UnboundFunction
+                && ((UnboundFunction) node).getDbName() != null)
+                || (node instanceof EqualTo && node.getMutableState(UNNEST_FOLDED_BOUND).isPresent()));
     }
 
     private boolean containsUnnest(Expression expression) {
@@ -3088,7 +3112,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             if (!(aggregate instanceof Aggregate) && havingClause.isPresent()) {
                 // create a project node for pattern match of ProjectToGlobalAggregate rule
                 // then ProjectToGlobalAggregate rule can insert agg node as LogicalHaving node's child
-                LogicalPlan project;
+                LogicalProject<?> project;
                 if (selectColumnCtx.EXCEPT() != null) {
                     List<NamedExpression> expressions = getNamedExpressions(selectColumnCtx.namedExpressionSeq());
                     if (!expressions.stream().allMatch(UnboundSlot.class::isInstance)) {
@@ -3100,8 +3124,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     List<NamedExpression> projects = getNamedExpressions(selectColumnCtx.namedExpressionSeq());
                     project = new LogicalProject<>(projects, ImmutableList.of(), isDistinct, aggregate);
                 }
-                selectPlan = new LogicalHaving<>(ExpressionUtils.extractConjunctionToSet(
-                        getExpression((havingClause.get().booleanExpression()))), project);
+                Expression condition = getExpression(havingClause.get().booleanExpression());
+                selectPlan = new LogicalHaving<>(havingConjuncts(project, condition), project);
             } else {
                 LogicalPlan having = withHaving(aggregate, havingClause);
                 selectPlan = withProjection(having, selectColumnCtx, aggClause, isDistinct);
@@ -3489,6 +3513,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
                         }
                         outExpression = new EqualTo(valueExpression, lower);
+                        // Preserve the single comparison and single evaluation of the left operand.
+                        // The upper bound is only for SELECT-list UNNEST validation, never execution.
+                        if (needsUnnestBindingCheck(lower) || needsUnnestBindingCheck(upper)) {
+                            outExpression.setMutableState(UNNEST_FOLDED_BOUND, upper);
+                        }
                     } else {
                         outExpression = new And(
                                 new GreaterThanEqual(valueExpression, getExpression(ctx.lower)),

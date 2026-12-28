@@ -36,6 +36,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.analyzer.UnboundVariable.VariableType;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
@@ -153,6 +154,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     private boolean hasAggregateFunction;
     private boolean hasWindowExpression;
     private boolean hasUnnest;
+    private List<Pair<ExpressionAnalyzer, Expression>> foldedBounds;
 
     /** ExpressionAnalyzer */
     public ExpressionAnalyzer(Plan currentPlan, Scope scope,
@@ -163,6 +165,25 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         this.bindSlotInOuterScope = bindSlotInOuterScope;
         this.wantToParseSqlFromSqlCache = cascadesContext != null
                 && CacheAnalyzer.canUseSqlCache(cascadesContext.getConnectContext().getSessionVariable());
+    }
+
+    // Only called after binding a real SELECT-list UNNEST. Check each discarded bound in
+    // its original scope (including lambda parameters), without adding it to the query plan.
+    void checkFoldedBounds(ExpressionRewriteContext context) {
+        while (foldedBounds != null && !foldedBounds.isEmpty()) {
+            Pair<ExpressionAnalyzer, Expression> bound = foldedBounds.remove(foldedBounds.size() - 1);
+            bound.second.accept(bound.first, context);
+            if (bound.first != this) {
+                mergeFunctionFlags(bound.first);
+            }
+        }
+    }
+
+    private List<Pair<ExpressionAnalyzer, Expression>> foldedBounds() {
+        if (foldedBounds == null) {
+            foldedBounds = new ArrayList<>();
+        }
+        return foldedBounds;
     }
 
     boolean hasAggregateFunction() {
@@ -183,6 +204,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         hasAggregateFunction |= nested.hasAggregateFunction;
         hasWindowExpression |= nested.hasWindowExpression;
         hasUnnest |= nested.hasUnnest;
+        if (nested.foldedBounds != null) {
+            foldedBounds().addAll(nested.foldedBounds);
+            nested.foldedBounds = null;
+        }
     }
 
     /** analyzeFunction */
@@ -768,6 +793,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitComparisonPredicate(ComparisonPredicate cp, ExpressionRewriteContext context) {
+        if (cp instanceof EqualTo) {
+            cp.<Expression>getMutableState(LogicalPlanBuilder.UNNEST_FOLDED_BOUND)
+                    .ifPresent(upper -> foldedBounds().add(Pair.of(this, upper)));
+        }
         Expression left = cp.left().accept(this, context);
         Expression right = cp.right().accept(this, context);
         // Used to replace expression in ShortCircuit plan
