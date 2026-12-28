@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.expressions.visitor;
 
 import org.apache.doris.nereids.analyzer.UnboundAlias;
-import org.apache.doris.nereids.analyzer.UnboundBetween;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
@@ -513,10 +512,6 @@ public abstract class ExpressionVisitor<R, C>
     /* ********************************************************************************************
      * Unbound expressions
      * ********************************************************************************************/
-
-    public R visitUnboundBetween(UnboundBetween between, C context) {
-        return visit(between, context);
-    }
 
     public R visitUnboundFunction(UnboundFunction unboundFunction, C context) {
         return visit(unboundFunction, context);

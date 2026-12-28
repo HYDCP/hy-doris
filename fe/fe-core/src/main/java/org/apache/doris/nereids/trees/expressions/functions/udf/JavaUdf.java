@@ -39,7 +39,6 @@ import com.google.common.collect.ImmutableList;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -80,19 +79,6 @@ public class JavaUdf extends ScalarFunction implements ExplicitlyCastableSignatu
         this.checkSum = checkSum;
         this.isStaticLoad = isStaticLoad;
         this.expirationTime = expirationTime;
-    }
-
-    // BETWEEN simplification and common subexpression elimination must distinguish same-named
-    // functions in different databases even after the calls have been bound.
-    @Override
-    protected boolean extraEquals(Expression that) {
-        JavaUdf other = (JavaUdf) that;
-        return super.extraEquals(that) && functionId == other.functionId && Objects.equals(dbName, other.dbName);
-    }
-
-    @Override
-    public int computeHashCode() {
-        return Objects.hash(super.computeHashCode(), functionId, dbName);
     }
 
     @Override

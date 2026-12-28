@@ -233,7 +233,6 @@ import org.apache.doris.nereids.DorisParser.WithRemoteStorageSystemContext;
 import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
-import org.apache.doris.nereids.analyzer.UnboundBetween;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundInlineTable;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -1505,52 +1504,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     private boolean hasUnnestProjection(LogicalProject<?> project) {
         return ExpressionUtils.anyMatch(project.getProjects(), this::containsUnnest);
-    }
-
-    // Only choose whether to defer BETWEEN here. Bind the original bounds with their database
-    // qualifiers before deciding whether it is safe to use equality.
-    private boolean mayResolveToSameBound(Expression lower, Expression upper) {
-        if (!lower.containsType(UnboundFunction.class) || !upper.containsType(UnboundFunction.class)) {
-            return false;
-        }
-        boolean nested = lower.containsType(UnboundBetween.class) || upper.containsType(UnboundBetween.class);
-        return normalizeBetweenBound(lower, nested).equals(normalizeBetweenBound(upper, nested));
-    }
-
-    private Expression normalizeBetweenBound(Expression bound, boolean nested) {
-        return bound.rewriteUp(expr -> {
-            if (expr instanceof UnboundFunction) {
-                UnboundFunction function = (UnboundFunction) expr;
-                return new UnboundFunction(function.getName().toLowerCase(Locale.ROOT),
-                        function.isDistinct(), function.children());
-            }
-            // Equal bounds may already have become equality in the other subtree.
-            if (expr instanceof UnboundBetween && expr.child(1).equals(expr.child(2))) {
-                return new EqualTo(expr.child(0), expr.child(1));
-            }
-            return nested && expr instanceof And ? normalizeBetweenConjunction((And) expr) : expr;
-        });
-    }
-
-    // The range form can also be written as x >= a AND x <= a. AND flattens its children,
-    // so the two comparisons can be adjacent terms in a longer conjunction.
-    private Expression normalizeBetweenConjunction(And and) {
-        List<Expression> terms = new ArrayList<>(and.arity());
-        for (int i = 0; i < and.arity(); i++) {
-            Expression term = and.child(i);
-            if (term instanceof GreaterThanEqual && i + 1 < and.arity()
-                    && and.child(i + 1) instanceof LessThanEqual
-                    && term.children().equals(and.child(i + 1).children())) {
-                terms.add(new EqualTo(term.child(0), term.child(1)));
-                i++;
-            } else {
-                terms.add(term);
-            }
-        }
-        if (terms.size() == and.arity()) {
-            return and;
-        }
-        return terms.size() == 1 ? terms.get(0) : new And(terms);
     }
 
     private boolean containsUnnest(Expression expression) {
@@ -3531,18 +3484,16 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     Expression lower = getExpression(ctx.lower);
                     Expression upper = getExpression(ctx.upper);
                     if (lower.equals(upper)) {
-                        // Do not merge two UNNEST calls into one before binding.
-                        if (containsUnnest(lower)) {
+                        // UnboundFunction equality ignores the database. Do not discard a call before binding.
+                        if (containsUnnest(lower) || containsUnnest(upper)) {
                             throw new ParseException("UNNEST is not supported in both BETWEEN bounds", ctx);
                         }
                         outExpression = new EqualTo(valueExpression, lower);
-                    } else if (mayResolveToSameBound(lower, upper)) {
-                        // f(x), F(x) and db.f(x) may resolve to the same call. Splitting the predicate here
-                        // would duplicate RAND() or UNNEST on the left before we can tell.
-                        outExpression = new UnboundBetween(valueExpression, lower, upper);
                     } else {
-                        outExpression = new And(new GreaterThanEqual(valueExpression, lower),
-                                new LessThanEqual(valueExpression, upper));
+                        outExpression = new And(
+                                new GreaterThanEqual(valueExpression, getExpression(ctx.lower)),
+                                new LessThanEqual(valueExpression, getExpression(ctx.upper))
+                        );
                     }
                     break;
                 case DorisParser.LIKE:

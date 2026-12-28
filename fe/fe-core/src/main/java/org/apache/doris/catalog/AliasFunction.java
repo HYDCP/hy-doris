@@ -162,6 +162,18 @@ public class AliasFunction extends Function {
             throw new AnalysisException(
                     "Alias function [" + functionName() + "] args number is not equal to parameters number");
         }
+        // An unqualified call can resolve to the builtin generator in a different session,
+        // even if prefer_udf_over_builtin selects a scalar UDF when the alias is created.
+        if (originFunction.anyMatch(expr -> {
+            if (!(expr instanceof FunctionCallExpr)) {
+                return false;
+            }
+            FunctionName name = ((FunctionCallExpr) expr).getFnName();
+            return Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction());
+        })) {
+            throw new AnalysisException("Unqualified UNNEST is not supported in alias function " + functionName()
+                    + ". Qualify a scalar UDF with its database name or use UNNEST in the query");
+        }
         List<Expr> exprs;
         if (originFunction instanceof FunctionCallExpr) {
             exprs = ((FunctionCallExpr) originFunction).getFnParams().exprs();

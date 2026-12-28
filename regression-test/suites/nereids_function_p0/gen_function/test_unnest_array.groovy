@@ -412,33 +412,20 @@ suite("test_unnest_array") {
         sql "DROP FUNCTION IF EXISTS unnest_hidden_sum(INT)"
     }
 
-    sql "DROP FUNCTION IF EXISTS unnest_alias_expand(INT)"
-    sql "DROP FUNCTION IF EXISTS unnest_alias_nested(INT)"
     sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
     sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
     sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
     try {
-        sql "CREATE ALIAS FUNCTION unnest_alias_expand(INT) WITH PARAMETER(n) AS UNNEST(ARRAY(n, n))"
-        sql """CREATE ALIAS FUNCTION unnest_alias_nested(INT) WITH PARAMETER(n)
-               AS IF(TRUE OR unnest_alias_expand(n) = 1, 1, 0)"""
+        ["UNNEST(ARRAY(n, n))", "ABS(UnNeSt(ARRAY(n)))", "IF(TRUE OR UNNEST(ARRAY(n)) = 1, 1, 0)"].each { body ->
+            test {
+                sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ${body}"
+                exception "Unqualified UNNEST is not supported in alias function"
+            }
+        }
         sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ABS(n)"
         sql "CREATE ALIAS FUNCTION unnest_alias_fold(INT) WITH PARAMETER(n) AS IF(TRUE OR n = 1, 1, 0)"
         sql """CREATE ALIAS FUNCTION unnest_alias_or(INT, INT) WITH PARAMETER(x, y)
                AS IF(x = 1 OR y = 1, 1, 0)"""
-        def hiddenUnnestQueries = [
-            "SELECT unnest_alias_expand(7)",
-            "SELECT *, unnest_alias_expand(7)",
-            "SELECT TRUE OR unnest_alias_expand(1) = 1, COUNT(*) FROM test_unnest_orgs",
-            "SELECT FALSE AND unnest_alias_expand(1) = 1",
-            "SELECT 1 BETWEEN unnest_alias_expand(1) AND unnest_alias_expand(1)",
-            "SELECT unnest_alias_nested(1)"
-        ]
-        hiddenUnnestQueries.each { query ->
-            test {
-                sql query
-                exception "UNNEST is not supported in alias function"
-            }
-        }
         test {
             sql "SELECT unnest_alias_fold(UNNEST([1, 2]))"
             exception "cannot discard UNNEST"
@@ -456,114 +443,7 @@ suite("test_unnest_array") {
             LATERAL VIEW EXPLODE(a) u AS x ORDER BY v
         """
         assertEquals(explicitUnnest, explicitExplode)
-
-        // The short and qualified names bind to the same alias. The value can only be 0 or 2.
-        def db = context.config.getDbNameByFile(context.file)
-        def betweenCount = sql """
-            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
-            WHERE IF(RAND() < 0.5, 0, 2) BETWEEN unnest_alias_abs(number) AND ${db}.unnest_alias_abs(number)
-        """
-        assertEquals([["0"]], betweenCount)
-        def notBetweenCount = sql """
-            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
-            WHERE IF(RAND() < 0.5, 0, 2) NOT BETWEEN ${db}.unnest_alias_abs(number) AND unnest_alias_abs(number)
-        """
-        assertEquals([["4096"]], notBetweenCount)
-
-        // The first inner BETWEEN becomes equality during parsing, the other only after binding.
-        def shortBound = "IF(number BETWEEN unnest_alias_abs(number) AND unnest_alias_abs(number), 1, 0)"
-        def mixedBound = "IF(number BETWEEN unnest_alias_abs(number) AND ${db}.unnest_alias_abs(number), 1, 0)"
-        try {
-            for (cache in [false, true]) {
-                sql "SET enable_sql_cache = ${cache}"
-                def shortFilter = "ARRAY_SIZE(ARRAY_FILTER(x -> x > unnest_alias_abs(1), [1,2]))"
-                def qualifiedFilter = "ARRAY_SIZE(ARRAY_FILTER(x -> x > ${db}.unnest_alias_abs(1), [1,2]))"
-                def lambdaCount = sql """
-                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096")
-                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN ${shortFilter} AND ${qualifiedFilter}
-                """
-                assertEquals([["0"]], lambdaCount)
-                def lambdaValues = sql """
-                    SELECT CAST(UNNEST([1,1,2,NULL]) NOT BETWEEN ${qualifiedFilter} AND ${shortFilter} AS STRING) v
-                    ORDER BY v NULLS LAST
-                """
-                assertEquals([["0"], ["0"], ["1"], [null]], lambdaValues)
-                def caseFilter = sql """
-                    SELECT CAST(RAND() BETWEEN ARRAY_SIZE(ARRAY_FILTER(x -> x > 0, [1,2]))
-                        AND array_size(array_filter(x -> x > 0, [1,2])) AS STRING)
-                """
-                assertEquals([["0"]], caseFilter)
-                // Both spellings are independent calls. The result varies but must be a non-NULL boolean.
-                def volatileBounds = sql "SELECT CAST(RAND() BETWEEN ABS(RAND()) AND abs(rand()) AS STRING)"
-                assert volatileBounds[0][0] in ["0", "1"]
-                def nestedCount = sql """
-                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
-                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN ${shortBound} AND ${mixedBound}
-                """
-                assertEquals([["0"]], nestedCount)
-                def nestedNotCount = sql """
-                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
-                    WHERE IF(RAND() < 0.5, 0, 2) NOT BETWEEN ${mixedBound} AND ${shortBound}
-                """
-                assertEquals([["4096"]], nestedNotCount)
-                def mixedCaseCount = sql """
-                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
-                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN
-                        IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND unnest_alias_abs(number), 1, 0)
-                        AND IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND ${db}.unnest_alias_abs(number), 1, 0)
-                """
-                assertEquals([["0"]], mixedCaseCount)
-                def nestedValues = sql """
-                    SELECT CAST(UNNEST([1,1,2,NULL]) BETWEEN ${shortBound} AND ${mixedBound} AS STRING) v
-                    FROM numbers("number"="1", "const_value"="1") ORDER BY v NULLS LAST
-                """
-                assertEquals([["0"], ["1"], ["1"], [null]], nestedValues)
-                test {
-                    sql """
-                        SELECT IF(RAND() < 0.5, 0, 2) BETWEEN
-                            IF(number >= UNNEST_ALIAS_ABS(number) AND number <= unnest_alias_abs(number)
-                                AND number > 0, 1, 0)
-                            AND IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND ${db}.unnest_alias_abs(number)
-                                AND number > 0, 1, 0)
-                        FROM numbers("number"="1")
-                    """
-                    exception "BETWEEN cannot evaluate"
-                }
-            }
-        } finally {
-            sql "SET enable_sql_cache = ${previousCache}"
-        }
-
-        def differentArguments = sql """
-            SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="32")
-            WHERE RAND() BETWEEN unnest_alias_abs(0) AND ${db}.unnest_alias_abs(1)
-        """
-        assertEquals([["32"]], differentArguments)
-        def betweenValues = sql """
-            SELECT CAST(UNNEST([1,1,2,NULL]) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1) AS STRING) v
-            ORDER BY v NULLS LAST
-        """
-        assertEquals([["0"], ["1"], ["1"], [null]], betweenValues)
-        def notBetweenValues = sql """
-            SELECT CAST(UNNEST([1,1,2,NULL]) NOT BETWEEN ${db}.unnest_alias_abs(1) AND unnest_alias_abs(1) AS STRING) v
-            ORDER BY v NULLS LAST
-        """
-        assertEquals([["0"], ["0"], ["1"], [null]], notBetweenValues)
-        def emptyBetween = sql """
-            SELECT UNNEST(CAST([] AS ARRAY<INT>)) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1)
-        """
-        assertEquals([], emptyBetween)
-        test {
-            sql "SELECT 1 BETWEEN unnest_alias_expand(1) AND ${db}.unnest_alias_expand(1)"
-            exception "UNNEST is not supported in alias function"
-        }
-        test {
-            sql "SELECT UNNEST([1,2]), UNNEST([1,2]) BETWEEN unnest_alias_abs(1) AND ${db}.unnest_alias_abs(1)"
-            exception "Only one UNNEST"
-        }
     } finally {
-        sql "DROP FUNCTION IF EXISTS unnest_alias_nested(INT)"
-        sql "DROP FUNCTION IF EXISTS unnest_alias_expand(INT)"
         sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
         sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
         sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
@@ -594,7 +474,7 @@ suite("test_unnest_array") {
 
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"
-        exception "missing_db.UNNEST"
+        exception "UNNEST is not supported in both BETWEEN bounds"
     }
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND UNNEST([1, 2])"

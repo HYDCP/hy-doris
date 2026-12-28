@@ -30,7 +30,6 @@ import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
-import org.apache.doris.nereids.analyzer.UnboundBetween;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.analyzer.UnboundStar;
@@ -54,11 +53,9 @@ import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
-import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
@@ -74,7 +71,6 @@ import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
@@ -118,10 +114,8 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -731,7 +725,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
         // expression is not subquery
         if (expr instanceof Not) {
-            Expression child = expr.child(0);
+            Expression child = not.child().accept(this, context);
             Expression newChild = TypeCoercionUtils.castIfNotSameType(child, BooleanType.INSTANCE);
             if (child != newChild) {
                 return expr.withChildren(newChild);
@@ -770,59 +764,6 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(id, (SlotReference) right);
             }
         }
-    }
-
-    @Override
-    public Expression visitUnboundBetween(UnboundBetween between, ExpressionRewriteContext context) {
-        Expression value = between.child(0).accept(this, context);
-        Expression lower = between.child(1).accept(this, context);
-        Expression upper = between.child(2).accept(this, context);
-        boolean unique = lower.containsUniqueFunction() || upper.containsUniqueFunction();
-        boolean hasJavaUdf = lower.containsType(JavaUdf.class) || upper.containsType(JavaUdf.class);
-        // An unqualified case-only difference used to produce a range. Preserve both calls for
-        // volatile or opaque bounds, even if their bound expressions happen to compare equal.
-        boolean ordinaryRange = (unique || hasJavaUdf)
-                && !hasQualifiedFunction(between.child(1)) && !hasQualifiedFunction(between.child(2));
-        if (!ordinaryRange && !unique && !lower.containsType(TableGeneratingFunction.class, JavaUdaf.class)
-                && sameBetweenBounds(lower, upper)) {
-            return TypeCoercionUtils.processComparisonPredicate(new EqualTo(value, lower));
-        }
-        if (value.containsType(Unnest.class) || (value.containsUniqueFunction() && !ordinaryRange)) {
-            throw new AnalysisException("BETWEEN cannot evaluate a non-repeatable function or UNNEST twice"
-                    + " with different bounds. Compute the value in a subquery first");
-        }
-        return new And(TypeCoercionUtils.processComparisonPredicate(new GreaterThanEqual(value, lower)),
-                TypeCoercionUtils.processComparisonPredicate(new LessThanEqual(value, upper)));
-    }
-
-    private boolean hasQualifiedFunction(Expression bound) {
-        return bound.anyMatch(node -> node instanceof UnboundFunction && ((UnboundFunction) node).getDbName() != null);
-    }
-
-    private boolean sameBetweenBounds(Expression lower, Expression upper) {
-        if (!lower.containsType(Lambda.class)) {
-            return lower.equals(upper);
-        }
-        // Each lambda binding creates fresh IDs. Pair only its local parameters in tree order;
-        // captured slots retain their original IDs. Never rewrite the executable expressions.
-        List<ArrayItemReference> left = lower.collectToList(ArrayItemReference.class::isInstance);
-        List<ArrayItemReference> right = upper.collectToList(ArrayItemReference.class::isInstance);
-        if (left.size() != right.size()) {
-            return false;
-        }
-        Map<Expression, Expression> locals = new HashMap<>();
-        for (int i = 0; i < left.size(); i++) {
-            locals.put(right.get(i), left.get(i));
-            locals.put(right.get(i).toSlot(), left.get(i).toSlot());
-        }
-        // ArrayItemReference.equals checks only the ID. Compare the actual input arrays as well.
-        for (int i = 0; i < left.size(); i++) {
-            if (!left.get(i).getArrayExpression().equals(
-                    ExpressionUtils.replace(right.get(i).getArrayExpression(), locals))) {
-                return false;
-            }
-        }
-        return lower.equals(ExpressionUtils.replace(upper, locals));
     }
 
     @Override
