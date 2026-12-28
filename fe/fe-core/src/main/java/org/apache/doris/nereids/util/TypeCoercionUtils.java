@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
@@ -1714,6 +1715,15 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
+    private static StringLiteral jsonNullArgument(Expression argument) {
+        // UNNEST([]) and UNNEST([NULL, NULL]) both have NULL type but produce different row counts.
+        if (argument.containsType(Unnest.class)) {
+            throw new AnalysisException("Cannot replace UNNEST with a JSON null. Cast the array to an explicit type"
+                    + " or use FROM UNNEST");
+        }
+        return new StringLiteral("NULL");
+    }
+
     /**
      * add json type info as the last argument of the function.
      *
@@ -1737,7 +1747,7 @@ public class TypeCoercionUtils {
                         throw new AnalysisException(function.getName() + " key can't be NULL: " + function.toSql());
                     }
                     // Not to return NULL directly, so save string, but flag is '0'
-                    newArguments.add(new StringLiteral("NULL"));
+                    newArguments.add(jsonNullArgument(argument));
                 } else {
                     newArguments.add(argument);
                 }
@@ -1772,7 +1782,7 @@ public class TypeCoercionUtils {
             jsonTypeStr.append(jsonType);
 
             if (i > 0 && (i & 1) == 0 && type.isNull()) {
-                newArguments.add(new StringLiteral("NULL"));
+                newArguments.add(jsonNullArgument(argument));
             } else {
                 newArguments.add(argument);
             }

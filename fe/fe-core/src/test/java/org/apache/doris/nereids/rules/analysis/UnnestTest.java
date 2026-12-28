@@ -21,6 +21,7 @@ import org.apache.doris.analysis.FunctionName;
 import org.apache.doris.catalog.AliasFunction;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SplitByString;
@@ -327,6 +328,86 @@ class UnnestTest extends TestWithFeService {
             Assertions.assertTrue(error.getMessage().contains("UNNEST"), sql);
         }
         singleGenerate(analyze("select unnest([1,2]), scalar_abs(id) from orgs"));
+    }
+
+    @Test
+    void testJsonNullConversionCannotDropUnnest() {
+        for (String sql : new String[] {
+                "select json_array(unnest([]))",
+                "select json_object('v', unnest([null,null])), count(*) from orgs",
+                "select json_array(unnest(null)) v from orgs having count(*) = 2",
+                "select json_set('{}', '$.v', unnest([])) v from orgs order by true or count(*) = 2",
+                "select json_insert('{}', '$.v', unnest([null]))",
+                "select json_replace('{}', '$.v', unnest([null]))",
+                "select unnest([1,2]), json_array(unnest([]))"}) {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("Cannot replace UNNEST with a JSON null"), sql);
+        }
+        analyze("select json_array(null), json_object('v', null), json_set('{}', '$.v', null)");
+        singleGenerate(analyze("select json_array(unnest(cast([] as array<int>)))"));
+        singleGenerate(analyze("select json_array(v) from unnest([null,null]) u(v)"));
+    }
+
+    @Test
+    void testFoldedBoundAliasScope() throws Exception {
+        boolean preferUdf = connectContext.getSessionVariable().preferUdfOverBuiltin;
+        String previousDb = connectContext.getDatabase();
+        createDatabase("unnest_bounds");
+        try {
+            connectContext.setDatabase("unnest_bounds");
+            connectContext.getSessionVariable().preferUdfOverBuiltin = false;
+            // Exercise delayed and immediate recursion using only in-memory definitions.
+            replayAlias("abs", "if(n between abs(n) and unnest_bounds.abs(n), 1, 0)");
+            replayAlias("ceil", "if(n between floor(n) and unnest_bounds.floor(n), 1, 0)");
+            replayAlias("floor", "if(n between ceil(n) and unnest_bounds.ceil(n), 1, 0)");
+            replayAlias("round", "unnest_bounds.round(n)");
+            for (String sql : new String[] {
+                    "select unnest([7,7]), 1 between round(1) and unnest_bounds.round(1)",
+                    "select unnest([7,7]) v having round(1)=1 and unnest_bounds.round(1)=1",
+                    "select unnest([7,7]), unnest_bounds.abs(1)",
+                    "select unnest([7,7]) v having unnest_bounds.abs(1) = 1",
+                    "select unnest([7,7]) v order by unnest_bounds.ceil(1)"}) {
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(sql), sql);
+                Assertions.assertTrue(error.getMessage().contains("Recursive alias function"), sql);
+            }
+            // Reusing one parsed definition in separate branches is not recursion.
+            replayAlias("safe_abs", "abs(n)");
+            replayAlias("bounded", "if(n between safe_abs(n) and unnest_bounds.safe_abs(n), 1, 0)");
+            singleGenerate(analyze("select unnest([7,7]), bounded(1), bounded(2), safe_abs(safe_abs(1))"));
+            singleGenerate(analyze("select x, bounded(1) from unnest([7,7]) t(x)"));
+        } finally {
+            connectContext.setDatabase(previousDb);
+            connectContext.getSessionVariable().preferUdfOverBuiltin = preferUdf;
+        }
+    }
+
+    @Test
+    void testFoldedBoundAliasWidth() throws Exception {
+        String previousDb = connectContext.getDatabase();
+        int previousLimit = Config.expr_children_limit;
+        createDatabase("unnest_width");
+        try {
+            connectContext.setDatabase("unnest_width");
+            // The retained expression grows linearly. NOT visits its child twice before validation.
+            Config.expr_children_limit = 48;
+            for (String prefix : new String[] {"f", "g"}) {
+                String operator = prefix.equals("f") ? " between " : " not between ";
+                replayAlias(prefix + "0", "abs(n)");
+                for (int i = 1; i <= 6; i++) {
+                    String call = prefix + (i - 1) + "(n)";
+                    replayAlias(prefix + i, "if(n" + operator + call + " and unnest_width." + call + ", 1, 0)");
+                }
+                analyze("select " + prefix + "6(1)");
+                singleGenerate(analyze("select x, " + prefix + "6(1) from unnest([7,7]) t(x)"));
+                singleGenerate(analyze("select unnest([7,7]), " + prefix + "2(1)"));
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> analyze("select unnest([7,7]), " + prefix + "6(1)"));
+                Assertions.assertTrue(error.getMessage().contains("Folded BETWEEN bounds"), error.getMessage());
+            }
+        } finally {
+            Config.expr_children_limit = previousLimit;
+            connectContext.setDatabase(previousDb);
+        }
     }
 
     @Test

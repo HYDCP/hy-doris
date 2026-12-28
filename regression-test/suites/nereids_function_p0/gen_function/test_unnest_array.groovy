@@ -397,6 +397,25 @@ suite("test_unnest_array") {
         sql "SET sql_mode = '${previousMode}'"
     }
 
+    // A NULL-typed argument can still be a generator. JSON null encoding must not erase it.
+    ["SELECT JSON_ARRAY(UNNEST([]))",
+     "SELECT JSON_OBJECT('v', UNNEST([NULL,NULL])), COUNT(*) FROM test_unnest_orgs",
+     "SELECT JSON_ARRAY(UNNEST(NULL)) v FROM test_unnest_orgs HAVING COUNT(*)=2",
+     "SELECT JSON_SET('{}', '\$.v', UNNEST([])) v ORDER BY TRUE OR COUNT(*)=2",
+     "SELECT JSON_INSERT('{}', '\$.v', UNNEST([NULL]))",
+     "SELECT JSON_REPLACE('{}', '\$.v', UNNEST([NULL]))",
+     "SELECT UNNEST([7,7]), JSON_ARRAY(UNNEST([]))"].each { query ->
+        test {
+            sql query
+            exception "Cannot replace UNNEST with a JSON null"
+        }
+    }
+    assertEquals([], sql("SELECT JSON_ARRAY(UNNEST(CAST([] AS ARRAY<INT>)))"))
+    assertEquals([["[null]"], ["[null]"]], sql("""
+        SELECT CAST(JSON_ARRAY(v) AS STRING) AS j FROM UNNEST([NULL,NULL]) u(v) ORDER BY j
+    """))
+    assertEquals([["[null]"]], sql("SELECT CAST(JSON_ARRAY(NULL) AS STRING)"))
+
     // A qualified scalar alias and an unqualified aggregate can compare equal before binding.
     sql "CREATE DATABASE IF NOT EXISTS test_unnest_shadow"
     sql "CREATE ALIAS FUNCTION test_unnest_shadow.sum(INT) WITH PARAMETER(n) AS ABS(n)"
@@ -463,6 +482,18 @@ suite("test_unnest_array") {
             }
         }
         sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ABS(n)"
+        // Both calls use the same parsed alias definition, but neither is recursive.
+        def db = sql("SELECT DATABASE()")[0][0]
+        sql """CREATE ALIAS FUNCTION unnest_alias_bound(INT) WITH PARAMETER(n)
+               AS IF(n BETWEEN unnest_alias_abs(n) AND ${db}.unnest_alias_abs(n), 1, 0)"""
+        try {
+            assertEquals([["1", "1", "0"], ["2", "1", "0"]], sql("""
+                SELECT CAST(UNNEST([1,2]) AS STRING) v, CAST(unnest_alias_bound(1) AS STRING),
+                       CAST(unnest_alias_bound(-2) AS STRING) ORDER BY v
+            """))
+        } finally {
+            sql "DROP FUNCTION unnest_alias_bound(INT)"
+        }
         sql "CREATE ALIAS FUNCTION unnest_alias_fold(INT) WITH PARAMETER(n) AS IF(TRUE OR n = 1, 1, 0)"
         sql """CREATE ALIAS FUNCTION unnest_alias_or(INT, INT) WITH PARAMETER(x, y)
                AS IF(x = 1 OR y = 1, 1, 0)"""
