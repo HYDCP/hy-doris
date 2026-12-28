@@ -24,6 +24,7 @@ import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SplitByString;
+import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -426,6 +427,64 @@ class UnnestTest extends TestWithFeService {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> analyze("select unnest([1,2]), unnest([1,2]) between abs221(1) and unnest_db.abs221(1)"));
         Assertions.assertTrue(error.getMessage().contains("Only one UNNEST"));
+    }
+
+    @Test
+    void testBetweenLambdaArguments() throws Exception {
+        createDatabase("lambda_other");
+        createFunction("create alias function bound_abs(int) with parameter(n) as abs(n)");
+        createFunction("create alias function lambda_other.bound_abs(int) with parameter(n) as abs(n + 2)");
+        String filter = "array_size(array_filter(x -> x > bound_abs(1), [1,2]))";
+        String input = "array_sum(array_map(x -> x, ARRAY(bound_abs(1))))";
+        for (String bound : new String[] {filter, input, "array_sum(array_map((x,y) -> bound_abs(x-y), [3],[2]))"}) {
+            String same = bound.replace("bound_abs", "unnest_db.bound_abs");
+            String other = bound.replace("bound_abs", "lambda_other.bound_abs");
+            for (String op : new String[] {" between ", " not between "}) {
+                singleGenerate(analyze("select unnest([1,1,2,null])" + op + bound + " and " + same));
+                analyze("select rand()" + op + same + " and " + bound);
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> analyze("select rand()" + op + bound + " and " + other));
+                Assertions.assertTrue(error.getMessage().contains("BETWEEN cannot evaluate"));
+            }
+        }
+        analyze("select rand() between ARRAY_SIZE(ARRAY_FILTER(x -> x > 0, [1,2]))"
+                + " and array_size(array_filter(x -> x > 0, [1,2]))");
+    }
+
+    public static class BetweenUdf {
+        public Integer evaluate(Integer value) {
+            return value;
+        }
+    }
+
+    @Test
+    void testBetweenVolatileAndJavaBounds() throws Exception {
+        createDatabase("java_other");
+        String definition = "bound_java(int) returns int properties('type'='JAVA_UDF', 'symbol'='"
+                + BetweenUdf.class.getName() + "')";
+        createFunction("create function " + definition);
+        createFunction("create function java_other." + definition);
+        for (String bounds : new String[] {"RAND() and rand()", "ABS(RAND()) and abs(rand())",
+                "bound_java(1) and BOUND_JAVA(1)"}) {
+            Plan plan = analyze("select id from orgs where rand() between " + bounds);
+            LogicalFilter<?> filter = plan.<LogicalFilter<?>>collectToList(LogicalFilter.class::isInstance).get(0);
+            Assertions.assertTrue(filter.getConjuncts().stream().anyMatch(e -> e.containsType(GreaterThanEqual.class)));
+            Assertions.assertTrue(filter.getConjuncts().stream().anyMatch(e -> e.containsType(LessThanEqual.class)));
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> analyze("select unnest([1,2]) between " + bounds));
+        }
+        Plan plan = analyze("select id from orgs where id between bound_java(1) and java_other.bound_java(1)");
+        LogicalFilter<?> filter = plan.<LogicalFilter<?>>collectToList(LogicalFilter.class::isInstance).get(0);
+        List<JavaUdf> calls = filter.getConjuncts().stream()
+                .flatMap(expr -> expr.<JavaUdf>collectToList(JavaUdf.class::isInstance).stream())
+                .collect(Collectors.toList());
+        Assertions.assertEquals(2, calls.size());
+        Assertions.assertNotEquals(calls.get(0), calls.get(1));
+        Assertions.assertEquals(calls.get(0), calls.get(0).withChildren(calls.get(0).children()));
+        singleGenerate(analyze("select unnest([1,2]) between bound_java(1) and unnest_db.bound_java(1)"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> analyze("select rand() between bound_java(1) and java_other.bound_java(1)"));
+        Assertions.assertTrue(error.getMessage().contains("BETWEEN cannot evaluate"));
     }
 
     @Test

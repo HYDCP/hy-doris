@@ -72,7 +72,6 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
-import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
@@ -119,8 +118,10 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -776,19 +777,52 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression value = between.child(0).accept(this, context);
         Expression lower = between.child(1).accept(this, context);
         Expression upper = between.child(2).accept(this, context);
-        // Compare the expanded aliases only after both calls have been checked. Opaque UDFs can
-        // compare equal by name across databases, and two explicit generators must stay distinct.
-        if (lower.equals(upper) && !lower.containsType(Udf.class, TableGeneratingFunction.class)
-                && !lower.containsUniqueFunction()) {
+        boolean unique = lower.containsUniqueFunction() || upper.containsUniqueFunction();
+        boolean hasJavaUdf = lower.containsType(JavaUdf.class) || upper.containsType(JavaUdf.class);
+        // An unqualified case-only difference used to produce a range. Preserve both calls for
+        // volatile or opaque bounds, even if their bound expressions happen to compare equal.
+        boolean ordinaryRange = (unique || hasJavaUdf)
+                && !hasQualifiedFunction(between.child(1)) && !hasQualifiedFunction(between.child(2));
+        if (!ordinaryRange && !unique && !lower.containsType(TableGeneratingFunction.class, JavaUdaf.class)
+                && sameBetweenBounds(lower, upper)) {
             return TypeCoercionUtils.processComparisonPredicate(new EqualTo(value, lower));
         }
-        // The range form needs two comparisons. It cannot safely duplicate either of these values.
-        if (value.containsUniqueFunction() || value.containsType(Unnest.class)) {
+        if (value.containsType(Unnest.class) || (value.containsUniqueFunction() && !ordinaryRange)) {
             throw new AnalysisException("BETWEEN cannot evaluate a non-repeatable function or UNNEST twice"
                     + " with different bounds. Compute the value in a subquery first");
         }
         return new And(TypeCoercionUtils.processComparisonPredicate(new GreaterThanEqual(value, lower)),
                 TypeCoercionUtils.processComparisonPredicate(new LessThanEqual(value, upper)));
+    }
+
+    private boolean hasQualifiedFunction(Expression bound) {
+        return bound.anyMatch(node -> node instanceof UnboundFunction && ((UnboundFunction) node).getDbName() != null);
+    }
+
+    private boolean sameBetweenBounds(Expression lower, Expression upper) {
+        if (!lower.containsType(Lambda.class)) {
+            return lower.equals(upper);
+        }
+        // Each lambda binding creates fresh IDs. Pair only its local parameters in tree order;
+        // captured slots retain their original IDs. Never rewrite the executable expressions.
+        List<ArrayItemReference> left = lower.collectToList(ArrayItemReference.class::isInstance);
+        List<ArrayItemReference> right = upper.collectToList(ArrayItemReference.class::isInstance);
+        if (left.size() != right.size()) {
+            return false;
+        }
+        Map<Expression, Expression> locals = new HashMap<>();
+        for (int i = 0; i < left.size(); i++) {
+            locals.put(right.get(i), left.get(i));
+            locals.put(right.get(i).toSlot(), left.get(i).toSlot());
+        }
+        // ArrayItemReference.equals checks only the ID. Compare the actual input arrays as well.
+        for (int i = 0; i < left.size(); i++) {
+            if (!left.get(i).getArrayExpression().equals(
+                    ExpressionUtils.replace(right.get(i).getArrayExpression(), locals))) {
+                return false;
+            }
+        }
+        return lower.equals(ExpressionUtils.replace(upper, locals));
     }
 
     @Override

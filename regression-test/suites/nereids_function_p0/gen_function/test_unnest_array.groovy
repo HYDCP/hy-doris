@@ -476,6 +476,26 @@ suite("test_unnest_array") {
         try {
             for (cache in [false, true]) {
                 sql "SET enable_sql_cache = ${cache}"
+                def shortFilter = "ARRAY_SIZE(ARRAY_FILTER(x -> x > unnest_alias_abs(1), [1,2]))"
+                def qualifiedFilter = "ARRAY_SIZE(ARRAY_FILTER(x -> x > ${db}.unnest_alias_abs(1), [1,2]))"
+                def lambdaCount = sql """
+                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096")
+                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN ${shortFilter} AND ${qualifiedFilter}
+                """
+                assertEquals([["0"]], lambdaCount)
+                def lambdaValues = sql """
+                    SELECT CAST(UNNEST([1,1,2,NULL]) NOT BETWEEN ${qualifiedFilter} AND ${shortFilter} AS STRING) v
+                    ORDER BY v NULLS LAST
+                """
+                assertEquals([["0"], ["0"], ["1"], [null]], lambdaValues)
+                def caseFilter = sql """
+                    SELECT CAST(RAND() BETWEEN ARRAY_SIZE(ARRAY_FILTER(x -> x > 0, [1,2]))
+                        AND array_size(array_filter(x -> x > 0, [1,2])) AS STRING)
+                """
+                assertEquals([["0"]], caseFilter)
+                // Both spellings are independent calls. The result varies but must be a non-NULL boolean.
+                def volatileBounds = sql "SELECT CAST(RAND() BETWEEN ABS(RAND()) AND abs(rand()) AS STRING)"
+                assert volatileBounds[0][0] in ["0", "1"]
                 def nestedCount = sql """
                     SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
                     WHERE IF(RAND() < 0.5, 0, 2) BETWEEN ${shortBound} AND ${mixedBound}
