@@ -469,6 +469,51 @@ suite("test_unnest_array") {
             WHERE IF(RAND() < 0.5, 0, 2) NOT BETWEEN ${db}.unnest_alias_abs(number) AND unnest_alias_abs(number)
         """
         assertEquals([["4096"]], notBetweenCount)
+
+        // The first inner BETWEEN becomes equality during parsing, the other only after binding.
+        def shortBound = "IF(number BETWEEN unnest_alias_abs(number) AND unnest_alias_abs(number), 1, 0)"
+        def mixedBound = "IF(number BETWEEN unnest_alias_abs(number) AND ${db}.unnest_alias_abs(number), 1, 0)"
+        try {
+            for (cache in [false, true]) {
+                sql "SET enable_sql_cache = ${cache}"
+                def nestedCount = sql """
+                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
+                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN ${shortBound} AND ${mixedBound}
+                """
+                assertEquals([["0"]], nestedCount)
+                def nestedNotCount = sql """
+                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
+                    WHERE IF(RAND() < 0.5, 0, 2) NOT BETWEEN ${mixedBound} AND ${shortBound}
+                """
+                assertEquals([["4096"]], nestedNotCount)
+                def mixedCaseCount = sql """
+                    SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="4096", "const_value"="1")
+                    WHERE IF(RAND() < 0.5, 0, 2) BETWEEN
+                        IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND unnest_alias_abs(number), 1, 0)
+                        AND IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND ${db}.unnest_alias_abs(number), 1, 0)
+                """
+                assertEquals([["0"]], mixedCaseCount)
+                def nestedValues = sql """
+                    SELECT CAST(UNNEST([1,1,2,NULL]) BETWEEN ${shortBound} AND ${mixedBound} AS STRING) v
+                    FROM numbers("number"="1", "const_value"="1") ORDER BY v NULLS LAST
+                """
+                assertEquals([["0"], ["1"], ["1"], [null]], nestedValues)
+                test {
+                    sql """
+                        SELECT IF(RAND() < 0.5, 0, 2) BETWEEN
+                            IF(number >= UNNEST_ALIAS_ABS(number) AND number <= unnest_alias_abs(number)
+                                AND number > 0, 1, 0)
+                            AND IF(number BETWEEN UNNEST_ALIAS_ABS(number) AND ${db}.unnest_alias_abs(number)
+                                AND number > 0, 1, 0)
+                        FROM numbers("number"="1")
+                    """
+                    exception "BETWEEN cannot evaluate"
+                }
+            }
+        } finally {
+            sql "SET enable_sql_cache = ${previousCache}"
+        }
+
         def differentArguments = sql """
             SELECT CAST(COUNT(*) AS STRING) FROM numbers("number"="32")
             WHERE RAND() BETWEEN unnest_alias_abs(0) AND ${db}.unnest_alias_abs(1)
