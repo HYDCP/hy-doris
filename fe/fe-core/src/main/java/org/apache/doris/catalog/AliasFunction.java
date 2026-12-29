@@ -17,14 +17,17 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.analysis.AnalyticExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.FunctionName;
+import org.apache.doris.analysis.LambdaFunctionExpr;
 import org.apache.doris.analysis.SelectStmt;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SqlParser;
 import org.apache.doris.analysis.SqlScanner;
+import org.apache.doris.analysis.Subquery;
 import org.apache.doris.analysis.TypeDef;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.io.Text;
@@ -162,6 +165,7 @@ public class AliasFunction extends Function {
             throw new AnalysisException(
                     "Alias function [" + functionName() + "] args number is not equal to parameters number");
         }
+        validateAliasBody(originFunction);
         List<Expr> exprs;
         if (originFunction instanceof FunctionCallExpr) {
             exprs = ((FunctionCallExpr) originFunction).getFnParams().exprs();
@@ -217,6 +221,35 @@ public class AliasFunction extends Function {
                         + "]. typeDefParams="
                         + typeDefParams.stream().map(String::toString).collect(Collectors.joining(", ")));
             }
+        }
+    }
+
+    private void validateAliasBody(Expr root) throws AnalysisException {
+        root.foreach(expr -> {
+            // A subquery stores its statement outside children and cannot be replayed as an alias Expr.
+            if (expr instanceof Subquery) {
+                throw new AnalysisException("Subqueries are not supported in alias function " + functionName());
+            }
+            // Before analysis, the parser stores the lambda body outside the ordinary children.
+            if (expr instanceof LambdaFunctionExpr) {
+                for (Expr body : ((LambdaFunctionExpr) expr).getSlotExprs()) {
+                    validateAliasBody(body);
+                }
+            } else if (expr instanceof AnalyticExpr) {
+                // AnalyticExpr exposes the arguments and window clauses, but not the call itself.
+                checkUnnestName(((AnalyticExpr) expr).getFnCall());
+            } else if (expr instanceof FunctionCallExpr) {
+                checkUnnestName((FunctionCallExpr) expr);
+            }
+        });
+    }
+
+    private void checkUnnestName(FunctionCallExpr call) throws AnalysisException {
+        // A different session can resolve an unqualified call to the builtin generator.
+        FunctionName name = call.getFnName();
+        if (Strings.isNullOrEmpty(name.getDb()) && "unnest".equalsIgnoreCase(name.getFunction())) {
+            throw new AnalysisException("Unqualified UNNEST is not supported in alias function " + functionName()
+                    + ". Qualify a scalar UDF with its database name or use UNNEST in the query");
         }
     }
 

@@ -21,6 +21,7 @@ import org.apache.doris.analysis.ArithmeticExpr.Operator;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
@@ -36,6 +37,8 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.analyzer.UnboundVariable.VariableType;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.AnalysisException.ErrorCode;
+import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
@@ -69,11 +72,13 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StructElement;
+import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
@@ -147,6 +152,17 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     private final boolean wantToParseSqlFromSqlCache;
     private boolean currentInLambda;
     private boolean hasNondeterministic;
+    // Accumulate across expressions bound by this analyzer. Boolean simplification and SQL cache
+    // folding can remove a call before the enclosing SELECT list or clause is checked.
+    private boolean hasAggregateFunction;
+    private boolean hasWindowExpression;
+    private boolean hasUnnest;
+    private List<Pair<ExpressionAnalyzer, Expression>> foldedBounds;
+    private int remainingBoundWidth = Config.expr_children_limit;
+    // A discarded BETWEEN bound may be checked after its alias body has returned.
+    // Keep the enclosing alias path with the analyzer that owns the bound.
+    private ExpressionAnalyzer parentAnalyzer;
+    private AliasUdf currentAlias;
 
     /** ExpressionAnalyzer */
     public ExpressionAnalyzer(Plan currentPlan, Scope scope,
@@ -157,6 +173,79 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         this.bindSlotInOuterScope = bindSlotInOuterScope;
         this.wantToParseSqlFromSqlCache = cascadesContext != null
                 && CacheAnalyzer.canUseSqlCache(cascadesContext.getConnectContext().getSessionVariable());
+    }
+
+    // Only called after binding a real SELECT-list UNNEST. Check each discarded bound in
+    // its original scope (including lambda parameters), without adding it to the query plan.
+    void checkFoldedBounds(ExpressionRewriteContext context) {
+        while (remainingBoundWidth >= 0 && foldedBounds != null && !foldedBounds.isEmpty()) {
+            Pair<ExpressionAnalyzer, Expression> bound = foldedBounds.remove(foldedBounds.size() - 1);
+            Expression checked = bound.second.accept(bound.first, context);
+            // One leaf was already counted when this bound was queued.
+            remainingBoundWidth -= checked.getWidth() - 1;
+            if (bound.first != this) {
+                mergeFunctionFlags(bound.first);
+            }
+        }
+        if (remainingBoundWidth < 0) {
+            throw new AnalysisException(ErrorCode.EXPRESSION_EXCEEDS_LIMIT,
+                    "Folded BETWEEN bounds exceed the expression width limit with SELECT-list UNNEST");
+        }
+    }
+
+    private void recordFoldedBound(Expression upper) {
+        // Nested aliases can queue both halves of another BETWEEN at each level. Share one
+        // limit across parameter scopes and defer the error until SELECT-list UNNEST is confirmed.
+        ExpressionAnalyzer root = this;
+        while (root.parentAnalyzer != null) {
+            root = root.parentAnalyzer;
+        }
+        if (root.remainingBoundWidth <= 0) {
+            root.remainingBoundWidth = -1;
+            return;
+        }
+        root.remainingBoundWidth--;
+        if (root.foldedBounds == null) {
+            root.foldedBounds = new ArrayList<>();
+        }
+        root.foldedBounds.add(Pair.of(this, upper));
+    }
+
+    boolean hasAggregateFunction() {
+        return hasAggregateFunction;
+    }
+
+    boolean hasWindowExpression() {
+        return hasWindowExpression;
+    }
+
+    /** Check resolved calls before simplification, excluding values substituted for alias parameters. */
+    public boolean hasUnnest() {
+        return hasUnnest;
+    }
+
+    /** Bind a scalar alias body in its own parameter scope and propagate calls before simplification. */
+    public Expression analyzeAliasBody(AliasUdf alias, @Nullable ExpressionAnalyzer caller) {
+        for (ExpressionAnalyzer scope = caller; scope != null; scope = scope.parentAnalyzer) {
+            // Compare the resolved definition, not the name or the unbound expression.
+            if (scope.currentAlias == alias) {
+                throw new AnalysisException("Recursive alias function is not supported: " + alias.getName());
+            }
+        }
+        parentAnalyzer = caller;
+        currentAlias = alias;
+        Expression body = analyze(alias.getUnboundFunction());
+        if (caller != null) {
+            caller.mergeFunctionFlags(this);
+        }
+        return body;
+    }
+
+    // Lambdas and alias UDFs introduce a slot scope, but not a new query block.
+    private void mergeFunctionFlags(ExpressionAnalyzer nested) {
+        hasAggregateFunction |= nested.hasAggregateFunction;
+        hasWindowExpression |= nested.hasWindowExpression;
+        hasUnnest |= nested.hasUnnest;
     }
 
     /** analyzeFunction */
@@ -429,7 +518,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                         + " in lambda arguments" + lambda.getLambdaArgumentNames());
             }
         };
+        lambdaAnalyzer.parentAnalyzer = this;
         lambdaFunction = lambdaAnalyzer.analyze(lambdaFunction, context);
+        mergeFunctionFlags(lambdaAnalyzer);
 
         Lambda lambdaClosure = lambda.withLambdaFunctionArguments(lambdaFunction, arrayItemReferences);
 
@@ -518,7 +609,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             });
         }
 
-        Pair<? extends Expression, ? extends BoundFunction> buildResult = builder.build(functionName, arguments);
+        Pair<? extends Expression, ? extends BoundFunction> buildResult = builder instanceof AliasUdfBuilder
+                ? ((AliasUdfBuilder) builder).build(arguments, this)
+                : builder.build(functionName, arguments);
         buildResult.second.checkOrderExprIsValid();
         Optional<SqlCacheContext> sqlCacheContext = Optional.empty();
 
@@ -546,19 +639,24 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             // we do type coercion in build function in alias function, so it's ok to return directly.
             return buildResult.first;
         } else {
-            Expression castFunction = TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
-            return castFunction;
+            hasAggregateFunction |= buildResult.first instanceof AggregateFunction;
+            hasUnnest |= buildResult.first instanceof Unnest;
+            return TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
         }
     }
 
     @Override
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
+        // COUNT(*) is already bound by the parser.
+        hasAggregateFunction |= boundFunction instanceof AggregateFunction;
+        hasUnnest |= boundFunction instanceof Unnest;
         boundFunction = (BoundFunction) super.visitBoundFunction(boundFunction, context);
         return TypeCoercionUtils.processBoundFunction(boundFunction);
     }
 
     @Override
     public Expression visitWindow(WindowExpression windowExpression, ExpressionRewriteContext context) {
+        hasWindowExpression = true;
         windowExpression = (WindowExpression) super.visitWindow(windowExpression, context);
         Expression function = windowExpression.getFunction();
         if (function instanceof NullableAggregateFunction) {
@@ -734,6 +832,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitComparisonPredicate(ComparisonPredicate cp, ExpressionRewriteContext context) {
+        if (cp instanceof EqualTo) {
+            cp.<Expression>getMutableState(LogicalPlanBuilder.UNNEST_FOLDED_BOUND)
+                    .ifPresent(this::recordFoldedBound);
+        }
         Expression left = cp.left().accept(this, context);
         Expression right = cp.right().accept(this, context);
         // Used to replace expression in ShortCircuit plan

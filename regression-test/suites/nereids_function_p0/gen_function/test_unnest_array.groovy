@@ -223,6 +223,10 @@ suite("test_unnest_array") {
         sql "SELECT ROW_NUMBER() OVER (ORDER BY id), UNNEST(codes) FROM test_unnest_orgs"
         exception "UNNEST and window functions"
     }
+    test {
+        sql "SELECT UNNEST([7, 7]), TRUE OR ROW_NUMBER() OVER () = 2 FROM test_unnest_orgs"
+        exception "UNNEST and window functions"
+    }
     def countBefore = sql """
         SELECT UNNEST(['a', 'b']) AS v, CAST(n AS STRING)
         FROM (SELECT COUNT(*) OVER () AS n FROM (SELECT 1 AS id) s) t ORDER BY v
@@ -307,6 +311,11 @@ suite("test_unnest_array") {
     def previousCache = sql("SELECT @@enable_sql_cache")[0][0]
     try {
         sql "SET enable_sql_cache = true"
+        test {
+            sql """SELECT UNNEST([7, 7]), (COUNT(*) + NULL) + RAND()
+                   FROM (SELECT 1 k UNION ALL SELECT 2) t"""
+            exception "UNNEST and aggregate functions"
+        }
         def nullRows = sql "SELECT (UNNEST([1, 2]) + NULL) + RAND() AS v ORDER BY v"
         assertEquals([[null], [null]], nullRows)
         def emptyRows = sql "SELECT (UNNEST(CAST([] AS ARRAY<INT>)) + NULL) + RAND() AS v"
@@ -321,10 +330,62 @@ suite("test_unnest_array") {
 
     def previousMode = sql("SELECT @@sql_mode")[0][0]
     try {
+        // HAVING must not count expanded rows or turn an empty array into one NULL row.
+        sql "SET sql_mode = 'ONLY_FULL_GROUP_BY'"
+        test {
+            sql "SELECT UNNEST([7, 7]) + NULL AS v HAVING COUNT(*) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT UNNEST([]) + NULL AS v HAVING COUNT(*) = 0"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([7, 7]) AS v FROM (SELECT 1 k) t HAVING SUM(k) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT UNNEST([7, 7]) AS v FROM (SELECT 1 k UNION ALL SELECT 2) t HAVING TRUE OR COUNT(*) = 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        // Lambda arguments have their own scope, but COUNT still counts rows of this query block.
+        test {
+            sql "SELECT UNNEST([]) + NULL AS v HAVING ARRAY_SUM(ARRAY_MAP(x -> COUNT(*), [1])) = 0"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql """SELECT UNNEST([7, 7]), TRUE OR COUNT(*) = 2
+                   FROM (SELECT 1 k UNION ALL SELECT 2) t"""
+            exception "UNNEST and aggregate functions"
+        }
+        // DISTINCT must not make ORDER BY count the frequency of each array element.
+        test {
+            sql "SELECT DISTINCT UNNEST([1, 2, 2]) AS v ORDER BY COUNT(*) DESC, v LIMIT 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+
+        test {
+            sql """SELECT DISTINCT UNNEST([1, 2, 2]) AS v
+                   ORDER BY ARRAY_SUM(ARRAY_MAP(x -> COUNT(*), [1])) DESC, v LIMIT 1"""
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+
         sql "SET sql_mode = ''"
+        test {
+            sql "SELECT FALSE AND SUM(id) = 1, UNNEST(codes) FROM test_unnest_orgs"
+            exception "UNNEST and aggregate functions"
+        }
         test {
             sql "SELECT UNNEST([7, 7]) AS v, COUNT(*) AS n FROM (SELECT 1 AS k) t"
             exception "UNNEST and aggregate functions"
+        }
+        test {
+            sql "SELECT k, UNNEST([7, 7]) AS v FROM (SELECT 1 k) t HAVING COUNT(*) = 2"
+            exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([1, 2, 2]) AS v HAVING v > 0 ORDER BY ABS(COUNT(*)) DESC, v LIMIT 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
         }
         def beforeExpansion = sql """
             SELECT CAST(UNNEST([7, 7]) AS STRING) AS v, CAST(n AS STRING)
@@ -335,6 +396,152 @@ suite("test_unnest_array") {
     } finally {
         sql "SET sql_mode = '${previousMode}'"
     }
+
+    // A NULL-typed argument can still be a generator. JSON null encoding must not erase it.
+    ["SELECT JSON_ARRAY(UNNEST([]))",
+     "SELECT JSON_OBJECT('v', UNNEST([NULL,NULL])), COUNT(*) FROM test_unnest_orgs",
+     "SELECT JSON_ARRAY(UNNEST(NULL)) v FROM test_unnest_orgs HAVING COUNT(*)=2",
+     "SELECT JSON_SET('{}', '\$.v', UNNEST([])) v ORDER BY TRUE OR COUNT(*)=2",
+     "SELECT JSON_INSERT('{}', '\$.v', UNNEST([NULL]))",
+     "SELECT JSON_REPLACE('{}', '\$.v', UNNEST([NULL]))",
+     "SELECT UNNEST([7,7]), JSON_ARRAY(UNNEST([]))"].each { query ->
+        test {
+            sql query
+            exception "Cannot replace UNNEST with a JSON null"
+        }
+    }
+    assertEquals([], sql("SELECT JSON_ARRAY(UNNEST(CAST([] AS ARRAY<INT>)))"))
+    assertEquals([["[null]"], ["[null]"]], sql("""
+        SELECT CAST(JSON_ARRAY(v) AS STRING) AS j FROM UNNEST([NULL,NULL]) u(v) ORDER BY j
+    """))
+    assertEquals([["[null]"]], sql("SELECT CAST(JSON_ARRAY(NULL) AS STRING)"))
+
+    // A qualified scalar alias and an unqualified aggregate can compare equal before binding.
+    sql "CREATE DATABASE IF NOT EXISTS test_unnest_shadow"
+    sql "CREATE ALIAS FUNCTION test_unnest_shadow.sum(INT) WITH PARAMETER(n) AS ABS(n)"
+    try {
+        def src = "FROM (SELECT 1 k UNION ALL SELECT 2) t"
+        def project = "SELECT UNNEST([7,7]) v ${src}"
+        def scalar = "test_unnest_shadow.sum(1)"
+        def bounds = "1 BETWEEN ${scalar} AND sum(1)"
+        ["${scalar}=1 AND sum(1)=1", "sum(1)=1 AND ${scalar}=1", bounds,
+         "1 BETWEEN sum(1) AND ${scalar}", "1 NOT BETWEEN ${scalar} AND sum(1)"].each { predicate ->
+            test {
+                sql "${project} HAVING ${predicate}"
+                exception "SELECT-list UNNEST does not support aggregate functions in HAVING"
+            }
+        }
+        test {
+            sql "SELECT UNNEST([7,7]), ${bounds} ${src}"
+            exception "UNNEST and aggregate functions"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([7,7]) v ${src} ORDER BY ${bounds}"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+        def scalarRows = sql """
+            SELECT CAST(UNNEST([7,7]) AS STRING) v ${src}
+            HAVING ${scalar}=1 AND (SELECT SUM(1))=1 ORDER BY v
+        """
+        assertEquals([["7"], ["7"], ["7"], ["7"]], scalarRows)
+    } finally {
+        sql "DROP FUNCTION test_unnest_shadow.sum(INT)"
+    }
+
+    sql "DROP FUNCTION IF EXISTS unnest_hidden_sum(INT)"
+    sql "CREATE ALIAS FUNCTION unnest_hidden_sum(INT) WITH PARAMETER(n) AS IF(TRUE OR SUM(n) = 1, 1, 0)"
+    try {
+        test {
+            sql "SELECT UNNEST([7, 7]), unnest_hidden_sum(1) FROM test_unnest_orgs"
+            exception "UNNEST and aggregate functions"
+        }
+        test {
+            sql "SELECT DISTINCT UNNEST([1, 2, 2]) v ORDER BY unnest_hidden_sum(1), v LIMIT 1"
+            exception "SELECT-list UNNEST does not support aggregate functions in ORDER BY"
+        }
+    } finally {
+        sql "DROP FUNCTION IF EXISTS unnest_hidden_sum(INT)"
+    }
+
+    sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
+    sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
+    try {
+        ["UNNEST(ARRAY(n, n))", "ABS(UnNeSt(ARRAY(n)))", "IF(TRUE OR UNNEST(ARRAY(n)) = 1, 1, 0)",
+         "ARRAY_MAP(x -> UNNEST(ARRAY(x, n)), ARRAY(n))",
+         "ABS(UNNEST(ARRAY(n)) OVER ())"].each { body ->
+            test {
+                sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ${body}"
+                exception "Unqualified UNNEST is not supported in alias function"
+            }
+        }
+        ["(SELECT 42)", "(SELECT UNNEST(ARRAY(1,2)))"].each { subquery ->
+            test {
+                sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS IF(n=1, ${subquery}, 0)"
+                exception "Subqueries are not supported in alias function"
+            }
+        }
+        sql "CREATE ALIAS FUNCTION unnest_alias_abs(INT) WITH PARAMETER(n) AS ABS(n)"
+        // Both calls use the same parsed alias definition, but neither is recursive.
+        def db = sql("SELECT DATABASE()")[0][0]
+        sql """CREATE ALIAS FUNCTION unnest_alias_bound(INT) WITH PARAMETER(n)
+               AS IF(n BETWEEN unnest_alias_abs(n) AND ${db}.unnest_alias_abs(n), 1, 0)"""
+        try {
+            assertEquals([["1", "1", "0"], ["2", "1", "0"]], sql("""
+                SELECT CAST(UNNEST([1,2]) AS STRING) v, CAST(unnest_alias_bound(1) AS STRING),
+                       CAST(unnest_alias_bound(-2) AS STRING) ORDER BY v
+            """))
+        } finally {
+            sql "DROP FUNCTION unnest_alias_bound(INT)"
+        }
+        sql "CREATE ALIAS FUNCTION unnest_alias_fold(INT) WITH PARAMETER(n) AS IF(TRUE OR n = 1, 1, 0)"
+        sql """CREATE ALIAS FUNCTION unnest_alias_or(INT, INT) WITH PARAMETER(x, y)
+               AS IF(x = 1 OR y = 1, 1, 0)"""
+        test {
+            sql "SELECT unnest_alias_fold(UNNEST([1, 2]))"
+            exception "cannot discard UNNEST"
+        }
+        test {
+            sql "SELECT unnest_alias_or(UNNEST([1, 2]), UNNEST([1, 2]))"
+            exception "Only one UNNEST"
+        }
+        def explicitUnnest = sql """
+            SELECT CAST(unnest_alias_abs(UNNEST([-1, -1, -2])) AS STRING) AS v ORDER BY v
+        """
+        assertEquals([["1"], ["1"], ["2"]], explicitUnnest)
+        def explicitExplode = sql """
+            SELECT CAST(unnest_alias_abs(x) AS STRING) AS v FROM (SELECT [-1, -1, -2] a) t
+            LATERAL VIEW EXPLODE(a) u AS x ORDER BY v
+        """
+        assertEquals(explicitUnnest, explicitExplode)
+    } finally {
+        sql "DROP FUNCTION IF EXISTS unnest_alias_abs(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_fold(INT)"
+        sql "DROP FUNCTION IF EXISTS unnest_alias_or(INT, INT)"
+    }
+
+    def filteredDistinct = sql """
+        SELECT DISTINCT UNNEST(['a', 'b', 'b']) AS v HAVING v > 'a' ORDER BY v
+    """
+    assertEquals([["b"]], filteredDistinct)
+    def separateAggregate = sql """
+        SELECT UNNEST(['a', 'b']) AS v HAVING (SELECT COUNT(*) FROM (SELECT 1) s) = 1 ORDER BY v
+    """
+    assertEquals([["a"], ["b"]], separateAggregate)
+    def scalarLambda = sql """
+        SELECT UNNEST(['a', 'b', 'b']) AS v
+        HAVING ARRAY_SUM(ARRAY_MAP(x -> x + 1, [1])) = 2 ORDER BY v
+    """
+    assertEquals([["a"], ["b"], ["b"]], scalarLambda)
+    def groupedUnnest = sql """
+        SELECT v FROM UNNEST(['a', 'b', 'b']) u(v) GROUP BY v HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC, v
+    """
+    assertEquals([["b"], ["a"]], groupedUnnest)
+    def groupedExplode = sql """
+        SELECT v FROM (SELECT ['a', 'b', 'b'] codes) t LATERAL VIEW EXPLODE(codes) u AS v
+        GROUP BY v HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC, v
+    """
+    assertEquals(groupedUnnest, groupedExplode)
 
     test {
         sql "SELECT 1 BETWEEN UNNEST([1, 2]) AND missing_db.UNNEST([1, 2])"

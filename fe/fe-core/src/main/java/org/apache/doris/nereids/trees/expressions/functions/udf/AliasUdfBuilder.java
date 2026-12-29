@@ -22,10 +22,12 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.ReflectionUtils;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
@@ -37,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * alias function builder
@@ -81,6 +84,11 @@ public class AliasUdfBuilder extends UdfBuilder {
 
     @Override
     public Pair<Expression, BoundFunction> build(String name, List<?> arguments) {
+        return build(arguments, null);
+    }
+
+    /** Report calls in the alias body even if simplification removes them from the result. */
+    public Pair<Expression, BoundFunction> build(List<?> arguments, @Nullable ExpressionAnalyzer caller) {
         // use AliasFunction to process TypeCoercion
         BoundFunction boundAliasFunction = ((BoundFunction) aliasUdf.withChildren(arguments.stream()
                 .map(Expression.class::cast).collect(Collectors.toList())));
@@ -98,7 +106,15 @@ public class AliasUdfBuilder extends UdfBuilder {
         });
 
         Map<UnboundSlot, Expression> paramSlotToRealInput = Maps.newHashMap();
+        boolean hasUnnestArgument = false;
         for (int i = 0; i < inputs.size(); ++i) {
+            // Equal arguments can be deduplicated when the alias body simplifies AND/OR.
+            if (inputs.get(i).containsType(Unnest.class)) {
+                if (hasUnnestArgument) {
+                    throw new AnalysisException("Only one UNNEST is supported per SELECT list");
+                }
+                hasUnnestArgument = true;
+            }
             String parameter = aliasUdf.getParameters().get(i);
             Preconditions.checkArgument(slots.containsKey(parameter));
             paramSlotToRealInput.put(slots.get(parameter), inputs.get(i));
@@ -112,7 +128,16 @@ public class AliasUdfBuilder extends UdfBuilder {
             }
         };
 
-        return Pair.of(udfAnalyzer.analyze(aliasUdf.getUnboundFunction()), boundAliasFunction);
+        Expression body = udfAnalyzer.analyzeAliasBody(aliasUdf, caller);
+        // The caller's parser cannot validate a generator hidden inside a scalar alias.
+        if (udfAnalyzer.hasUnnest()) {
+            throw new AnalysisException("UNNEST is not supported in alias function " + aliasUdf.getName());
+        }
+        // Explicit UNNEST arguments are valid only if alias expansion preserves the generator.
+        if (hasUnnestArgument && !body.containsType(Unnest.class)) {
+            throw new AnalysisException("Alias function " + aliasUdf.getName() + " cannot discard UNNEST");
+        }
+        return Pair.of(body, boundAliasFunction);
     }
 
     @Override
