@@ -34,7 +34,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 
 public class SetOperationBuildGuardTest extends TestWithFeService {
@@ -109,7 +109,7 @@ public class SetOperationBuildGuardTest extends TestWithFeService {
         // For the paired FE/BE run use a fresh file in the test output directory.
         String output = System.getenv("DORIS_SET_GUARD_WIRE_FILE");
         if (output != null && !output.isEmpty()) {
-            Files.write(Path.of(output), fixture.toByteArray(), StandardOpenOption.CREATE_NEW);
+            Files.write(Paths.get(output), fixture.toByteArray(), StandardOpenOption.CREATE_NEW);
         }
     }
 
