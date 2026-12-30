@@ -778,6 +778,72 @@ void expect_released(const SetSerializedHashTableContext& ctx) {
     EXPECT_EQ(0, ctx.arena.used_size());
 }
 
+// Use an already-wide column to isolate the two arenas without allocating a 4 GiB build.
+void check_wide_key_arenas(size_t num_rows, size_t payload, bool composite, bool repeated) {
+    const std::string label = std::string(composite ? "composite" : "single") +
+                              (repeated ? "_repeated" : "_distinct");
+    SCOPED_TRACE(label);
+    auto values = ColumnString64::create();
+    {
+        std::string value(payload, 'x');
+        for (size_t i = 0; i < num_rows; ++i) {
+            value[0] = static_cast<char>('a' + (repeated ? 0 : i));
+            values->insert_data(value.data(), value.size());
+        }
+    }
+    ColumnPtr nullable =
+            ColumnNullable::create(std::move(values), ColumnUInt8::create(num_rows, 0));
+    auto numbers = ColumnInt32::create(num_rows, 7);
+    ColumnRawPtrs keys {nullable.get()};
+    if (composite) {
+        keys.push_back(numbers.get());
+    }
+    const size_t key_bytes =
+            sizeof(UInt8) + sizeof(uint32_t) + payload + (composite ? sizeof(Int32) : 0);
+    const size_t distinct = repeated ? 1 : num_rows;
+    RuntimeState state;
+    Arena persistent;
+    SetSerializedHashTableContext ctx;
+    size_t temporary_bytes = 0;
+    size_t head_bytes = 0;
+    SetTestPoints points;
+    points.on("SetBuild::after_hash", [&](auto&&) {
+        // All rows have been encoded, including duplicates. Insertion uses a separate arena.
+        ASSERT_EQ(num_rows, ctx.stored_keys.size());
+        EXPECT_GE(ctx.arena.used_size(), num_rows * key_bytes);
+        ASSERT_NE(nullptr, ctx.arena.head);
+        ASSERT_NE(nullptr, ctx.arena.head->prev);
+        temporary_bytes = ctx.arena.size();
+        head_bytes = ctx.arena.head->size();
+    });
+    HashTableBuild<SetSerializedHashTableContext, true> insert(&state, num_rows, keys, &state);
+    ASSERT_TRUE(insert(ctx, persistent, nullptr).ok());
+    EXPECT_EQ(distinct, ctx.hash_table->size());
+    EXPECT_EQ(distinct * key_bytes, persistent.used_size());
+    expect_released(ctx);
+    EXPECT_LT(ctx.arena.size(), temporary_bytes);
+    EXPECT_GE(head_bytes, key_bytes);
+    EXPECT_EQ(head_bytes, ctx.arena.size());
+
+    // These capacities exclude the hash table and vectors. Measure query peak separately.
+    ::testing::Test::RecordProperty(label + "_temporary_bytes", std::to_string(temporary_bytes));
+    ::testing::Test::RecordProperty(label + "_retained_bytes", std::to_string(ctx.arena.size()));
+    ::testing::Test::RecordProperty(label + "_persistent_bytes", std::to_string(persistent.size()));
+}
+
+TEST(SetOperatorTest, WideKeyArenaRetention) {
+    for (bool composite : {false, true}) {
+        for (bool repeated : {false, true}) {
+            check_wide_key_arenas(16, 8192, composite, repeated);
+        }
+    }
+}
+
+TEST(SetOperatorTest, DISABLED_OversizedWideKeyArenaRetention) {
+    // 128 MiB changes Arena's growth policy. A single larger key can leave a larger head.
+    check_wide_key_arenas(1, 129ULL << 20, true, false);
+}
+
 // This zero-byte key follows a real wide string. It observes actual serialization
 // progress without changing the number of bytes charged to the polling interval.
 class SerializationObserver final : public COWHelper<IColumnDummy, SerializationObserver> {
@@ -799,7 +865,7 @@ private:
     Handler _handler;
 };
 
-enum class StopAt { BYTE_LIMIT, LAST_ROW, HASH_RETURN, EXCEPTION };
+enum class StopAt { BYTE_LIMIT, LAST_ROW, HASH_ENTRY, HASH_RETURN, EXCEPTION };
 
 void check_serialization_failure(StopAt stop, bool collect) {
     RuntimeState state;
@@ -828,28 +894,40 @@ void check_serialization_failure(StopAt stop, bool collect) {
     ColumnRawPtrs columns {input.get(), callback.get()};
     HashTableBuild<SetSerializedHashTableContext, true> insert(&state, input->size(), columns,
                                                                &state);
-    size_t hashes = 0;
+    size_t hash_entries = 0;
+    size_t hash_returns = 0;
     size_t inserts = 0;
     size_t releases = 0;
     SetTestPoints points;
-    points.count("SetBuild::before_hash", hashes);
+    // The shared hash loop does not poll. Cancel just after the pre-check to
+    // verify that a pending cancellation is observed before counting or inserting.
+    points.on("SetBuild::before_hash", [&](auto&&) {
+        ++hash_entries;
+        if (stop == StopAt::HASH_ENTRY) {
+            state.cancel(Status::Cancelled("cancel at hash entry"));
+        }
+    });
     points.count("SetBuild::first_insert", inserts);
     points.count("SetBuild::release_temp", releases);
-    if (stop == StopAt::HASH_RETURN) {
-        points.on("SetBuild::after_hash", [&](auto&&) {
-            EXPECT_EQ(3, ctx.hash_values.size());
+    points.on("SetBuild::after_hash", [&](auto&&) {
+        ++hash_returns;
+        EXPECT_EQ(3, ctx.hash_values.size());
+        if (stop == StopAt::HASH_RETURN) {
             state.cancel(Status::Cancelled("cancel after hash"));
-        });
-    }
+        }
+    });
     auto run = [&] { return insert(ctx, persistent, collect ? &rows : nullptr); };
     if (stop == StopAt::EXCEPTION) {
         EXPECT_THROW((void)run(), doris::Exception);
+    } else if (stop == StopAt::HASH_ENTRY) {
+        expect_cancelled(run(), "cancel at hash entry");
     } else {
         expect_cancelled(run(), stop == StopAt::HASH_RETURN ? "cancel after hash"
                                                             : "cancel while serializing");
     }
     EXPECT_EQ(stop == StopAt::BYTE_LIMIT || stop == StopAt::EXCEPTION ? 2 : 3, encoded);
-    EXPECT_EQ(stop == StopAt::HASH_RETURN ? 1 : 0, hashes);
+    EXPECT_EQ(stop == StopAt::HASH_ENTRY || stop == StopAt::HASH_RETURN ? 1 : 0, hash_entries);
+    EXPECT_EQ(hash_entries, hash_returns);
     EXPECT_EQ(0, inserts);
     EXPECT_EQ(0, ctx.hash_table->size());
     EXPECT_EQ(0, rows.value());
@@ -860,7 +938,8 @@ void check_serialization_failure(StopAt stop, bool collect) {
 
 TEST(SetOperatorTest, WideKeyFailuresReleasePartialState) {
     for (bool collect : {true, false}) {
-        for (auto stop : {StopAt::LAST_ROW, StopAt::HASH_RETURN, StopAt::EXCEPTION}) {
+        for (auto stop :
+             {StopAt::LAST_ROW, StopAt::HASH_ENTRY, StopAt::HASH_RETURN, StopAt::EXCEPTION}) {
             check_serialization_failure(stop, collect);
         }
     }

@@ -17,8 +17,10 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-// Run serially on an isolated cluster. Repeat with each BE threshold set to
-// 8589934592, then with both set. This suite never changes global BE settings.
+// Run serially on an isolated single-BE cluster. A hash shuffle across BEs can
+// split child 0 so no individual Set build crosses 4 GiB, even with one bucket.
+// Repeat with string_overflow_size and pre_serialize_keys_limit_bytes set to
+// 8589934592 separately, then together. The suite never changes BE settings.
 suite("test_set_operation_large_string", "p2,nonConcurrent") {
     sql "SET enable_sql_cache = false"
     sql "SET enable_set_operation_build_guard = false"
@@ -143,14 +145,16 @@ suite("test_set_operation_large_string", "p2,nonConcurrent") {
                 assertTrue(!fields.containsKey("SetWideMergeEligible"))
             } else {
                 // Never sum several narrow builds to reach the expected child-0 size.
-                assertEquals(inputRows as long, rows)
+                assertEquals(inputRows as long, rows,
+                        "Expected all child-0 rows in one Set build. Check single-BE placement and the plan for " +
+                        queryId + " at " + sink.location + " " + sink.task)
                 assertEquals((mode == "NORMAL").toString(), fields.SetWideMergeEligible)
                 ++fullBuilds
             }
             assertEquals(rows >= 4096 ? 1L : 0L, counter(fields.WideStringConvertedCols))
             assertEquals(serialized ? rows : 0L, counter(fields.WideSerializedKeyRows))
         }
-        assertEquals(1, fullBuilds)
+        assertEquals(1, fullBuilds, "Expected exactly one nonempty Set build for " + queryId)
     }
     def checkTable = { String table, int rows ->
         def counts = sql """SELECT COUNT(*), COUNT(DISTINCT id), COUNT(v), SUM(LENGTH(v))
