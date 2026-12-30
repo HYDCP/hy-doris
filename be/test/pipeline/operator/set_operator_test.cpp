@@ -1060,7 +1060,8 @@ TEST(SetOperatorTest, WideSerializedMatchesBothProbeEncodings) {
                 EXPECT_EQ(encoded.to_string(), ctx.keys[i].to_string());
                 auto found = ctx.find(getter, i);
                 ASSERT_TRUE(found.is_found());
-                EXPECT_EQ(i, found.get_mapped().begin()->row_num);
+                auto it = found.get_mapped().begin();
+                EXPECT_EQ(i, it->row_num);
             }
         }
         ASSERT_NE(nullptr, ctx.keys);
@@ -1116,7 +1117,8 @@ TEST(SetOperatorTest, WideMixedKeysMatchBothProbeEncodings) {
             ASSERT_EQ(key.to_string(), ctx.keys[i].to_string());
             auto found = ctx.find(getter, i);
             ASSERT_TRUE(found.is_found());
-            EXPECT_EQ(i, found.get_mapped().begin()->row_num);
+            auto it = found.get_mapped().begin();
+            EXPECT_EQ(i, it->row_num);
         }
     }
 }
