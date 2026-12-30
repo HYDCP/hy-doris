@@ -377,6 +377,9 @@ struct TQueryOptions {
 
   // HYDCP extension for forwarded queries. Upstream uses 1001 for file_cache_query_limit_percent.
   30000: optional bool report_query_statistics_to_coordinator
+  // HYDCP: 30001 is reserved for DATETIMEV2 RF pushdown (#223).
+  // New FEs send both values. Missing means the Set build guard is required.
+  30002: optional bool enable_set_operation_build_guard
 }
 
 

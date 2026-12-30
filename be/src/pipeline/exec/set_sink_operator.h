@@ -31,6 +31,8 @@ struct HashTableBuild;
 
 namespace pipeline {
 
+enum class SetBuildMode { NORMAL, COMPAT_EXPR, GUARD_SESSION, GUARD_MISSING };
+
 template <bool is_intersect>
 class SetSinkOperatorX;
 
@@ -49,6 +51,13 @@ public:
 private:
     friend class SetSinkOperatorX<is_intersect>;
 
+    Status _append_block(vectorized::Block& input);
+    static Status _check_rows(size_t accumulated, size_t incoming);
+    Status _check_build_size(size_t bytes) const;
+    const char* _build_mode_name() const;
+
+    SetBuildMode _build_mode = SetBuildMode::GUARD_MISSING;
+    bool _wide_allowed = false;
     vectorized::MutableBlock _mutable_block;
     // every child has its result expr list
     vectorized::VExprContextSPtrs _child_exprs;
@@ -56,6 +65,8 @@ private:
 
     RuntimeProfile::Counter* _merge_block_timer = nullptr;
     RuntimeProfile::Counter* _build_timer = nullptr;
+    RuntimeProfile::Counter* _wide_string_converted_cols = nullptr;
+    RuntimeProfile::Counter* _wide_serialized_key_rows = nullptr;
 };
 
 template <bool is_intersect>
@@ -98,6 +109,7 @@ private:
     template <class HashTableContext, bool is_intersected>
     friend struct HashTableBuild;
 
+    static Status _restore_string(vectorized::ColumnPtr& column, RuntimeState* state);
     Status _process_build_block(SetSinkLocalState<is_intersect>& local_state,
                                 vectorized::Block& block, RuntimeState* state);
     Status _extract_build_column(SetSinkLocalState<is_intersect>& local_state,

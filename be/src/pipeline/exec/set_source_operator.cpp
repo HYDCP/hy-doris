@@ -21,6 +21,8 @@
 
 #include "common/status.h"
 #include "pipeline/exec/operator.h"
+#include "vec/columns/column_nullable.h"
+#include "vec/common/assert_cast.h"
 
 namespace doris::pipeline {
 
@@ -159,7 +161,17 @@ void SetSourceOperatorX<is_intersect>::_add_result_columns(
     auto it = value.begin();
     for (auto idx = build_col_idx.begin(); idx != build_col_idx.end(); ++idx) {
         auto& column = *build_block.get_by_position(idx->second).column;
-        local_state._mutable_cols[idx->first]->insert_from(column, it->row_num);
+        auto& dst = local_state._mutable_cols[idx->first];
+        const auto& data =
+                column.is_nullable()
+                        ? assert_cast<const vectorized::ColumnNullable&>(column).get_nested_column()
+                        : column;
+        if (data.is_column_string64()) {
+            // Range insertion supports narrowing to String and checks the output size.
+            dst->insert_range_from(column, it->row_num, 1);
+        } else {
+            dst->insert_from(column, it->row_num);
+        }
     }
     block_size++;
 }
