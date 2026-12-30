@@ -65,6 +65,29 @@ public class VariableMgrTest {
     }
 
     @Test
+    public void testDateTimeV2RfSessionAndStatementScope() throws Exception {
+        String name = SessionVariable.ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN;
+        SessionVariable session = new SessionVariable();
+        SessionVariable other = new SessionVariable();
+        for (boolean enabled : new boolean[] {true, false}) {
+            VariableMgr.setVar(session, new SetVar(SetType.SESSION, name, new StringLiteral(Boolean.toString(enabled))));
+            Assert.assertEquals(enabled, session.isEnableOlapDateTimeV2RfPushdown());
+            Assert.assertFalse(other.isEnableOlapDateTimeV2RfPushdown());
+            session.setIsSingleSetVar(true);
+            try {
+                VariableMgr.setVar(session,
+                        new SetVar(SetType.SESSION, name, new StringLiteral(Boolean.toString(!enabled))));
+                Assert.assertEquals(!enabled, session.toThrift().isSetEnableOlapDatetimev2RfPushdown());
+            } finally {
+                VariableMgr.revertSessionValue(session);
+                session.setIsSingleSetVar(false);
+                session.clearSessionOriginValue();
+            }
+            Assert.assertEquals(enabled, session.isEnableOlapDateTimeV2RfPushdown());
+        }
+    }
+
+    @Test
     public void testNormal() throws Exception {
         SessionVariable var = VariableMgr.newSessionVariable();
         long originExecMemLimit = var.getMaxExecMemByte();

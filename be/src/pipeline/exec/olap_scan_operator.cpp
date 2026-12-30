@@ -32,6 +32,7 @@
 #include "olap/storage_engine.h"
 #include "olap/tablet_manager.h"
 #include "pipeline/common/runtime_filter_consumer.h"
+#include "pipeline/exec/datetimev2_rf_pushdown.h"
 #include "pipeline/exec/scan_operator.h"
 #include "pipeline/query_cache/query_cache.h"
 #include "service/backend_options.h"
@@ -48,6 +49,9 @@ namespace doris::pipeline {
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     RETURN_IF_ERROR(Base::init(state, info));
+    const auto& options = state->query_options();
+    _enable_datetimev2_rf_pushdown = options.__isset.enable_olap_datetimev2_rf_pushdown &&
+                                     options.enable_olap_datetimev2_rf_pushdown;
     RETURN_IF_ERROR(_sync_cloud_tablets(state));
     return Status::OK();
 }
@@ -65,6 +69,16 @@ Status OlapScanLocalState::_init_profile() {
     _reader_init_timer = ADD_TIMER(_scanner_profile, "ReaderInitTime");
     _scanner_init_timer = ADD_TIMER(_scanner_profile, "ScannerInitTime");
     _process_conjunct_timer = ADD_TIMER(_runtime_profile, "ProcessConjunctTime");
+    _datetimev2_rf_candidates =
+            ADD_COUNTER_WITH_LEVEL(_runtime_profile, "DateTimeV2RFCandidates", TUnit::UNIT, 1);
+    _datetimev2_rf_applied =
+            ADD_COUNTER_WITH_LEVEL(_runtime_profile, "DateTimeV2RFApplied", TUnit::UNIT, 1);
+    _datetimev2_rf_skipped =
+            ADD_COUNTER_WITH_LEVEL(_runtime_profile, "DateTimeV2RFSkipped", TUnit::UNIT, 1);
+    _datetimev2_rf_derive_time =
+            ADD_TIMER_WITH_LEVEL(_runtime_profile, "DateTimeV2RFDeriveTime", 1);
+    _datetimev2_rf_binding_miss =
+            ADD_COUNTER_WITH_LEVEL(_runtime_profile, "DateTimeV2RFBindingMiss", TUnit::UNIT, 2);
     _read_compressed_counter = ADD_COUNTER(_segment_profile, "CompressedBytesRead", TUnit::BYTES);
     _read_uncompressed_counter =
             ADD_COUNTER(_segment_profile, "UncompressedBytesRead", TUnit::BYTES);
@@ -262,9 +276,106 @@ Status OlapScanLocalState::_init_profile() {
     return Status::OK();
 }
 
+InitialRfBatch* OlapScanLocalState::_initial_rf_batch() {
+    if (_enable_datetimev2_rf_pushdown && _parent->cast<Parent>()._cache_param.digest.empty()) {
+        return &_initial_filters;
+    }
+    return nullptr;
+}
+
+void OlapScanLocalState::_collect_datetimev2_filters(DateTimeV2RfPushdown& pushdown) {
+    SCOPED_TIMER(_datetimev2_rf_derive_time);
+    auto& p = _parent->cast<Parent>();
+    // The parent maps overwrite duplicate names. Only a unique physical slot may narrow
+    // the value range that will later be looked up by column name.
+    std::unordered_map<std::string_view, size_t> name_counts;
+    auto safe_slot = [&](const TSlotRef& ref) -> const SlotDescriptor* {
+        if (ref.tuple_id != p._output_tuple_id ||
+            (p._push_down_agg_type != TPushAggOp::NONE &&
+             p._push_down_agg_type != TPushAggOp::COUNT_ON_INDEX)) {
+            return nullptr;
+        }
+        auto it = p._slot_id_to_slot_desc.find(ref.slot_id);
+        if (it == p._slot_id_to_slot_desc.end()) {
+            return nullptr;
+        }
+        const auto* slot = it->second;
+        if (name_counts.empty()) {
+            for (const auto* output : p._output_tuple_desc->slots()) {
+                ++name_counts[output->col_name()];
+            }
+        }
+        const auto& name = slot->col_name();
+        auto reverse = p._colname_to_slot_id.find(name);
+        if (slot->parent() != ref.tuple_id || !slot->is_materialized() ||
+            !slot->need_materialize() || slot->type().type != TYPE_DATETIMEV2 ||
+            slot->type().scale != 0 ||
+            (ref.__isset.col_unique_id && ref.col_unique_id != slot->col_unique_id()) ||
+            name_counts[name] != 1 || reverse == p._colname_to_slot_id.end() ||
+            reverse->second != slot->id() || !_is_key_column(name)) {
+            return nullptr;
+        }
+        return slot;
+    };
+    const auto& descs = p.runtime_filter_descs();
+    std::span<const vectorized::VRuntimeFilterPtr> roots = _initial_filters.roots;
+    for (const auto& entry : _initial_filters.entries) {
+        const auto& desc = descs[entry.desc_idx];
+        if (auto* ref = DateTimeV2RfPushdown::probe_slot(desc, p.node_id())) {
+            pushdown.collect(desc, safe_slot(*ref),
+                             roots.subspan(entry.begin, entry.end - entry.begin));
+        }
+    }
+    COUNTER_SET(_datetimev2_rf_candidates, static_cast<int64_t>(pushdown.candidates()));
+}
+
+Status OlapScanLocalState::_apply_datetimev2_filters(DateTimeV2RfPushdown& pushdown) {
+    SCOPED_TIMER(_datetimev2_rf_derive_time);
+    using Range = DateTimeV2RfPushdown::Range;
+    auto lookup = [&](const SlotDescriptor& slot) -> Range* {
+        auto by_id = _slot_id_to_value_range.find(slot.id());
+        if (by_id == _slot_id_to_value_range.end() || by_id->second.first != &slot) {
+            return nullptr;
+        }
+        const auto* original = std::get_if<Range>(&by_id->second.second);
+        if (!original || original->scale() != 0) {
+            return nullptr;
+        }
+        // Normalization has copied the per-slot ranges. Key and predicate construction
+        // consume only the second, name-indexed copy.
+        auto it = _colname_to_value_range.find(slot.col_name());
+        return it == _colname_to_value_range.end() ? nullptr : std::get_if<Range>(&it->second);
+    };
+    bool eos = _eos;
+    RETURN_IF_ERROR(pushdown.apply(_conjuncts, _common_expr_ctxs_push_down, lookup,
+                                   _parent->cast<Parent>()._max_pushdown_conditions_per_column,
+                                   eos));
+    COUNTER_SET(_datetimev2_rf_applied, static_cast<int64_t>(pushdown.applied()));
+    COUNTER_SET(_datetimev2_rf_skipped,
+                static_cast<int64_t>(pushdown.candidates() - pushdown.applied()));
+    if (pushdown.applied() != pushdown.candidates()) {
+        _runtime_profile->add_info_string("DateTimeV2RFSkipReasons", pushdown.skip_reasons());
+    }
+    if (eos && !_eos) {
+        _eos = true;
+        _scan_dependency->set_ready();
+    }
+    return Status::OK();
+}
+
 Status OlapScanLocalState::_process_conjuncts(RuntimeState* state) {
     SCOPED_TIMER(_process_conjunct_timer);
+    DateTimeV2RfPushdown pushdown;
+    if (!_initial_filters.roots.empty()) {
+        COUNTER_SET(_datetimev2_rf_binding_miss,
+                    static_cast<int64_t>(_initial_filters.binding_misses));
+        _collect_datetimev2_filters(pushdown);
+        _initial_filters = {};
+    }
     RETURN_IF_ERROR(ScanLocalState::_process_conjuncts(state));
+    if (pushdown.candidates() != 0) {
+        RETURN_IF_ERROR(_apply_datetimev2_filters(pushdown));
+    }
     if (ScanLocalState::_eos) {
         return Status::OK();
     }

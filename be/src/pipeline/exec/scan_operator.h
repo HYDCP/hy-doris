@@ -200,6 +200,8 @@ protected:
     friend class vectorized::VScanner;
 
     Status _init_profile() override;
+    virtual InitialRfBatch* _initial_rf_batch() { return nullptr; }
+
     virtual Status _process_conjuncts(RuntimeState* state) {
         RETURN_IF_ERROR(_normalize_conjuncts(state));
         return Status::OK();

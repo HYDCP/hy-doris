@@ -30,6 +30,9 @@ import org.apache.doris.common.VariableAnnotation;
 import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.utframe.TestWithFeService;
 
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TSerializer;
+import org.apache.thrift.protocol.TCompactProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -128,6 +131,45 @@ public class SessionVariablesTest extends TestWithFeService {
         int num = sessionVar.getVariableNumByVariableAnnotation(VariableAnnotation.EXPERIMENTAL);
         List<List<String>> result = VariableMgr.dump(showStmt.getType(), sessionVar, matcher);
         Assertions.assertEquals(num, result.size());
+    }
+
+    @Test
+    public void testDateTimeV2RfQueryOption() throws Exception {
+        SessionVariable session = new SessionVariable();
+        TSerializer writer = new TSerializer(new TCompactProtocol.Factory());
+        TDeserializer reader = new TDeserializer(new TCompactProtocol.Factory());
+        Assertions.assertFalse(session.isEnableOlapDateTimeV2RfPushdown());
+        Assertions.assertFalse(session.toThrift().isSetEnableOlapDatetimev2RfPushdown());
+        for (boolean enabled : new boolean[] {false, true, false}) {
+            session.setEnableOlapDateTimeV2RfPushdown(enabled);
+            TQueryOptions sent = session.toThrift();
+            Assertions.assertEquals(enabled, sent.isSetEnableOlapDatetimev2RfPushdown());
+            TQueryOptions received = new TQueryOptions();
+            reader.deserialize(received, writer.serialize(sent));
+            Assertions.assertEquals(enabled, received.isSetEnableOlapDatetimev2RfPushdown());
+            Assertions.assertEquals(enabled, received.isEnableOlapDatetimev2RfPushdown());
+        }
+    }
+
+    @Test
+    public void testForwardDateTimeV2RfPushdown() {
+        String name = SessionVariable.ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN;
+        SessionVariable sender = new SessionVariable();
+        SessionVariable receiver = new SessionVariable();
+        for (boolean enabled : new boolean[] {true, false}) {
+            sender.setEnableOlapDateTimeV2RfPushdown(enabled);
+            receiver.setEnableOlapDateTimeV2RfPushdown(!enabled);
+            Map<String, String> vars = sender.getForwardVariables();
+            Assertions.assertEquals(Boolean.toString(enabled), vars.get(name));
+            Assertions.assertFalse(sender.getQueryOptionVariables().isSetEnableOlapDatetimev2RfPushdown());
+            vars.put("unknown_session_variable", "true");
+            receiver.setForwardedSessionVariables(vars);
+            Assertions.assertEquals(enabled, receiver.isEnableOlapDateTimeV2RfPushdown());
+            vars.remove(name);
+            receiver.setEnableOlapDateTimeV2RfPushdown(!enabled);
+            receiver.setForwardedSessionVariables(vars);
+            Assertions.assertEquals(!enabled, receiver.isEnableOlapDateTimeV2RfPushdown());
+        }
     }
 
     @Test

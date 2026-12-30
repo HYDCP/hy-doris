@@ -377,6 +377,8 @@ struct TQueryOptions {
 
   // HYDCP extension for forwarded queries. Upstream uses 1001 for file_cache_query_limit_percent.
   30000: optional bool report_query_statistics_to_coordinator
+  // HYDCP: derive storage predicates for exact DATETIMEV2(0) to DATETIMEV2(6) runtime filters.
+  30001: optional bool enable_olap_datetimev2_rf_pushdown = false
 }
 
 

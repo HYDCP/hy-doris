@@ -31,6 +31,7 @@
 #include "pipeline/exec/olap_scan_operator.h"
 #include "pipeline/exec/operator.h"
 #include "runtime/types.h"
+#include "util/defer_op.h"
 #include "util/runtime_profile.h"
 #include "vec/exec/scan/scanner_context.h"
 #include "vec/exprs/vcast_expr.h"
@@ -106,7 +107,14 @@ Status ScanLocalState<Derived>::open(RuntimeState* state) {
         RETURN_IF_ERROR(
                 p._common_expr_ctxs_push_down[i]->clone(state, _common_expr_ctxs_push_down[i]));
     }
-    RETURN_IF_ERROR(_acquire_runtime_filter());
+    auto* batch = _initial_rf_batch();
+    // Cloning the stale contexts may fail before the derived scan sees the batch.
+    Defer clear_batch {[batch] {
+        if (batch) {
+            *batch = {};
+        }
+    }};
+    RETURN_IF_ERROR(_acquire_runtime_filter(batch));
     _stale_expr_ctxs.resize(p._stale_expr_ctxs.size());
     for (size_t i = 0; i < _stale_expr_ctxs.size(); i++) {
         RETURN_IF_ERROR(p._stale_expr_ctxs[i]->clone(state, _stale_expr_ctxs[i]));
