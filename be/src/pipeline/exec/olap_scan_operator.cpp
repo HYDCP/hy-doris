@@ -19,6 +19,7 @@
 
 #include <fmt/format.h>
 
+#include <charconv>
 #include <memory>
 #include <numeric>
 
@@ -33,9 +34,12 @@
 #include "olap/tablet_manager.h"
 #include "pipeline/common/runtime_filter_consumer.h"
 #include "pipeline/exec/datetimev2_rf_pushdown.h"
+#include "pipeline/exec/olap_range_partition_pruner.h"
+#include "pipeline/exec/olap_rf_predicate.h"
 #include "pipeline/exec/scan_operator.h"
 #include "pipeline/query_cache/query_cache.h"
 #include "service/backend_options.h"
+#include "util/defer_op.h"
 #include "util/runtime_profile.h"
 #include "util/to_string.h"
 #include "vec/exec/scan/new_olap_scanner.h"
@@ -46,6 +50,25 @@
 #include "vec/functions/in.h"
 
 namespace doris::pipeline {
+
+static bool has_range_pruning(const TOlapScanNode& plan) {
+    return plan.__isset.partition_boundaries && !plan.partition_boundaries.empty() &&
+           plan.__isset.range_pruning_filter_ids && !plan.range_pruning_filter_ids.empty();
+}
+
+Status OlapScanOperatorX::open(RuntimeState* state) {
+    RETURN_IF_ERROR(ScanOperatorX<OlapScanLocalState>::open(state));
+    if (_cache_param.digest.empty() && has_range_pruning(_olap_scan_node)) {
+        _pruner = std::make_shared<OlapRangePartitionPruner>(_olap_scan_node, *_output_tuple_desc);
+    }
+    return Status::OK();
+}
+
+Status OlapScanLocalState::open(RuntimeState* state) {
+    // Includes EOS before scanner creation, failed cloning and cancellation.
+    Defer clear {[this] { _pruned_partitions = {}; }};
+    return Base::open(state);
+}
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     RETURN_IF_ERROR(Base::init(state, info));
@@ -60,6 +83,13 @@ Status OlapScanLocalState::_init_profile() {
     RETURN_IF_ERROR(ScanLocalState<OlapScanLocalState>::_init_profile());
     // Rows read from storage.
     // Include the rows read from doris page cache.
+    _prune_filters =
+            ADD_COUNTER_WITH_LEVEL(_runtime_profile, "RangePruningFiltersApplied", TUnit::UNIT, 1);
+    _prune_partitions = ADD_COUNTER_WITH_LEVEL(_runtime_profile, "PartitionsPrunedByRuntimeFilter",
+                                               TUnit::UNIT, 1);
+    _prune_tablets = ADD_COUNTER_WITH_LEVEL(_runtime_profile, "TabletsPrunedByRuntimeFilter",
+                                            TUnit::UNIT, 1);
+    _prune_time = ADD_TIMER_WITH_LEVEL(_runtime_profile, "RuntimeFilterPartitionPruneTime", 1);
     _scan_rows = ADD_COUNTER(_runtime_profile, "ScanRows", TUnit::UNIT);
     // 1. init segment profile
     _segment_profile.reset(new RuntimeProfile("SegmentIterator"));
@@ -276,14 +306,63 @@ Status OlapScanLocalState::_init_profile() {
     return Status::OK();
 }
 
-InitialRfBatch* OlapScanLocalState::_initial_rf_batch() {
-    if (_enable_datetimev2_rf_pushdown && _parent->cast<Parent>()._cache_param.digest.empty()) {
-        return &_initial_filters;
+static void report_pruning_skips(RuntimeProfile* profile,
+                                 const OlapRangePartitionPruner::Reasons& reasons) {
+    if (reasons.empty()) {
+        return;
     }
-    return nullptr;
+    std::string summary;
+    for (const auto& [reason, count] : reasons) {
+        fmt::format_to(std::back_inserter(summary), "{}{}={}", summary.empty() ? "" : ", ", reason,
+                       count);
+    }
+    profile->add_info_string("RangePruningSkipReason", summary);
 }
 
-void OlapScanLocalState::_collect_datetimev2_filters(DateTimeV2RfPushdown& pushdown) {
+InitialRfBatch* OlapScanLocalState::_initial_rf_batch() {
+    const auto& p = _parent->cast<Parent>();
+    const bool cache_ok = p._cache_param.digest.empty();
+    _can_prune = cache_ok && p._pruner && p._pruner->usable();
+    // A bypass has no batch. Preserve its cause even if acquisition or cloning later fails.
+    if (!cache_ok && has_range_pruning(p._olap_scan_node)) {
+        report_pruning_skips(_runtime_profile.get(), {{"QueryCache", 1}});
+    } else if (p._pruner && !_can_prune) {
+        report_pruning_skips(_runtime_profile.get(), p._pruner->boundary_errors());
+    }
+    _initial_filters.record_outcomes = _can_prune;
+    return (_can_prune || (cache_ok && _enable_datetimev2_rf_pushdown)) ? &_initial_filters
+                                                                        : nullptr;
+}
+
+std::vector<olap_rf::PredicateView> OlapScanLocalState::_inspect_initial_filters() const {
+    const auto& p = _parent->cast<Parent>();
+    std::span<const vectorized::VRuntimeFilterPtr> roots = _initial_filters.roots;
+    std::vector<olap_rf::PredicateView> views;
+    views.reserve(_initial_filters.entries.size());
+    for (const auto& entry : _initial_filters.entries) {
+        auto& view = views.emplace_back();
+        const auto& desc = _consumer_filter_desc(entry.desc_idx);
+        view.ref = olap_rf::probe_slot(desc, p.node_id(), false);
+        if (!view.ref) {
+            view.widening = true;
+            view.ref = olap_rf::probe_slot(desc, p.node_id(), true);
+        }
+        if (!view.ref) {
+            continue;
+        }
+        auto it = p._slot_id_to_slot_desc.find(view.ref->slot_id);
+        if (it != p._slot_id_to_slot_desc.end()) {
+            view.slot = it->second;
+            view.error = olap_rf::validate_group(
+                    desc, *view.slot, roots.subspan(entry.begin, entry.end - entry.begin),
+                    view.widening);
+        }
+    }
+    return views;
+}
+
+void OlapScanLocalState::_collect_datetimev2_filters(
+        DateTimeV2RfPushdown& pushdown, std::span<const olap_rf::PredicateView> views) {
     SCOPED_TIMER(_datetimev2_rf_derive_time);
     auto& p = _parent->cast<Parent>();
     // The parent maps overwrite duplicate names. Only a unique physical slot may narrow
@@ -318,11 +397,15 @@ void OlapScanLocalState::_collect_datetimev2_filters(DateTimeV2RfPushdown& pushd
         return slot;
     };
     std::span<const vectorized::VRuntimeFilterPtr> roots = _initial_filters.roots;
-    for (const auto& entry : _initial_filters.entries) {
+    for (size_t i = 0; i < _initial_filters.entries.size(); ++i) {
+        const auto& entry = _initial_filters.entries[i];
         const auto& desc = _consumer_filter_desc(entry.desc_idx);
-        if (auto* ref = DateTimeV2RfPushdown::probe_slot(desc, p.node_id())) {
+        const auto* ref = views.empty() ? DateTimeV2RfPushdown::probe_slot(desc, p.node_id())
+                                        : (views[i].widening ? views[i].ref : nullptr);
+        if (ref) {
             pushdown.collect(desc, safe_slot(*ref),
-                             roots.subspan(entry.begin, entry.end - entry.begin));
+                             roots.subspan(entry.begin, entry.end - entry.begin),
+                             views.empty() ? std::nullopt : std::optional {views[i].error});
         }
     }
     COUNTER_SET(_datetimev2_rf_candidates, static_cast<int64_t>(pushdown.candidates()));
@@ -365,11 +448,30 @@ Status OlapScanLocalState::_apply_datetimev2_filters(DateTimeV2RfPushdown& pushd
 Status OlapScanLocalState::_process_conjuncts(RuntimeState* state) {
     SCOPED_TIMER(_process_conjunct_timer);
     DateTimeV2RfPushdown pushdown;
-    if (!_initial_filters.roots.empty()) {
-        COUNTER_SET(_datetimev2_rf_binding_miss,
-                    static_cast<int64_t>(_initial_filters.binding_misses));
-        _collect_datetimev2_filters(pushdown);
-        _initial_filters = {};
+    OlapRangePartitionPruner::Decision decision;
+    {
+        Defer clear_batch {[this] { _initial_filters = {}; }};
+        const auto& p = _parent->cast<Parent>();
+        std::vector<olap_rf::PredicateView> views;
+        if (_can_prune) {
+            // The common checks have their own scope outside either feature's timer.
+            views = _inspect_initial_filters();
+            decision.skipped = p._pruner->boundary_errors();
+            if (_prepared) {
+                SCOPED_TIMER(_prune_time);
+                RETURN_IF_ERROR(p._pruner->evaluate(
+                        state, p.node_id(), p._olap_scan_node.range_pruning_filter_ids,
+                        _consumer_filter_descs(), _initial_filters, views, _tablets, decision));
+                COUNTER_SET(_prune_filters, static_cast<int64_t>(decision.applied));
+            }
+            report_pruning_skips(_runtime_profile.get(), decision.skipped);
+        }
+        if (_enable_datetimev2_rf_pushdown && p._cache_param.digest.empty() &&
+            !_initial_filters.roots.empty()) {
+            COUNTER_SET(_datetimev2_rf_binding_miss,
+                        static_cast<int64_t>(_initial_filters.binding_misses));
+            _collect_datetimev2_filters(pushdown, views);
+        }
     }
     RETURN_IF_ERROR(ScanLocalState::_process_conjuncts(state));
     if (pushdown.candidates() != 0) {
@@ -379,6 +481,10 @@ Status OlapScanLocalState::_process_conjuncts(RuntimeState* state) {
         return Status::OK();
     }
     RETURN_IF_ERROR(_build_key_ranges_and_filters());
+    // Publish the skip list only on a successful non-EOS return, including direct callers.
+    if (!ScanLocalState::_eos) {
+        _pruned_partitions = std::move(decision.excluded);
+    }
     return Status::OK();
 }
 
@@ -454,7 +560,59 @@ bool OlapScanLocalState::_storage_no_merge() {
              p._olap_scan_node.enable_unique_key_merge_on_write));
 }
 
+Status OlapScanLocalState::_compact_scan_tasks() {
+    SCOPED_TIMER(_prune_time);
+    auto excluded = std::move(_pruned_partitions);
+    const size_t n = _scan_ranges.size();
+    if (!_prepared || _tablets.size() != n || _read_sources.size() != n) {
+        return Status::InternalError("Inconsistent prepared OLAP scan task counts");
+    }
+    // Validate the complete mapping before moving any task or releasing any snapshot.
+    std::vector<uint8_t> keep(n);
+    std::unordered_set<int64_t> removed;
+    for (size_t i = 0; i < n; ++i) {
+        RETURN_IF_CANCELLED(RuntimeFilterConsumer::_state);
+        const auto& range = _scan_ranges[i];
+        const auto& task = _tablets[i];
+        if (!range || !task.tablet || range->tablet_id != task.tablet->tablet_id()) {
+            return Status::InternalError("OLAP tablet mismatch at task {}", i);
+        }
+        int64_t version;
+        const auto* end = range->version.data() + range->version.size();
+        auto [ptr, ec] = std::from_chars(range->version.data(), end, version);
+        if (ec != std::errc() || ptr != end || version != task.version) {
+            return Status::InternalError("OLAP version mismatch at task {}", i);
+        }
+        const auto id = task.tablet->partition_id();
+        keep[i] = !excluded.contains(id);
+        if (!keep[i]) {
+            removed.insert(id);
+        }
+    }
+    size_t dst = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!keep[i]) {
+            continue;
+        }
+        if (i != dst) {
+            _scan_ranges[dst] = std::move(_scan_ranges[i]);
+            _tablets[dst] = std::move(_tablets[i]);
+            _read_sources[dst] = std::move(_read_sources[i]);
+        }
+        ++dst;
+    }
+    _scan_ranges.resize(dst);
+    _tablets.resize(dst);
+    _read_sources.resize(dst);
+    COUNTER_SET(_prune_partitions, static_cast<int64_t>(removed.size()));
+    COUNTER_SET(_prune_tablets, static_cast<int64_t>(n - dst));
+    return Status::OK();
+}
+
 Status OlapScanLocalState::_init_scanners(std::list<vectorized::VScannerSPtr>* scanners) {
+    if (!_pruned_partitions.empty()) {
+        RETURN_IF_ERROR(_compact_scan_tasks());
+    }
     if (_scan_ranges.empty()) {
         _eos = true;
         _scan_dependency->set_ready();

@@ -42,16 +42,18 @@ inline uint64_t timestamp(std::string_view value) {
 }
 
 inline TRuntimeFilterDesc descriptor(int id, TRuntimeFilterType::type type = TRuntimeFilterType::IN,
-                                     bool cast = true) {
+                                     bool cast = true, int slot_id = 0,
+                                     PrimitiveType type_id = TYPE_DATETIMEV2, int scale = 0,
+                                     bool nullable = true) {
     TExprNode slot;
     TSlotRef ref;
-    ref.__set_slot_id(0);
+    ref.__set_slot_id(slot_id);
     ref.__set_tuple_id(0);
     slot.__set_node_type(TExprNodeType::SLOT_REF);
-    slot.__set_type(create_type_desc(TYPE_DATETIMEV2, -1, 0));
+    slot.__set_type(create_type_desc(type_id, -1, scale));
     slot.__set_num_children(0);
     slot.__set_slot_ref(ref);
-    slot.__set_is_nullable(true);
+    slot.__set_is_nullable(nullable);
     TExpr probe;
     if (cast) {
         TExprNode widening;
@@ -63,6 +65,8 @@ inline TRuntimeFilterDesc descriptor(int id, TRuntimeFilterType::type type = TRu
     }
     probe.nodes.push_back(slot);
     TExpr build;
+    ref.__set_slot_id(0);
+    slot.__set_slot_ref(ref);
     slot.__set_type(probe.nodes.front().type);
     build.nodes.push_back(slot);
     TRuntimeFilterDesc desc;
@@ -115,10 +119,13 @@ protected:
         std::unique_ptr<RuntimeFilterMgr> manager;
         RuntimeProfile profile {"test"};
 
-        explicit Instance(ExecEnv* env, TQueryOptions options = {}) {
+        explicit Instance(ExecEnv* env, TQueryOptions options = {},
+                          const std::vector<TupleDescBuilder::SlotType>& slots = {}) {
             options.__set_query_type(TQueryType::SELECT);
             options.__set_be_exec_version(BeExecVersionManager::get_newest_version());
-            options.__set_runtime_filter_max_in_num(2048);
+            if (!options.__isset.runtime_filter_max_in_num) {
+                options.__set_runtime_filter_max_in_num(2048);
+            }
             // This fixture opens the consumer directly, without a scheduler waiting for late RFs.
             options.__set_runtime_filter_wait_time_ms(0);
             TNetworkAddress coord;
@@ -137,19 +144,29 @@ protected:
             DescriptorTblBuilder builder(&pool);
             TypeDescriptor type(TYPE_DATETIMEV2);
             type.scale = 0;
-            builder.declare_tuple() << std::make_tuple(type, "row_date");
+            auto& tuple = builder.declare_tuple();
+            if (slots.empty()) {
+                tuple << std::make_tuple(type, "row_date");
+            }
+            for (const auto& slot : slots) {
+                tuple << slot;
+            }
             descs = builder.build();
             state->set_desc_tbl(descs);
         }
 
         Status publish(const TRuntimeFilterDesc& desc,
                        const std::vector<uint64_t>& values = {timestamp(BATCH)}) {
-            std::shared_ptr<IRuntimeFilter> producer;
-            RETURN_IF_ERROR(state->register_producer_runtime_filter(desc, &producer));
             auto column = vectorized::ColumnDateTimeV2::create();
             for (auto value : values) {
                 column->insert_value(value);
             }
+            return publish_column(desc, std::move(column));
+        }
+
+        Status publish_column(const TRuntimeFilterDesc& desc, vectorized::ColumnPtr column) {
+            std::shared_ptr<IRuntimeFilter> producer;
+            RETURN_IF_ERROR(state->register_producer_runtime_filter(desc, &producer));
             producer->insert_batch(std::move(column), 0);
             return producer->publish(state.get(), false);
         }

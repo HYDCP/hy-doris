@@ -209,6 +209,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_TYPE = "runtime_filter_type";
     // if the right table is greater than this value in the hash join,  we will ignore IN filter
     public static final String RUNTIME_FILTER_MAX_IN_NUM = "runtime_filter_max_in_num";
+    public static final String ENABLE_OLAP_RUNTIME_FILTER_PARTITION_PRUNE =
+            "enable_olap_runtime_filter_partition_prune";
     public static final String ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN = "enable_olap_datetimev2_rf_pushdown";
 
     public static final String ENABLE_SYNC_RUNTIME_FILTER_SIZE = "enable_sync_runtime_filter_size";
@@ -1338,6 +1340,9 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = RUNTIME_FILTER_MAX_IN_NUM, needForward = true)
     private int runtimeFilterMaxInNum = 1024;
+
+    @VariableMgr.VarAttr(name = ENABLE_OLAP_RUNTIME_FILTER_PARTITION_PRUNE, needForward = true)
+    private boolean enableOlapRuntimeFilterPartitionPrune = false;
 
     @VariableMgr.VarAttr(name = ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN, needForward = true)
     private boolean enableOlapDateTimeV2RfPushdown = false;
@@ -3653,6 +3658,14 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setRuntimeFilterMaxInNum(int runtimeFilterMaxInNum) {
         this.runtimeFilterMaxInNum = runtimeFilterMaxInNum;
+    }
+
+    public boolean isEnableOlapRuntimeFilterPartitionPrune() {
+        return enableOlapRuntimeFilterPartitionPrune;
+    }
+
+    public void setEnableOlapRuntimeFilterPartitionPrune(boolean enable) {
+        enableOlapRuntimeFilterPartitionPrune = enable;
     }
 
     public boolean isEnableOlapDateTimeV2RfPushdown() {

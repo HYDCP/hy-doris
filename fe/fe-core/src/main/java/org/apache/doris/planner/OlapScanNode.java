@@ -172,6 +172,7 @@ public class OlapScanNode extends ScanNode {
     private OlapTable olapTable = null;
     private long totalTabletsNum = 0;
     private long selectedIndexId = -1;
+    private OlapRangePruningPlanner.Snapshot rangePruning;
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
     private long totalBytes = 0;
     // tablet id to single replica bytes
@@ -318,6 +319,7 @@ public class OlapScanNode extends ScanNode {
 
     // only used for UT and Nereids
     public void setSelectedPartitionIds(Collection<Long> selectedPartitionIds) {
+        rangePruning = null;
         this.selectedPartitionIds = selectedPartitionIds;
     }
 
@@ -328,6 +330,7 @@ public class OlapScanNode extends ScanNode {
             long selectedIndexId,
             boolean isPreAggregation,
             String reasonOfPreAggregation) {
+        rangePruning = null;
         this.selectedIndexId = selectedIndexId;
         this.isPreAggregation = isPreAggregation;
         this.reasonOfPreAggregation = reasonOfPreAggregation;
@@ -348,6 +351,7 @@ public class OlapScanNode extends ScanNode {
      * directly.
      */
     public void useBaseIndexId() {
+        rangePruning = null;
         this.selectedIndexId = olapTable.getBaseIndexId();
     }
 
@@ -425,6 +429,7 @@ public class OlapScanNode extends ScanNode {
         } // CHECKSTYLE IGNORE THIS LINE
 
         if (update) {
+            rangePruning = null;
             this.selectedIndexId = selectedIndexId;
             updateSlotUniqueId();
             setIsPreAggregation(isPreAggregation, reasonOfDisable);
@@ -1018,6 +1023,7 @@ public class OlapScanNode extends ScanNode {
             // so the Duplicate table here returns base index directly
             // and the selection logic of materialized view is selected in
             // "MaterializedViewSelector"
+            rangePruning = null;
             selectedIndexId = olapTable.getBaseIndexId();
             if (LOG.isDebugEnabled()) {
                 LOG.debug("The best index will be selected later in mv selector");
@@ -1025,6 +1031,7 @@ public class OlapScanNode extends ScanNode {
             return;
         }
         final RollupSelector rollupSelector = new RollupSelector(analyzer, desc, olapTable);
+        rangePruning = null;
         selectedIndexId = rollupSelector.selectBestRollup(selectedPartitionIds, conjuncts, isPreAggregation);
         updateSlotUniqueId();
         if (LOG.isDebugEnabled()) {
@@ -1035,6 +1042,7 @@ public class OlapScanNode extends ScanNode {
 
     @Override
     protected void createScanRangeLocations() throws UserException {
+        rangePruning = null;
         scanRangeLocations = Lists.newArrayList();
         if (selectedPartitionIds.size() == 0) {
             desc.setCardinality(0);
@@ -1297,6 +1305,7 @@ public class OlapScanNode extends ScanNode {
     // Only called when Coordinator exec in high performance point query
     public List<TScanRangeLocations> lazyEvaluateRangeLocations() throws UserException {
         // Lazy evaluation
+        rangePruning = null;
         selectedIndexId = olapTable.getBaseIndexId();
         // Only key columns
         computeColumnsFilter(olapTable.getBaseSchemaKeyColumns(), olapTable.getPartitionInfo());
@@ -1382,6 +1391,10 @@ public class OlapScanNode extends ScanNode {
         if (!runtimeFilters.isEmpty()) {
             output.append(prefix).append("runtime filters: ");
             output.append(getRuntimeFilterExplainString(false));
+        }
+
+        if (rangePruning != null) {
+            output.append(prefix).append(rangePruning.explain()).append("\n");
         }
 
         String selectedPartitions = getSelectedPartitionIds().stream().sorted()
@@ -1533,6 +1546,9 @@ public class OlapScanNode extends ScanNode {
             keyColumnTypes.clear();
         }
         msg.olap_scan_node = new TOlapScanNode(desc.getId().asInt(), keyColumnNames, keyColumnTypes, isPreAggregation);
+        if (rangePruning != null) {
+            rangePruning.writeTo(msg.olap_scan_node);
+        }
         msg.olap_scan_node.setColumnsDesc(columnsDesc);
         msg.olap_scan_node.setIndexesDesc(indexDesc);
         if (selectedIndexId != -1) {
@@ -1847,6 +1863,9 @@ public class OlapScanNode extends ScanNode {
     public void finalizeForNereids() {
         computeNumNodes();
         computeStatsForNereids();
+        ConnectContext context = ConnectContext.get();
+        rangePruning = context != null && context.getSessionVariable().isEnableOlapRuntimeFilterPartitionPrune()
+                ? OlapRangePruningPlanner.plan(this) : null;
     }
 
     private void computeStatsForNereids() {

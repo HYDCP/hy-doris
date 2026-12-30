@@ -115,6 +115,9 @@ void InitialRfBatch::verify(const std::vector<TRuntimeFilterDesc>& descs,
         }
         if (!bound) {
             binding_misses += entry.end - entry.begin;
+            if (record_outcomes) {
+                outcomes.push_back({entry.desc_idx, entry.filter_id, "BindingMismatch"});
+            }
         }
         return !bound;
     });
@@ -123,19 +126,30 @@ void InitialRfBatch::verify(const std::vector<TRuntimeFilterDesc>& descs,
 Status RuntimeFilterConsumer::_acquire_runtime_filter(InitialRfBatch* out) {
     SCOPED_TIMER(_acquire_runtime_filter_timer);
     InitialRfBatch batch;
+    batch.record_outcomes = out && out->record_outcomes;
     std::vector<vectorized::VRuntimeFilterPtr> vexprs;
     for (size_t i = 0; i < _runtime_filter_descs.size(); ++i) {
         auto runtime_filter = _runtime_filter_ctxs[i].runtime_filter;
         runtime_filter->update_state();
-        if (runtime_filter->is_ready() && !_runtime_filter_ctxs[i].apply_mark) {
+        const auto state = runtime_filter->current_state();
+        if (state == RuntimeFilterState::READY && !_runtime_filter_ctxs[i].apply_mark) {
             const auto begin = vexprs.size();
             RETURN_IF_ERROR(runtime_filter->get_push_expr_ctxs(_probe_ctxs, vexprs, false));
             if (out && vexprs.size() != begin) {
                 batch.entries.push_back({i, runtime_filter->filter_id(), begin, vexprs.size()});
+            } else if (batch.record_outcomes) {
+                const char* reason = runtime_filter->get_disabled()  ? "Disabled"
+                                     : runtime_filter->get_ignored() ? "Ignored"
+                                                                     : "NoExpr";
+                batch.outcomes.push_back({i, runtime_filter->filter_id(), reason});
             }
             _runtime_filter_ctxs[i].apply_mark = true;
         } else if (!_runtime_filter_ctxs[i].apply_mark) {
-            // Runtime filter is timeout.
+            if (batch.record_outcomes) {
+                batch.outcomes.push_back(
+                        {i, runtime_filter->filter_id(),
+                         state == RuntimeFilterState::TIME_OUT ? "Timeout" : "NotReadyAtAcquire"});
+            }
             _is_all_rf_applied = false;
         }
     }

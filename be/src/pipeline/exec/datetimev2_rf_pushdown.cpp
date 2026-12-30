@@ -17,18 +17,15 @@
 
 #include "pipeline/exec/datetimev2_rf_pushdown.h"
 
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 
 #include "exprs/hybrid_set.h"
-#include "gen_cpp/PlanNodes_types.h"
+#include "pipeline/exec/olap_rf_predicate.h"
 #include "runtime/descriptors.h"
-#include "vec/exprs/vcast_expr.h"
-#include "vec/exprs/vdirect_in_predicate.h"
-#include "vec/exprs/vectorized_fn_call.h"
 #include "vec/exprs/vexpr_context.h"
 #include "vec/exprs/vliteral.h"
-#include "vec/exprs/vslot_ref.h"
 
 namespace doris::pipeline {
 namespace {
@@ -36,97 +33,6 @@ namespace {
 using DateTime = DateV2Value<DateTimeV2ValueType>;
 using Root = DateTimeV2RfPushdown::Root;
 using Op = TExprOpcode;
-
-bool is_datetime(const TTypeDesc& type, int scale) {
-    if (type.types.size() != 1) {
-        return false;
-    }
-    const auto& node = type.types.front();
-    return node.type == TTypeNodeType::SCALAR && node.__isset.scalar_type &&
-           node.scalar_type.type == TPrimitiveType::DATETIMEV2 && node.scalar_type.__isset.scale &&
-           node.scalar_type.scale == scale;
-}
-
-// TypeDescriptor intentionally ignores the outer Nullable wrapper.
-bool is_datetime(const TypeDescriptor& type, int scale) {
-    return type.type == TYPE_DATETIMEV2 && type.scale == scale;
-}
-
-bool valid_predicate(const Root& root, SlotId slot_id, Op::type op) {
-    const auto impl = root->get_impl();
-    if (impl->op() != op || impl->node_type() != root->node_type() ||
-        impl->children().size() != (op == Op::FILTER_IN ? 1 : 2)) {
-        return false;
-    }
-    const auto& probe = impl->children().front();
-    if (!dynamic_cast<vectorized::VCastExpr*>(probe.get()) || !is_datetime(probe->type(), 6) ||
-        probe->children().size() != 1) {
-        return false;
-    }
-    auto* slot = dynamic_cast<vectorized::VSlotRef*>(probe->children().front().get());
-    if (!slot || slot->slot_id() != slot_id || !is_datetime(slot->type(), 0)) {
-        return false;
-    }
-    if (op == Op::FILTER_IN) {
-        return impl->node_type() == TExprNodeType::IN_PRED &&
-               dynamic_cast<vectorized::VDirectInPredicate*>(impl.get());
-    }
-    const auto& literal = impl->children()[1];
-    return impl->node_type() == TExprNodeType::BINARY_PRED &&
-           dynamic_cast<vectorized::VectorizedFnCall*>(impl.get()) &&
-           impl->fn().name.function_name == (op == Op::GE ? "ge" : "le") &&
-           dynamic_cast<vectorized::VLiteral*>(literal.get()) && is_datetime(literal->type(), 6);
-}
-
-std::string_view validate_group(const TRuntimeFilterDesc& desc, const SlotDescriptor* slot,
-                                std::span<const Root> roots) {
-    if (!slot) {
-        return "UnsafeColumn";
-    }
-    if (desc.src_expr.nodes.empty() || !is_datetime(desc.src_expr.nodes.front().type, 6)) {
-        return "UnsupportedType";
-    }
-    if (desc.__isset.null_aware && desc.null_aware) {
-        return "NullAware";
-    }
-    int lower = 0;
-    int upper = 0;
-    int in = 0;
-    for (const auto& root : roots) {
-        const auto node = root->get_impl()->node_type();
-        if (node == TExprNodeType::NULL_AWARE_IN_PRED ||
-            node == TExprNodeType::NULL_AWARE_BINARY_PRED) {
-            return "NullAware";
-        }
-        if (node == TExprNodeType::BLOOM_PRED) {
-            return "Bloom";
-        }
-        const auto op = root->op();
-        if ((op != Op::GE && op != Op::LE && op != Op::FILTER_IN) ||
-            !valid_predicate(root, slot->id(), op)) {
-            return "InvalidStructure";
-        }
-        lower += op == Op::GE;
-        upper += op == Op::LE;
-        in += op == Op::FILTER_IN;
-    }
-    if (desc.type == TRuntimeFilterType::IN || desc.type == TRuntimeFilterType::IN_OR_BLOOM) {
-        if (roots.size() != 1 || in != 1) {
-            return "InvalidStructure";
-        }
-    } else if (desc.type == TRuntimeFilterType::MIN_MAX) {
-        const auto kind =
-                desc.__isset.min_max_type ? desc.min_max_type : TMinMaxRuntimeFilterType::MIN_MAX;
-        if (in != 0 || !((kind == TMinMaxRuntimeFilterType::MIN && lower == 1 && upper == 0) ||
-                         (kind == TMinMaxRuntimeFilterType::MAX && lower == 0 && upper == 1) ||
-                         (kind == TMinMaxRuntimeFilterType::MIN_MAX && lower == 1 && upper == 1))) {
-            return "InvalidStructure";
-        }
-    } else {
-        return "UnsupportedType";
-    }
-    return {};
-}
 
 bool read_bound(const Root& root, DateTime& value) {
     const auto& literal =
@@ -148,27 +54,31 @@ bool read_bound(const Root& root, DateTime& value) {
 } // namespace
 
 const TSlotRef* DateTimeV2RfPushdown::probe_slot(const TRuntimeFilterDesc& desc, int node_id) {
-    auto it = desc.planId_to_target_expr.find(node_id);
-    if (it == desc.planId_to_target_expr.end() || it->second.nodes.size() != 2) {
-        return nullptr;
-    }
-    const auto& cast = it->second.nodes[0];
-    const auto& slot = it->second.nodes[1];
-    if (cast.node_type != TExprNodeType::CAST_EXPR || cast.num_children != 1 ||
-        !is_datetime(cast.type, 6) || slot.node_type != TExprNodeType::SLOT_REF ||
-        slot.num_children != 0 || !slot.__isset.slot_ref || !is_datetime(slot.type, 0)) {
-        return nullptr;
-    }
-    return &slot.slot_ref;
+    return olap_rf::probe_slot(desc, node_id, true);
 }
 
 void DateTimeV2RfPushdown::collect(const TRuntimeFilterDesc& desc, const SlotDescriptor* slot,
-                                   std::span<const Root> roots) {
+                                   std::span<const Root> roots,
+                                   std::optional<std::string_view> checked) {
     _candidates += roots.size();
     auto& group = _groups.emplace_back();
     group.slot = slot;
     group.count = roots.size();
-    group.skip_reason = validate_group(desc, slot, roots);
+    if (!slot) {
+        group.skip_reason = "UnsafeColumn";
+        return;
+    }
+    group.skip_reason = checked ? *checked : olap_rf::validate_group(desc, *slot, roots, true);
+    // Null-safe equality is eligible for range pruning, but never for storage derivation.
+    if (group.skip_reason != "UnsupportedType" &&
+        ((desc.__isset.null_aware && desc.null_aware) ||
+         std::any_of(roots.begin(), roots.end(), [](const auto& root) {
+             auto node = root->get_impl()->node_type();
+             return node == TExprNodeType::NULL_AWARE_IN_PRED ||
+                    node == TExprNodeType::NULL_AWARE_BINARY_PRED;
+         }))) {
+        group.skip_reason = "NullAware";
+    }
     if (group.skip_reason.empty()) {
         for (size_t i = 0; i < roots.size(); ++i) {
             group.roots[i] = roots[i];
@@ -282,7 +192,7 @@ Status DateTimeV2RfPushdown::apply(const vectorized::VExprContextSPtrs& conjunct
         for (size_t i = 0; matches && i < group.count; ++i) {
             const auto& root = group.roots[i];
             matches = visible.at(root.get()) == 1 && root->op() == group.ops[i] &&
-                      valid_predicate(root, group.slot->id(), group.ops[i]);
+                      olap_rf::valid_predicate(root, *group.slot, group.ops[i], true);
         }
         if (!matches) {
             _skipped["PostNormalizeMismatch"] += group.count;

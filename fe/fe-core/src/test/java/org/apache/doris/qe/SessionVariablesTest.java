@@ -152,6 +152,23 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testPartitionPruningIndependentOfDateTimeV2Pushdown() {
+        SessionVariable sender = new SessionVariable();
+        SessionVariable receiver = new SessionVariable();
+        Assertions.assertFalse(sender.isEnableOlapRuntimeFilterPartitionPrune());
+        for (boolean pruning : new boolean[] {true, false}) {
+            for (boolean pushdown : new boolean[] {false, true}) {
+                sender.setEnableOlapRuntimeFilterPartitionPrune(pruning);
+                sender.setEnableOlapDateTimeV2RfPushdown(pushdown);
+                receiver.setForwardedSessionVariables(sender.getForwardVariables());
+                Assertions.assertEquals(pruning, receiver.isEnableOlapRuntimeFilterPartitionPrune());
+                Assertions.assertEquals(pushdown, receiver.isEnableOlapDateTimeV2RfPushdown());
+                Assertions.assertEquals(pushdown, receiver.toThrift().isSetEnableOlapDatetimev2RfPushdown());
+            }
+        }
+    }
+
+    @Test
     public void testForwardDateTimeV2RfPushdown() {
         String name = SessionVariable.ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN;
         SessionVariable sender = new SessionVariable();
