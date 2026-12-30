@@ -19,6 +19,10 @@
 
 #include <memory>
 
+#ifdef BE_TEST
+#include "cpp/sync_point.h"
+#endif
+
 #include "common/status.h"
 #include "pipeline/exec/operator.h"
 #include "vec/columns/column_nullable.h"
@@ -168,6 +172,9 @@ void SetSourceOperatorX<is_intersect>::_add_result_columns(
                         : column;
         if (data.is_column_string64()) {
             // Range insertion supports narrowing to String and checks the output size.
+#ifdef BE_TEST
+            TEST_SYNC_POINT("SetBuild::copy_wide");
+#endif
             dst->insert_range_from(column, it->row_num, 1);
         } else {
             dst->insert_from(column, it->row_num);

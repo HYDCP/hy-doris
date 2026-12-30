@@ -23,6 +23,12 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef BE_TEST
+#include <exception>
+
+#include "cpp/sync_point.h"
+#endif
+
 #include "common/status.h"
 #include "pipeline/exec/set_sink_operator.h"
 #include "runtime/runtime_state.h"
@@ -37,6 +43,18 @@
 
 namespace doris::vectorized {
 constexpr size_t CHECK_FRECUENCY = 65536;
+
+#ifdef BE_TEST
+// Throw only after SyncPoint has restored its lock and callback accounting.
+inline void set_build_test_point(const char* name) {
+    std::exception_ptr failure;
+    TEST_SYNC_POINT_CALLBACK(name, &failure);
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+#endif
+
 template <class HashTableContext, bool is_intersect>
 struct HashTableBuild {
     template <typename Parent>
@@ -57,6 +75,9 @@ struct HashTableBuild {
                     ctx.arena.clear();
                     std::vector<StringRef>().swap(ctx.stored_keys);
                     std::vector<size_t>().swap(ctx.hash_values);
+#ifdef BE_TEST
+                    TEST_SYNC_POINT("SetBuild::release_temp");
+#endif
                 });
                 RETURN_IF_ERROR(_init_wide_set_keys(ctx));
                 if (wide_key_rows != nullptr) {
@@ -73,6 +94,9 @@ private:
     // Use the same row encoding as ordinary probing, regardless of the batch
     // serialization threshold. Keep Nullable wrappers for the null markers.
     Status _init_wide_set_keys(SetSerializedHashTableContext& ctx) {
+#ifdef BE_TEST
+        TEST_SYNC_POINT("SetBuild::init_wide_keys");
+#endif
         constexpr size_t cancel_bytes = 64ULL * 1024 * 1024;
         size_t bytes_since_check = 0;
         RETURN_IF_CANCELLED(_state);
@@ -89,7 +113,13 @@ private:
         }
         RETURN_IF_CANCELLED(_state);
         ctx.keys = ctx.stored_keys.data();
+#ifdef BE_TEST
+        TEST_SYNC_POINT("SetBuild::before_hash");
+#endif
         ctx.init_hash_values(_rows);
+#ifdef BE_TEST
+        TEST_SYNC_POINT("SetBuild::after_hash");
+#endif
         RETURN_IF_CANCELLED(_state);
         return Status::OK();
     }
@@ -111,6 +141,11 @@ private:
                 RETURN_IF_CANCELLED(_state);
             }
             hash_table_ctx.lazy_emplace(key_getter, k, creator, creator_for_null_key);
+#ifdef BE_TEST
+            if (k == 0) {
+                set_build_test_point("SetBuild::first_insert");
+            }
+#endif
         }
         return Status::OK();
     }

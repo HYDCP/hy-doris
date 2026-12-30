@@ -106,6 +106,9 @@ Status append_batch(vectorized::MutableBlock& pending, vectorized::Block& input,
         }
     }
     if (wide) {
+#ifdef BE_TEST
+        vectorized::set_build_test_point("SetBuild::merge_wide");
+#endif
         return pending.merge_ignore_overflow(aligned ? *aligned : input);
     }
     return pending.merge(input);
@@ -215,6 +218,9 @@ template <bool is_intersect>
 Status SetSinkOperatorX<is_intersect>::_restore_string(vectorized::ColumnPtr& column,
                                                        RuntimeState* state) {
     using namespace vectorized;
+#ifdef BE_TEST
+    set_build_test_point("SetBuild::restore_string");
+#endif
     // Mutate recursively before taking any references to the nested column or null map.
     auto owner = IColumn::mutate(std::move(column));
     auto* nullable = owner->is_nullable() ? &assert_cast<ColumnNullable&>(*owner) : nullptr;
@@ -235,6 +241,11 @@ Status SetSinkOperatorX<is_intersect>::_restore_string(vectorized::ColumnPtr& co
         total += static_cast<uint32_t>(cur - prev);
         ends[i] = total;
         prev = cur;
+#ifdef BE_TEST
+        if (i == 0) {
+            TEST_SYNC_POINT("SetBuild::first_offset");
+        }
+#endif
     }
     if (total != src.get_chars().size()) {
         return Status::InternalError("Invalid Set build string offsets: expected {} bytes, got {}",

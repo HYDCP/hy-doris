@@ -32,6 +32,11 @@ import org.apache.thrift.transport.TMemoryBuffer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
 public class SetOperationBuildGuardTest extends TestWithFeService {
     @Test
     public void testSetOperationBuildGuard() throws Exception {
@@ -68,29 +73,51 @@ public class SetOperationBuildGuardTest extends TestWithFeService {
 
     @Test
     public void testSetOperationBuildGuardWireId() throws Exception {
-        // Write IDs directly so a coordinated renumbering of both getters and setters cannot pass.
-        for (int bits = 0; bits < 4; bits++) {
-            for (Boolean guard : new Boolean[] {null, false, true}) {
-                TBinaryProtocol wire = new TBinaryProtocol(new TMemoryBuffer(64));
-                wire.writeStructBegin(new TStruct("TQueryOptions"));
-                for (short id = 30000; id <= 30002; id++) {
-                    if (id == 30002 && guard == null) {
-                        continue;
+        // The BE test consumes each raw struct followed by its Java binding round trip.
+        // A 30002-only binding must skip the unknown 30001 without losing explicit false.
+        ByteArrayOutputStream fixture = new ByteArrayOutputStream();
+        TSerializer serializer = new TSerializer(new TBinaryProtocol.Factory());
+        Boolean[] states = {null, false, true};
+        for (Boolean report : states) {
+            for (Boolean pushdown : states) {
+                for (Boolean guard : states) {
+                    TMemoryBuffer buffer = new TMemoryBuffer(64);
+                    TBinaryProtocol wire = new TBinaryProtocol(buffer);
+                    wire.writeStructBegin(new TStruct("TQueryOptions"));
+                    writeOptionalBool(wire, (short) 30000, report);
+                    writeOptionalBool(wire, (short) 30001, pushdown);
+                    writeOptionalBool(wire, (short) 30002, guard);
+                    wire.writeFieldStop();
+                    wire.writeStructEnd();
+                    fixture.write(buffer.getArray(), 0, buffer.length());
+
+                    TQueryOptions received = new TQueryOptions();
+                    received.read(wire);
+                    Assertions.assertEquals(report != null, received.isSetReportQueryStatisticsToCoordinator());
+                    if (report != null) {
+                        Assertions.assertEquals(report.booleanValue(), received.isReportQueryStatisticsToCoordinator());
                     }
-                    wire.writeFieldBegin(new TField("", TType.BOOL, id));
-                    wire.writeBool(id == 30002 ? guard : (bits & (1 << (id - 30000))) != 0);
-                    wire.writeFieldEnd();
-                }
-                wire.writeFieldStop();
-                wire.writeStructEnd();
-                TQueryOptions received = new TQueryOptions();
-                received.read(wire);
-                Assertions.assertEquals((bits & 1) != 0, received.isReportQueryStatisticsToCoordinator());
-                Assertions.assertEquals(guard != null, received.isSetEnableSetOperationBuildGuard());
-                if (guard != null) {
-                    Assertions.assertEquals(guard.booleanValue(), received.isEnableSetOperationBuildGuard());
+                    Assertions.assertEquals(guard != null, received.isSetEnableSetOperationBuildGuard());
+                    if (guard != null) {
+                        Assertions.assertEquals(guard.booleanValue(), received.isEnableSetOperationBuildGuard());
+                    }
+                    fixture.write(serializer.serialize(received));
                 }
             }
+        }
+
+        // For the paired FE/BE run use a fresh file in the test output directory.
+        String output = System.getenv("DORIS_SET_GUARD_WIRE_FILE");
+        if (output != null && !output.isEmpty()) {
+            Files.write(Path.of(output), fixture.toByteArray(), StandardOpenOption.CREATE_NEW);
+        }
+    }
+
+    private static void writeOptionalBool(TBinaryProtocol wire, short id, Boolean value) throws Exception {
+        if (value != null) {
+            wire.writeFieldBegin(new TField("", TType.BOOL, id));
+            wire.writeBool(value);
+            wire.writeFieldEnd();
         }
     }
 }

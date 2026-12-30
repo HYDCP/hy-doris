@@ -61,26 +61,29 @@ suite("test_set_operation_large_string", "p2,nonConcurrent") {
     sql "SET enable_profile = true"
     sql "SET profile_level = 2"
     def profiles = new ProfileAction(context)
-    def checkProfile = { String token, String mode, int inputRows, boolean serialized ->
-        String profile = ""
-        for (int retry = 0; retry < 30; ++retry) {
-            def item = profiles.getProfileList().find { it["Sql Statement"].toString().contains(token) }
-            if (item != null) {
-                profile = profiles.getProfile(item["Profile ID"].toString())
-                if (profile.contains("SetBuildMode: ") && profile.contains("WideSerializedKeyRows: ")) {
-                    logger.info("Set build query ${item['Profile ID']} token ${token}")
-                    break
-                }
-            }
-            sleep(1000)
-        }
-        // Read each sink separately. Summing fragments could hide a distributed
-        // build where no individual string column crossed the 32-bit limit.
+    // ProfileAction flattens indentation. Start at actual operator headers, including
+    // sinks that failed to report SetBuildMode, and stop at the next profile node.
+    def readSinks = { String profile ->
         def lines = profile.readLines().collect { it.trim() }
         def sinks = []
+        String fragment = null
+        String pipeline = null
+        String task = null
         lines.eachWithIndex { String line, int index ->
-            if (line.startsWith("- SetBuildMode: ")) {
-                assertEquals("- SetBuildMode: " + mode, line)
+            if (line ==~ /Fragment \d+:.*/) {
+                fragment = line.split(":")[0]
+                pipeline = null
+                task = null
+            } else if (line.startsWith("Pipeline :")) {
+                pipeline = line
+                task = null
+            } else if (line.startsWith("PipelineTask (index=")) {
+                task = line.split(":")[0]
+            } else if (line.startsWith("SET_SINK_OPERATOR (") || line.startsWith("SET_PROBE_SINK_OPERATOR (")) {
+                def node = line =~ /\(id=(\d+)/
+                def host = (pipeline ?: "") =~ /\(host=(.+)\):/
+                assertTrue(fragment != null && task != null && host.find() && node.find(),
+                        "Missing Set operator identity: " + [fragment, pipeline, task, line])
                 def fields = [:]
                 for (int i = index + 1; i < lines.size() && lines[i].startsWith("- "); ++i) {
                     def parts = lines[i].substring(2).split(": ", 2)
@@ -88,23 +91,66 @@ suite("test_set_operation_large_string", "p2,nonConcurrent") {
                         fields[parts[0]] = parts[1]
                     }
                 }
-                sinks << fields
+                sinks << [build: line.startsWith("SET_SINK_OPERATOR"), fields: fields,
+                          location: [fragment, host.group(1), node.group(1)], task: [pipeline, task]]
             }
         }
-        def counter = { String value ->
-            if (value == null) {
-                return -1
+        return sinks
+    }
+
+    def counter = { String value ->
+        // UNIT counters above 1000 are printed as e.g. 4.21K (4210).
+        def exact = value =~ /\((\d+)\)$/
+        return exact.find() ? exact.group(1).toLong() : value.toLong()
+    }
+    def checkProfile = { String token, String mode, int inputRows, boolean serialized ->
+        def builds = []
+        def probes = []
+        String queryId = null
+        def required = ["SetBuildMode", "InputRows", "WideStringConvertedCols", "WideSerializedKeyRows"]
+        for (int retry = 0; retry < 30; ++retry) {
+            if (queryId == null) {
+                def item = profiles.getProfileList().find { it["Sql Statement"].toString().contains(token) }
+                queryId = item?.get("Profile ID")?.toString()
             }
-            // RuntimeProfile.printCounter prints large UNIT values as e.g. 4.21K (4210).
-            def exact = value =~ /\((\d+)\)$/
-            return exact.find() ? exact.group(1).toInteger() : value.toInteger()
+            if (queryId != null) {
+                def profile = profiles.getProfile(queryId)
+                if (profile.contains("Execution Profile " + queryId)) {
+                    def sinks = readSinks(profile)
+                    builds = sinks.findAll { it.build }
+                    probes = sinks.findAll { !it.build }
+                    // Each query below has exactly one binary Set operation.
+                    if (builds && builds.countBy { it.location } == probes.countBy { it.location } &&
+                            builds.every { it.fields.keySet().containsAll(required) } &&
+                            builds.any { counter(it.fields.InputRows) == inputRows }) {
+                        break
+                    }
+                }
+            }
+            sleep(1000)
         }
-        assertTrue(sinks.any { fields ->
-            fields.SetWideMergeEligible == (mode == "NORMAL").toString() &&
-                    counter(fields.InputRows) == inputRows &&
-                    counter(fields.WideStringConvertedCols) == (inputRows > 4096 ? 1 : 0) &&
-                    counter(fields.WideSerializedKeyRows) == (serialized ? inputRows : 0)
-        }, "Missing single-instance evidence for " + token)
+        assertTrue(!builds.isEmpty(), "No Set build profile for " + token)
+        assertEquals(probes.countBy { it.location }, builds.countBy { it.location })
+        assertEquals(builds.size(), builds.collect { [it.location, it.task] }.toSet().size())
+        int fullBuilds = 0
+        builds.each { sink ->
+            def fields = sink.fields
+            logger.info("Set build query {} location {} task {} fields {}", queryId, sink.location, sink.task, fields)
+            assertTrue(fields.keySet().containsAll(required), "Incomplete Set profile for " + queryId)
+            assertEquals(mode, fields.SetBuildMode)
+            long rows = counter(fields.InputRows)
+            if (rows == 0) {
+                assertTrue(!fields.containsKey("SetWideMergeEligible"))
+            } else {
+                // Never sum several narrow builds to reach the expected child-0 size.
+                assertEquals(inputRows as long, rows)
+                assertEquals((mode == "NORMAL").toString(), fields.SetWideMergeEligible)
+                ++fullBuilds
+            }
+            assertEquals(rows >= 4096 ? 1L : 0L, counter(fields.WideStringConvertedCols))
+            assertEquals(serialized ? rows : 0L, counter(fields.WideSerializedKeyRows))
+        }
+        assertEquals(1, fullBuilds)
     }
     def checkTable = { String table, int rows ->
         def counts = sql """SELECT COUNT(*), COUNT(DISTINCT id), COUNT(v), SUM(LENGTH(v))
@@ -159,8 +205,26 @@ suite("test_set_operation_large_string", "p2,nonConcurrent") {
         checkProfile(token, "NORMAL", 4210, false)
     }
 
+    def checkNullableIntersect = { int rows ->
+        String token = UUID.randomUUID().toString()
+        def result = sql """
+            SELECT '${token}', COUNT(*), COUNT(v), COUNT(DISTINCT LEFT(v, 6)),
+                   SUM(IF(v = CONCAT(LEFT(v, 6), REPEAT('x', 1048564), LEFT(v, 6)), 1, 0))
+            FROM (
+                SELECT v FROM test_set_op_nullable
+                INTERSECT
+                SELECT v FROM test_set_op_nullable
+            ) r
+        """
+        // The two additional NULL inputs collapse to one distinct result.
+        assertEquals([rows == 4212 ? 4211L : 4210L, 4210L, 4210L, 4210L],
+                result[0].drop(1).collect { it as long })
+        checkProfile(token, "NORMAL", rows, true)
+    }
+    checkNullableIntersect(4210)
     sql "INSERT INTO test_set_op_nullable VALUES (4210, NULL), (4211, NULL)"
     checkTable("test_set_op_nullable", 4212)
+    checkNullableIntersect(4212)
     checkDifference("test_set_op_nullable", false, true, false)
     checkDifference("test_set_op_nullable", true, true, false)
     checkDifference("test_set_op_nullable", false, true, true)
@@ -193,6 +257,15 @@ suite("test_set_operation_large_string", "p2,nonConcurrent") {
         ) r
     """
     small("/*+ SET_VAR(enable_set_operation_build_guard=true) */", "GUARD_SESSION")
+    small("", "NORMAL")
+    def connection = sql "SELECT CONNECTION_ID()"
+    def hintError = guarded.replace("SELECT COUNT(*)",
+            "SELECT /*+ SET_VAR(enable_set_operation_build_guard=true) */ COUNT(*)")
+    test {
+        sql hintError
+        exception "Set build guard"
+    }
+    assertEquals(connection, sql("SELECT CONNECTION_ID()"))
     small("", "NORMAL")
     sql "SET enable_set_operation_build_guard = true"
     try {
