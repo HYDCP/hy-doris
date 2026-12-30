@@ -104,8 +104,12 @@ void InitialRfBatch::verify(const std::vector<TRuntimeFilterDesc>& descs,
                             const vectorized::VExprContextSPtrs& conjuncts) {
     // Never infer ownership from a nearby expression: keep only independently verified groups.
     std::erase_if(entries, [&](const Entry& entry) {
+        // The consumer records only non-empty slices of its own append-only root vector.
+        DCHECK_LT(entry.desc_idx, descs.size());
+        DCHECK_LT(entry.begin, entry.end);
+        DCHECK_LE(entry.end, roots.size());
         bool bound = descs[entry.desc_idx].filter_id == entry.filter_id &&
-                     base + entry.end <= conjuncts.size();
+                     base <= conjuncts.size() && entry.end <= conjuncts.size() - base;
         for (size_t i = entry.begin; bound && i < entry.end; ++i) {
             bound = conjuncts[base + i]->root() == roots[i];
         }

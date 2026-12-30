@@ -317,10 +317,9 @@ void OlapScanLocalState::_collect_datetimev2_filters(DateTimeV2RfPushdown& pushd
         }
         return slot;
     };
-    const auto& descs = p.runtime_filter_descs();
     std::span<const vectorized::VRuntimeFilterPtr> roots = _initial_filters.roots;
     for (const auto& entry : _initial_filters.entries) {
-        const auto& desc = descs[entry.desc_idx];
+        const auto& desc = _consumer_filter_desc(entry.desc_idx);
         if (auto* ref = DateTimeV2RfPushdown::probe_slot(desc, p.node_id())) {
             pushdown.collect(desc, safe_slot(*ref),
                              roots.subspan(entry.begin, entry.end - entry.begin));

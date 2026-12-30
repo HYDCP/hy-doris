@@ -66,6 +66,10 @@ protected:
     Status _register_runtime_filter(bool need_local_merge);
     // Get all arrived runtime filters at Open phase.
     Status _acquire_runtime_filter(InitialRfBatch* out = nullptr);
+    // Resolve InitialRfBatch indices against the same snapshot used for registration and binding.
+    const TRuntimeFilterDesc& _consumer_filter_desc(size_t index) const {
+        return _runtime_filter_descs[index];
+    }
     // Append late-arrival runtime filters to the vconjunct_ctx.
     Status _append_rf_into_conjuncts(const std::vector<vectorized::VRuntimeFilterPtr>& vexprs);
 

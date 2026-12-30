@@ -384,7 +384,7 @@ TEST_F(DateTimeV2RfPushdownTest, DeclaredAndActualNullAwareness) {
                 vectorized::ColumnNullable::create(std::move(column), std::move(null_map)), 0);
         ASSERT_TRUE(producer->publish(scan.state.get(), false).ok());
         // Independently exercise the actual NULL_AWARE node even if the plan lost the flag.
-        scan.op->_runtime_filter_descs[0].__set_null_aware(false);
+        scan.local->_runtime_filter_descs[0].__set_null_aware(false);
         ASSERT_TRUE(scan.open().ok());
         scan.check_profile(1, 0, "NullAware=1");
         EXPECT_TRUE(scan.range().is_whole_value_range());
@@ -482,6 +482,32 @@ TEST_F(DateTimeV2RfPushdownTest, SameColumnIntersectionAndEarlyEos) {
                 EXPECT_TRUE(scan.local->_olap_filters.empty());
             }
         }
+    }
+}
+
+TEST_F(DateTimeV2RfPushdownTest, FirstSkipReasonSurvivesEarlyEos) {
+    for (bool during_normalization : {true, false}) {
+        SCOPED_TRACE(during_normalization);
+        auto direct = descriptor(1, TRuntimeFilterType::IN, false);
+        // A disjoint direct IN empties the range during normalization. A widened IN
+        // empties the same range when the first eligible group is applied instead.
+        auto disjoint = descriptor(2, TRuntimeFilterType::IN, !during_normalization);
+        auto rejected = descriptor(3, TRuntimeFilterType::MIN_MAX);
+        rejected.__set_null_aware(true);
+        auto pending = descriptor(4);
+        Scan scan(&_env, enabled());
+        ASSERT_TRUE(scan.init({direct, disjoint, rejected, pending}).ok());
+        ASSERT_TRUE(scan.publish(direct).ok());
+        ASSERT_TRUE(scan.publish(disjoint, {timestamp("2026-12-29 15:15:00")}).ok());
+        ASSERT_TRUE(scan.publish(rejected).ok());
+        ASSERT_TRUE(scan.publish(pending).ok());
+        ASSERT_TRUE(scan.acquire().ok());
+        ASSERT_TRUE(scan.local->_process_conjuncts(scan.state.get()).ok());
+        EXPECT_TRUE(scan.local->_eos.load());
+        EXPECT_TRUE(scan.range().is_empty_value_range());
+        EXPECT_EQ(nullptr, scan.local->_scan_dependency->is_blocked_by(nullptr));
+        scan.check_profile(during_normalization ? 3 : 4, during_normalization ? 0 : 1,
+                           "EarlyEos=1, NullAware=2");
     }
 }
 
@@ -741,6 +767,20 @@ TEST_F(DateTimeV2RfPushdownTest, StaticRangesAndRandomizedReference) {
     }
 }
 
+TEST_F(DateTimeV2RfPushdownTest, CollectUsesBoundConsumerDescriptor) {
+    auto desc = descriptor(1);
+    Scan scan(&_env, enabled());
+    ASSERT_TRUE(scan.init({desc}).ok());
+    ASSERT_TRUE(scan.publish(desc).ok());
+    ASSERT_TRUE(scan.acquire().ok());
+    // The parent plan is not the descriptor snapshot against which the batch was verified.
+    scan.op->_runtime_filter_descs[0].__set_null_aware(true);
+    ASSERT_TRUE(scan.local->_process_conjuncts(scan.state.get()).ok());
+    scan.check_profile(1, 1);
+    ASSERT_EQ(1, scan.range().get_fixed_value_size());
+    EXPECT_EQ(timestamp(BATCH), scan.range().get_fixed_value_set().begin()->to_date_int_val());
+}
+
 TEST_F(DateTimeV2RfPushdownTest, BadMetadataAndBinding) {
     auto desc = descriptor(4);
     for (int mode = 0; mode < 5; ++mode) {
@@ -752,12 +792,12 @@ TEST_F(DateTimeV2RfPushdownTest, BadMetadataAndBinding) {
         } else if (mode == 1) {
             scan.op->_colname_to_slot_id.at("row_date") = 2;
         } else if (mode == 2) {
-            scan.op->_runtime_filter_descs[0]
+            scan.local->_runtime_filter_descs[0]
                     .planId_to_target_expr.at(SCAN_NODE)
                     .nodes.back()
                     .slot_ref.tuple_id = 22;
         } else if (mode == 3) {
-            scan.op->_runtime_filter_descs[0].src_expr.nodes[0].type =
+            scan.local->_runtime_filter_descs[0].src_expr.nodes[0].type =
                     create_type_desc(TYPE_DATETIMEV2, -1, 3);
         } else {
             auto* tuple = scan.descs->get_tuple_descriptor(0);

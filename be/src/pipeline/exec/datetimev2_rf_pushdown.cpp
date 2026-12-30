@@ -249,30 +249,29 @@ Status DateTimeV2RfPushdown::_apply_bounds(const Group& group, Range& target) {
 Status DateTimeV2RfPushdown::apply(const vectorized::VExprContextSPtrs& conjuncts,
                                    const vectorized::VExprContextSPtrs& common,
                                    const Lookup& lookup, int max_conditions, bool& eos) {
-    if (eos) {
-        _skipped["EarlyEos"] += _candidates;
-        return Status::OK();
-    }
     // Normalize may move a wrapper to common. A stale or duplicated root cannot be used.
     std::unordered_map<const vectorized::VExpr*, size_t> visible;
-    for (const auto& group : _groups) {
-        if (group.skip_reason.empty()) {
-            for (size_t i = 0; i < group.count; ++i) {
-                visible.emplace(group.roots[i].get(), 0);
+    if (!eos) {
+        for (const auto& group : _groups) {
+            if (group.skip_reason.empty()) {
+                for (size_t i = 0; i < group.count; ++i) {
+                    visible.emplace(group.roots[i].get(), 0);
+                }
+            }
+        }
+        for (const auto* list : {&conjuncts, &common}) {
+            for (const auto& ctx : *list) {
+                auto it = visible.find(ctx->root().get());
+                if (it != visible.end()) {
+                    ++it->second;
+                }
             }
         }
     }
-    for (const auto* list : {&conjuncts, &common}) {
-        for (const auto& ctx : *list) {
-            auto it = visible.find(ctx->root().get());
-            if (it != visible.end()) {
-                ++it->second;
-            }
-        }
-    }
     for (const auto& group : _groups) {
+        // EOS only explains candidates that had not already been rejected during collect().
         if (eos || !group.skip_reason.empty()) {
-            _skipped[eos ? "EarlyEos" : group.skip_reason] += group.count;
+            _skipped[group.skip_reason.empty() ? "EarlyEos" : group.skip_reason] += group.count;
             continue;
         }
         auto* target = lookup(*group.slot);
