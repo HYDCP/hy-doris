@@ -209,6 +209,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_TYPE = "runtime_filter_type";
     // if the right table is greater than this value in the hash join,  we will ignore IN filter
     public static final String RUNTIME_FILTER_MAX_IN_NUM = "runtime_filter_max_in_num";
+    public static final String ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN = "enable_olap_datetimev2_rf_pushdown";
 
     public static final String ENABLE_SYNC_RUNTIME_FILTER_SIZE = "enable_sync_runtime_filter_size";
 
@@ -1337,6 +1338,9 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = RUNTIME_FILTER_MAX_IN_NUM, needForward = true)
     private int runtimeFilterMaxInNum = 1024;
+
+    @VariableMgr.VarAttr(name = ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN, needForward = true)
+    private boolean enableOlapDateTimeV2RfPushdown = false;
 
     @VariableMgr.VarAttr(name = ENABLE_SYNC_RUNTIME_FILTER_SIZE, needForward = true)
     private boolean enableSyncRuntimeFilterSize = true;
@@ -3651,6 +3655,14 @@ public class SessionVariable implements Serializable, Writable {
         this.runtimeFilterMaxInNum = runtimeFilterMaxInNum;
     }
 
+    public boolean isEnableOlapDateTimeV2RfPushdown() {
+        return enableOlapDateTimeV2RfPushdown;
+    }
+
+    public void setEnableOlapDateTimeV2RfPushdown(boolean enable) {
+        enableOlapDateTimeV2RfPushdown = enable;
+    }
+
     public void setEnableLocalShuffle(boolean enableLocalShuffle) {
         this.enableLocalShuffle = enableLocalShuffle;
     }
@@ -4384,6 +4396,9 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setRuntimeFilterWaitTimeMs(runtimeFilterWaitTimeMs);
         tResult.setRuntimeFilterMaxInNum(runtimeFilterMaxInNum);
+        if (enableOlapDateTimeV2RfPushdown) {
+            tResult.setEnableOlapDatetimev2RfPushdown(true);
+        }
         tResult.setRuntimeBloomFilterMinSize(runtimeBloomFilterMinSize);
         tResult.setRuntimeBloomFilterMaxSize(runtimeBloomFilterMaxSize);
         tResult.setRuntimeFilterWaitInfinitely(runtimeFilterWaitInfinitely);

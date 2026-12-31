@@ -36,6 +36,7 @@ class NewOlapScanner;
 
 namespace doris::pipeline {
 
+class DateTimeV2RfPushdown;
 class OlapScanOperatorX;
 class OlapScanLocalState final : public ScanLocalState<OlapScanLocalState> {
 public:
@@ -68,6 +69,9 @@ private:
     void set_scan_ranges(RuntimeState* state,
                          const std::vector<TScanRangeParams>& scan_ranges) override;
     Status _init_profile() override;
+    InitialRfBatch* _initial_rf_batch() override;
+    void _collect_datetimev2_filters(DateTimeV2RfPushdown& pushdown);
+    Status _apply_datetimev2_filters(DateTimeV2RfPushdown& pushdown);
     Status _process_conjuncts(RuntimeState* state) override;
     bool _is_key_column(const std::string& col_name) override;
 
@@ -111,6 +115,8 @@ private:
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
     std::vector<TCondition> _olap_filters;
+    bool _enable_datetimev2_rf_pushdown = false;
+    InitialRfBatch _initial_filters;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _maybe_read_column_ids;
 
@@ -122,6 +128,11 @@ private:
     RuntimeProfile::Counter* _reader_init_timer = nullptr;
     RuntimeProfile::Counter* _scanner_init_timer = nullptr;
     RuntimeProfile::Counter* _process_conjunct_timer = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_candidates = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_applied = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_skipped = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_derive_time = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_binding_miss = nullptr;
 
     RuntimeProfile::Counter* _io_timer = nullptr;
     RuntimeProfile::Counter* _read_compressed_counter = nullptr;

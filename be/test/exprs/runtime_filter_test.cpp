@@ -15,97 +15,152 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exprs/runtime_filter.h"
+#include "pipeline/common/runtime_filter_consumer.h"
+#include "testutil/runtime_filter_test_util.h"
+#include "vec/exprs/vexpr_context.h"
 
-#include <array>
-#include <memory>
+namespace doris::pipeline::test {
 
-#include "exprs/bloom_filter_func.h"
-#include "gen_cpp/Planner_types.h"
-#include "gen_cpp/Types_types.h"
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
-#include "runtime/exec_env.h"
-#include "runtime/runtime_filter_mgr.h"
-#include "runtime/runtime_state.h"
+class RuntimeFilterTest : public RuntimeFilterTestBase {
+protected:
+    struct Consumer : Instance {
+        RowDescriptor row;
+        vectorized::VExprContextSPtrs conjuncts;
+        RuntimeFilterConsumer consumer;
 
-namespace doris {
-TTypeDesc create_type_desc(PrimitiveType type, int precision, int scale);
+        Consumer(ExecEnv* env, const std::vector<TRuntimeFilterDesc>& filters)
+                : Instance(env),
+                  row(*descs, {0}, {false}),
+                  consumer(SCAN_NODE, filters, row, conjuncts) {}
 
-class RuntimeFilterTest : public testing::Test {
-public:
-    RuntimeFilterTest() {}
-    virtual void SetUp() {}
-    virtual void TearDown() { _obj_pool.clear(); }
-
-private:
-    ObjectPool _obj_pool;
-    TUniqueId _fragment_id;
-    TQueryOptions _query_options;
-    TQueryGlobals _query_globals;
-
-    std::unique_ptr<RuntimeState> _runtime_stat;
-    // std::unique_ptr<IRuntimeFilter> _runtime_filter;
+        Status init() {
+            RETURN_IF_ERROR(consumer.init(state.get()));
+            consumer._init_profile(&profile);
+            consumer._prepare_rf_timer(&profile);
+            return Status::OK();
+        }
+    };
 };
 
-std::shared_ptr<IRuntimeFilter> create_runtime_filter(TRuntimeFilterType::type type,
-                                                      TQueryOptions* options,
-                                                      RuntimeState* _runtime_stat,
-                                                      ObjectPool* _obj_pool) {
-    TRuntimeFilterDesc desc;
-    desc.__set_filter_id(0);
-    desc.__set_expr_order(0);
-    desc.__set_has_local_targets(true);
-    desc.__set_has_remote_targets(false);
-    desc.__set_is_broadcast_join(true);
-    desc.__set_type(type);
-    desc.__set_bloom_filter_size_bytes(4096);
-
-    // build src expr context
-
-    {
-        TExpr build_expr;
-        TExprNode expr_node;
-        expr_node.__set_node_type(TExprNodeType::SLOT_REF);
-        expr_node.__set_type(create_type_desc(TYPE_INT));
-        expr_node.__set_num_children(0);
-        expr_node.__isset.slot_ref = true;
-        TSlotRef slot_ref;
-        slot_ref.__set_slot_id(0);
-        slot_ref.__set_tuple_id(0);
-        expr_node.__set_slot_ref(slot_ref);
-        expr_node.__isset.output_column = true;
-        expr_node.__set_output_column(0);
-        build_expr.nodes.push_back(expr_node);
-        desc.__set_src_expr(build_expr);
+TEST_F(RuntimeFilterTest, InitialBatchOffsets) {
+    auto bounds = descriptor(40, TRuntimeFilterType::MIN_MAX);
+    auto direct = descriptor(70, TRuntimeFilterType::IN, false);
+    Consumer instance(&_env, {descriptor(10), descriptor(20), descriptor(30), bounds, direct});
+    auto& consumer = instance.consumer;
+    ASSERT_TRUE(instance.init().ok());
+    vectorized::VExprContextSPtr prefix;
+    ASSERT_TRUE(vectorized::VExpr::create_expr_tree(direct.src_expr, prefix).ok());
+    ASSERT_TRUE(prefix->prepare(instance.state.get(), instance.row).ok());
+    ASSERT_TRUE(prefix->open(instance.state.get()).ok());
+    instance.conjuncts.push_back(prefix);
+    // Not ready, ignored and disabled all append zero roots.
+    auto& ctxs = consumer._runtime_filter_ctxs;
+    ctxs[1].runtime_filter->set_ignored();
+    ctxs[1].runtime_filter->signal();
+    ctxs[2].runtime_filter->set_disabled();
+    ctxs[2].runtime_filter->signal();
+    ASSERT_TRUE(instance.publish(bounds).ok());
+    ASSERT_TRUE(instance.publish(direct).ok());
+    InitialRfBatch batch;
+    auto st = consumer._acquire_runtime_filter(&batch);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(1, batch.base);
+    ASSERT_EQ(2, batch.entries.size());
+    ASSERT_EQ(3, batch.roots.size());
+    EXPECT_EQ(0, batch.binding_misses);
+    const auto& first = batch.entries[0];
+    EXPECT_EQ(3, first.desc_idx);
+    EXPECT_EQ(40, first.filter_id);
+    EXPECT_EQ(0, first.begin);
+    EXPECT_EQ(2, first.end);
+    const auto& second = batch.entries[1];
+    EXPECT_EQ(4, second.desc_idx);
+    EXPECT_EQ(70, second.filter_id);
+    EXPECT_EQ(2, second.begin);
+    EXPECT_EQ(3, second.end);
+    ASSERT_EQ(4, instance.conjuncts.size());
+    EXPECT_EQ(prefix, instance.conjuncts.front());
+    for (size_t i = 0; i < batch.roots.size(); ++i) {
+        EXPECT_EQ(batch.roots[i], instance.conjuncts[batch.base + i]->root());
     }
-    // build dst expr
-    {
-        TExpr target_expr;
-        TExprNode expr_node;
-        expr_node.__set_node_type(TExprNodeType::SLOT_REF);
-        expr_node.__set_type(create_type_desc(TYPE_INT));
-        expr_node.__set_num_children(0);
-        expr_node.__isset.slot_ref = true;
-        TSlotRef slot_ref;
-        slot_ref.__set_slot_id(0);
-        slot_ref.__set_tuple_id(0);
-        expr_node.__set_slot_ref(slot_ref);
-        expr_node.__isset.output_column = true;
-        expr_node.__set_output_column(0);
-        target_expr.nodes.push_back(expr_node);
-        std::map<int, TExpr> planid_to_target_expr = {{0, target_expr}};
-        desc.__set_planId_to_target_expr(planid_to_target_expr);
-    }
-
-    std::shared_ptr<IRuntimeFilter> runtime_filter;
-    Status status =
-            IRuntimeFilter::create(RuntimeFilterParamsContext::create(_runtime_stat), &desc,
-                                   options, RuntimeFilterRole::PRODUCER, -1, &runtime_filter);
-
-    EXPECT_TRUE(status.ok()) << status.to_string();
-
-    return status.ok() ? runtime_filter : nullptr;
+    ASSERT_TRUE(instance.publish(descriptor(10)).ok());
+    int arrived = 0;
+    ASSERT_TRUE(consumer.try_append_late_arrival_runtime_filter(&arrived).ok());
+    EXPECT_EQ(5, arrived);
+    EXPECT_EQ(5, instance.conjuncts.size());
+    EXPECT_EQ(3, batch.roots.size());
 }
 
-} // namespace doris
+TEST_F(RuntimeFilterTest, InitialBatchAllZero) {
+    Consumer instance(&_env, {descriptor(1), descriptor(2)});
+    ASSERT_TRUE(instance.init().ok());
+    InitialRfBatch batch;
+    ASSERT_TRUE(instance.consumer._acquire_runtime_filter(&batch).ok());
+    EXPECT_TRUE(batch.entries.empty());
+    EXPECT_TRUE(batch.roots.empty());
+    EXPECT_TRUE(instance.conjuncts.empty());
+    EXPECT_EQ(0, batch.binding_misses);
+}
+
+TEST_F(RuntimeFilterTest, InitialBatchBindingMismatch) {
+    auto bounds = descriptor(1, TRuntimeFilterType::MIN_MAX);
+    auto in = descriptor(2);
+    for (bool wrong_id : {true, false}) {
+        Consumer instance(&_env, {bounds, in});
+        ASSERT_TRUE(instance.init().ok());
+        ASSERT_TRUE(instance.publish(bounds).ok());
+        ASSERT_TRUE(instance.publish(in).ok());
+        InitialRfBatch batch;
+        auto& consumer = instance.consumer;
+        if (wrong_id) {
+            consumer._runtime_filter_descs.front().filter_id = 99;
+        }
+        ASSERT_TRUE(consumer._acquire_runtime_filter(&batch).ok());
+        ASSERT_EQ(3, instance.conjuncts.size());
+        if (!wrong_id) {
+            std::swap(instance.conjuncts[0], instance.conjuncts[1]);
+            batch.verify(consumer._runtime_filter_descs, instance.conjuncts);
+        }
+        EXPECT_EQ(2, batch.binding_misses);
+        ASSERT_EQ(1, batch.entries.size());
+        EXPECT_EQ(in.filter_id, batch.entries.front().filter_id);
+        EXPECT_EQ(2, batch.entries.front().begin);
+    }
+}
+
+TEST_F(RuntimeFilterTest, InitialBatchAppendError) {
+    auto first = descriptor(1);
+    auto invalid = descriptor(2);
+    invalid.planId_to_target_expr.at(SCAN_NODE).nodes.back().slot_ref.slot_id = 99;
+    Consumer instance(&_env, {first, invalid});
+    ASSERT_TRUE(instance.init().ok());
+    ASSERT_TRUE(instance.publish(first).ok());
+    ASSERT_TRUE(instance.publish(invalid).ok());
+    InitialRfBatch batch;
+    auto status = instance.consumer._acquire_runtime_filter(&batch);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("slot descriptor 99"));
+    EXPECT_EQ(1, instance.conjuncts.size());
+    EXPECT_TRUE(batch.entries.empty());
+    EXPECT_TRUE(batch.roots.empty());
+}
+
+TEST_F(RuntimeFilterTest, MissingTailPreservesVerifiedPrefix) {
+    auto in = descriptor(1);
+    auto bounds = descriptor(2, TRuntimeFilterType::MIN_MAX);
+    Consumer instance(&_env, {in, bounds});
+    ASSERT_TRUE(instance.init().ok());
+    ASSERT_TRUE(instance.publish(in).ok());
+    ASSERT_TRUE(instance.publish(bounds).ok());
+    InitialRfBatch batch;
+    auto& consumer = instance.consumer;
+    ASSERT_TRUE(consumer._acquire_runtime_filter(&batch).ok());
+    ASSERT_EQ(3, instance.conjuncts.size());
+    instance.conjuncts.pop_back();
+    batch.verify(consumer._runtime_filter_descs, instance.conjuncts);
+    EXPECT_EQ(2, batch.binding_misses);
+    ASSERT_EQ(1, batch.entries.size());
+    EXPECT_EQ(in.filter_id, batch.entries[0].filter_id);
+}
+
+} // namespace doris::pipeline::test

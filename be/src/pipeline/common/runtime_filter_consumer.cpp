@@ -100,22 +100,53 @@ void RuntimeFilterConsumer::init_runtime_filter_dependency(
     }
 }
 
-Status RuntimeFilterConsumer::_acquire_runtime_filter() {
+void InitialRfBatch::verify(const std::vector<TRuntimeFilterDesc>& descs,
+                            const vectorized::VExprContextSPtrs& conjuncts) {
+    // Never infer ownership from a nearby expression: keep only independently verified groups.
+    std::erase_if(entries, [&](const Entry& entry) {
+        // The consumer records only non-empty slices of its own append-only root vector.
+        DCHECK_LT(entry.desc_idx, descs.size());
+        DCHECK_LT(entry.begin, entry.end);
+        DCHECK_LE(entry.end, roots.size());
+        bool bound = descs[entry.desc_idx].filter_id == entry.filter_id &&
+                     base <= conjuncts.size() && entry.end <= conjuncts.size() - base;
+        for (size_t i = entry.begin; bound && i < entry.end; ++i) {
+            bound = conjuncts[base + i]->root() == roots[i];
+        }
+        if (!bound) {
+            binding_misses += entry.end - entry.begin;
+        }
+        return !bound;
+    });
+}
+
+Status RuntimeFilterConsumer::_acquire_runtime_filter(InitialRfBatch* out) {
     SCOPED_TIMER(_acquire_runtime_filter_timer);
+    InitialRfBatch batch;
     std::vector<vectorized::VRuntimeFilterPtr> vexprs;
     for (size_t i = 0; i < _runtime_filter_descs.size(); ++i) {
         auto runtime_filter = _runtime_filter_ctxs[i].runtime_filter;
         runtime_filter->update_state();
         if (runtime_filter->is_ready() && !_runtime_filter_ctxs[i].apply_mark) {
-            // Runtime filter has been applied in open phase.
+            const auto begin = vexprs.size();
             RETURN_IF_ERROR(runtime_filter->get_push_expr_ctxs(_probe_ctxs, vexprs, false));
+            if (out && vexprs.size() != begin) {
+                batch.entries.push_back({i, runtime_filter->filter_id(), begin, vexprs.size()});
+            }
             _runtime_filter_ctxs[i].apply_mark = true;
         } else if (!_runtime_filter_ctxs[i].apply_mark) {
             // Runtime filter is timeout.
             _is_all_rf_applied = false;
         }
     }
+    const auto base = _conjuncts_ref.size();
     RETURN_IF_ERROR(_append_rf_into_conjuncts(vexprs));
+    if (out) {
+        batch.base = base;
+        batch.roots = std::move(vexprs);
+        batch.verify(_runtime_filter_descs, _conjuncts_ref);
+        *out = std::move(batch);
+    }
     return Status::OK();
 }
 
