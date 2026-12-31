@@ -31,6 +31,7 @@
 #include "testutil/runtime_filter_test_util.h"
 #include "util/defer_op.h"
 #include "vec/columns/column_nullable.h"
+#include "vec/runtime/shared_hash_table_controller.h"
 
 namespace doris::pipeline::test {
 namespace {
@@ -118,6 +119,8 @@ TEST_F(OlapRangePartitionPrunerTest, RejectLossyAndMalformedDates) {
     }
     EXPECT_TRUE(accepts(TYPE_DATEV2, boundary(1, date_node("2024-02-29", 0, TYPE_DATEV2),
                                               date_node("2024-03-01", 0, TYPE_DATEV2))));
+    EXPECT_FALSE(accepts(TYPE_DATEV2, boundary(1, date_node("26-12-14", 0, TYPE_DATEV2),
+                                               date_node("2026-12-15", 0, TYPE_DATEV2))));
     EXPECT_FALSE(accepts(TYPE_DATEV2, boundary(1, date_node("2024-02-29", 0, TYPE_DATEV2), end)));
     EXPECT_FALSE(accepts(TYPE_DATETIMEV2, boundary(1, end, end)));
     auto b = daily_plan().partition_boundaries[0];
@@ -129,6 +132,11 @@ TEST_F(OlapRangePartitionPrunerTest, RejectLossyAndMalformedDates) {
 }
 
 TEST_F(OlapRangePartitionPrunerTest, IntegerWidths) {
+    EXPECT_TRUE(accepts(TYPE_TINYINT, boundary(1, integer_node(TYPE_TINYINT, -128),
+                                               integer_node(TYPE_TINYINT, 127))));
+    // Narrowing 260 to 4 before validation would make this look like a legal range.
+    EXPECT_FALSE(accepts(TYPE_TINYINT, boundary(1, integer_node(TYPE_TINYINT, 0),
+                                                integer_node(TYPE_TINYINT, 260))));
     for (auto type : {TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT}) {
         EXPECT_TRUE(accepts(type, boundary(1, integer_node(type, -1), integer_node(type, 1))));
         if (type != TYPE_BIGINT) {
@@ -145,6 +153,28 @@ TEST_F(OlapRangePartitionPrunerTest, IntegerWidths) {
                               "-170141183460469231731687303715884105729"}) {
         EXPECT_FALSE(accepts(TYPE_LARGEINT, boundary(1, low, large_node(value)))) << value;
     }
+}
+
+TEST_F(OlapRangePartitionPrunerTest, MissingIdsAndOptionalScale) {
+    Instance instance(&_env);
+    auto plan = daily_plan();
+    auto& bounds = plan.partition_boundaries;
+    bounds[0].__isset.partition_id = false;
+    bounds[1].__set_partition_id(-1);
+    // Stale payloads behind unset Thrift fields must not affect the diagnostic.
+    for (auto* node : {&bounds[2].range_start, &bounds[3].range_start}) {
+        node->type.types.front().scalar_type.__set_scale(7);
+    }
+    bounds[2].range_start.type.types.front().scalar_type.__isset.scale = false;
+    auto missing_scalar = bounds[3];
+    missing_scalar.__set_partition_id(31);
+    missing_scalar.range_start.type.types.front().__isset.scalar_type = false;
+    bounds.push_back(missing_scalar);
+    OlapRangePartitionPruner pruner(plan, *instance.descs->get_tuple_descriptor(0));
+    EXPECT_FALSE(pruner.usable());
+    EXPECT_EQ(1, pruner.boundary_errors().at("MissingPartition"));
+    EXPECT_EQ(2, pruner.boundary_errors().at("BoundaryType"));
+    EXPECT_EQ(1, pruner.boundary_errors().at("BoundaryScale"));
 }
 
 class OlapRfIntegrationTest : public RuntimeFilterTestBase {
@@ -415,6 +445,154 @@ TEST_F(OlapRfIntegrationTest, InvalidEntriesAndIncompletePlans) {
         EXPECT_EQ(scenario >= 5 ? 2 : 0, scan.local->_pruned_partitions.size());
         EXPECT_FALSE(scan.local->_pruned_partitions.contains(27));
         scan.expect_counts(scenario >= 5 ? 1 : 0, 0, 0);
+    }
+}
+
+TEST_F(OlapRfIntegrationTest, NoPruningBatchWithoutPreparedTasks) {
+    auto desc = descriptor(1);
+    Scan empty(&_env);
+    ASSERT_TRUE(empty.init(daily_plan(), {desc}, {}).ok());
+    EXPECT_EQ(nullptr, empty.local->_initial_rf_batch());
+    EXPECT_FALSE(empty.local->_initial_filters.record_outcomes);
+
+    Scan pending(&_env);
+    ASSERT_TRUE(pending.init(daily_plan(), {desc}, ranges).ok());
+    // Simulate prepare returning while cloud tablets are still in flight.
+    pending.local->_prepared = false;
+    EXPECT_EQ(nullptr, pending.local->_initial_rf_batch());
+    EXPECT_FALSE(pending.local->_initial_filters.record_outcomes);
+}
+
+TEST_F(OlapRfIntegrationTest, PartialBoundaryErrorsSurviveAcquisitionFailureAndTimeout) {
+    auto plan = daily_plan();
+    plan.partition_boundaries.front().range_start.date_literal.value = "bad";
+    auto desc = descriptor(1);
+    Scan timeout(&_env);
+    ASSERT_TRUE(timeout.init(plan, {desc}, ranges).ok());
+    ASSERT_TRUE(timeout.process().ok());
+    timeout.expect_reason("BoundaryDate=1");
+    timeout.expect_reason("Timeout=1");
+    timeout.expect_counts(0, 0, 0);
+
+    Scan failed(&_env);
+    desc.planId_to_target_expr.at(SCAN_NODE).nodes.back().slot_ref.slot_id = 99;
+    ASSERT_TRUE(failed.init(plan, {desc}, ranges).ok());
+    ASSERT_TRUE(failed.publish(desc).ok());
+    auto status = failed.local->open(failed.state.get());
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("slot descriptor 99")) << status;
+    failed.expect_reason("BoundaryDate=1");
+    failed.expect_counts(0, 0, 0);
+}
+
+TEST_F(OlapRfIntegrationTest, WideningRequiresWholeSecondEndpoints) {
+    auto plan = daily_plan();
+    for (auto& b : plan.partition_boundaries) {
+        b.range_start.date_literal.value += ".001";
+    }
+    // One invalid scale in the index and one RF with no eligible remaining range.
+    plan.partition_boundaries.front().range_start.type.types.front().scalar_type.__set_scale(7);
+    for (bool cast : {true, false}) {
+        Scan scan(&_env);
+        auto desc = descriptor(1, TRuntimeFilterType::IN, cast);
+        ASSERT_TRUE(scan.init(plan, {desc}, ranges).ok());
+        ASSERT_TRUE(scan.publish(desc).ok());
+        ASSERT_TRUE(scan.process().ok());
+        scan.expect_reason(cast ? "BoundaryScale=2" : "BoundaryScale=1");
+        scan.expect_counts(cast ? 0 : 1, 0, 0);
+        EXPECT_EQ(cast ? 0 : 2, scan.local->_pruned_partitions.size());
+        EXPECT_FALSE(scan.local->_pruned_partitions.contains(27));
+        EXPECT_FALSE(scan.local->_pruned_partitions.contains(29));
+    }
+}
+
+TEST_F(OlapRfIntegrationTest, AmbiguousIdIncludesZeroAppendDescriptor) {
+    Scan scan(&_env);
+    auto desc = descriptor(1);
+    ASSERT_TRUE(scan.init(daily_plan(), {desc, descriptor(2)}, ranges).ok());
+    ASSERT_TRUE(scan.publish(desc).ok());
+    auto& local = *scan.local;
+    ASSERT_TRUE(local._acquire_runtime_filter(local._initial_rf_batch()).ok());
+    // Simulate a duplicate ID without registering the same consumer twice.
+    auto& batch = local._initial_filters;
+    ASSERT_EQ(1, batch.entries.size());
+    ASSERT_EQ(1, batch.outcomes.size());
+    local._runtime_filter_descs.back().filter_id = 1;
+    batch.outcomes.back().filter_id = 1;
+    ASSERT_TRUE(local._process_conjuncts(scan.state.get()).ok());
+    scan.expect_counts(0, 0, 0);
+    EXPECT_TRUE(local._pruned_partitions.empty());
+    auto* reason = local.profile()->get_info_string("RangePruningSkipReason");
+    ASSERT_NE(nullptr, reason);
+    EXPECT_EQ("AmbiguousId=1", *reason);
+}
+
+TEST_F(OlapRfIntegrationTest, BindingAndZeroRootDiagnostics) {
+    Scan scan(&_env);
+    auto desc = descriptor(1, TRuntimeFilterType::MIN_MAX);
+    auto plan = daily_plan();
+    plan.__set_range_pruning_filter_ids({1, 2, 3});
+    ASSERT_TRUE(scan.init(plan, {desc, descriptor(2), descriptor(3)}, ranges).ok());
+    ASSERT_TRUE(scan.publish(desc).ok());
+    auto& local = *scan.local;
+    ASSERT_TRUE(local._acquire_runtime_filter(local._initial_rf_batch()).ok());
+    auto& batch = local._initial_filters;
+    ASSERT_EQ(2, batch.outcomes.size());
+    // Current producers emit roots and update_state converts NOT_READY to TIME_OUT.
+    // Inject the two fallback outcomes to exercise only their aggregation.
+    batch.outcomes[0].reason = "NoExpr";
+    batch.outcomes[1].reason = "NotReadyAtAcquire";
+    ASSERT_EQ(2, local._conjuncts.size());
+    std::swap(local._conjuncts[0], local._conjuncts[1]);
+    batch.verify(local._consumer_filter_descs(), local._conjuncts);
+    ASSERT_EQ(2, batch.binding_misses);
+    ASSERT_TRUE(local._process_conjuncts(scan.state.get()).ok());
+    scan.expect_reason("BindingMismatch=1");
+    scan.expect_reason("NoExpr=1");
+    scan.expect_reason("NotReadyAtAcquire=1");
+    scan.expect_counts(0, 0, 0);
+    EXPECT_TRUE(local._pruned_partitions.empty());
+}
+
+TEST_F(OlapRfIntegrationTest, MissingAndEmptyProbeTargets) {
+    for (bool missing : {true, false}) {
+        Scan scan(&_env);
+        auto desc = descriptor(1);
+        ASSERT_TRUE(scan.init(daily_plan(), {desc}, ranges).ok());
+        ASSERT_TRUE(scan.publish(desc).ok());
+        auto& local = *scan.local;
+        ASSERT_TRUE(local._acquire_runtime_filter(local._initial_rf_batch()).ok());
+        auto& targets = local._runtime_filter_descs.front().planId_to_target_expr;
+        if (missing) {
+            targets.erase(SCAN_NODE);
+        } else {
+            targets.at(SCAN_NODE).nodes.clear();
+        }
+        ASSERT_TRUE(local._process_conjuncts(scan.state.get()).ok());
+        scan.expect_reason("TargetMismatch=1");
+        scan.expect_counts(0, 0, 0);
+        EXPECT_TRUE(local._pruned_partitions.empty());
+    }
+}
+
+TEST_F(OlapRfIntegrationTest, EmptyAndUnsupportedInSets) {
+    for (bool fixed : {true, false}) {
+        Scan scan(&_env);
+        auto desc = descriptor(1);
+        ASSERT_TRUE(scan.init(daily_plan(), {desc}, ranges).ok());
+        ASSERT_TRUE(scan.publish(desc, {}).ok());
+        if (fixed) {
+            using Value = DateV2Value<DateTimeV2ValueType>;
+            auto set = std::make_shared<HybridSet<TYPE_DATETIMEV2, FixedContainer<Value, 1>>>();
+            Value value {timestamp(BATCH)};
+            set->insert(&value);
+            auto& rf = scan.local->_runtime_filter_ctxs.front().runtime_filter;
+            rf->get_shared_context_ref()->hybrid_set = set;
+        }
+        ASSERT_TRUE(scan.process().ok());
+        scan.expect_reason(fixed ? "UnsupportedSet=1" : "EmptySet=1");
+        scan.expect_counts(0, 0, 0);
+        EXPECT_TRUE(scan.local->_pruned_partitions.empty());
     }
 }
 
@@ -699,6 +877,24 @@ TEST_F(OlapRfIntegrationTest, IndependentFlagsAndEarlyEos) {
         EXPECT_TRUE(scan.local->_scan_dependency->ready());
         EXPECT_TRUE(scan.local->_pruned_partitions.empty());
     }
+}
+
+TEST_F(OlapRfIntegrationTest, EmptyScanStillAllowsStorageDerivation) {
+    TQueryOptions options;
+    options.__set_enable_olap_datetimev2_rf_pushdown(true);
+    Scan scan(&_env, options);
+    auto desc = descriptor(1);
+    ASSERT_TRUE(scan.init(daily_plan(), {desc}, {}).ok());
+    ASSERT_TRUE(scan.publish(desc).ok());
+    auto& local = *scan.local;
+    auto* batch = local._initial_rf_batch();
+    ASSERT_NE(nullptr, batch);
+    EXPECT_FALSE(batch->record_outcomes);
+    ASSERT_TRUE(local._acquire_runtime_filter(batch).ok());
+    ASSERT_TRUE(local._process_conjuncts(scan.state.get()).ok());
+    EXPECT_EQ(1, local.profile()->get_counter("DateTimeV2RFApplied")->value());
+    EXPECT_EQ(0, local._prune_filters->value());
+    EXPECT_TRUE(local._pruned_partitions.empty());
 }
 
 TEST_F(OlapRfIntegrationTest, JointDifferentLimitsAndFractionalValues) {

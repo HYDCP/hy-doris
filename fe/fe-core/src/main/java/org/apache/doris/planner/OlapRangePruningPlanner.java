@@ -47,6 +47,7 @@ import com.google.common.collect.BoundType;
 import com.google.common.collect.Range;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -64,7 +65,7 @@ final class OlapRangePruningPlanner {
 
         private Snapshot(Map<Integer, String> targets, List<TPartitionBoundary> boundaries) {
             this.targets = targets;
-            this.boundaries = boundaries;
+            this.boundaries = Collections.unmodifiableList(boundaries);
         }
 
         void writeTo(TOlapScanNode node) {
@@ -195,7 +196,7 @@ final class OlapRangePruningPlanner {
         }
         boolean cast = target instanceof CastExpr;
         if (cast) {
-            if (!target.getType().isDatetimeV2() || scale(target.getType()) != 6
+            if (target.getChildren().size() != 1 || !target.getType().isDatetimeV2() || scale(target.getType()) != 6
                     || !slot.getType().isDatetimeV2() || scale(slot.getType()) != 0) {
                 return null;
             }

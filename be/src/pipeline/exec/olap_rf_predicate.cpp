@@ -38,13 +38,13 @@ bool matches(const TTypeDesc& type, PrimitiveType expected, int scale) {
             (node.scalar_type.__isset.scale && node.scalar_type.scale == scale));
 }
 
-const TSlotRef* probe_slot(const TRuntimeFilterDesc& desc, int node_id, bool widening) {
+const TExprNode* probe_slot_node(const TRuntimeFilterDesc& desc, int node_id, bool& widening) {
     auto it = desc.planId_to_target_expr.find(node_id);
     if (it == desc.planId_to_target_expr.end()) {
         return nullptr;
     }
     const auto& nodes = it->second.nodes;
-    if (nodes.size() != (widening ? 2 : 1)) {
+    if (nodes.size() != 1 && nodes.size() != 2) {
         return nullptr;
     }
     const auto& slot = nodes.back();
@@ -52,6 +52,7 @@ const TSlotRef* probe_slot(const TRuntimeFilterDesc& desc, int node_id, bool wid
         !slot.__isset.slot_ref) {
         return nullptr;
     }
+    widening = nodes.size() == 2;
     if (widening) {
         const auto& cast = nodes.front();
         if (cast.node_type != TExprNodeType::CAST_EXPR || cast.num_children != 1 ||
@@ -59,7 +60,7 @@ const TSlotRef* probe_slot(const TRuntimeFilterDesc& desc, int node_id, bool wid
             return nullptr;
         }
     }
-    return &slot.slot_ref;
+    return &slot;
 }
 
 using Op = TExprOpcode;

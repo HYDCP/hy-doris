@@ -30,6 +30,7 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RangePartitionInfo;
@@ -37,6 +38,10 @@ import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TOlapScanNode;
@@ -99,8 +104,7 @@ class OlapRangePruningPlannerTest {
         return rf;
     }
 
-    @Test
-    void frozenBaseIndexAndUnambiguousTargets() throws Exception {
+    private static OlapScanNode newScan() throws Exception {
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getType()).thenReturn(TableType.OLAP);
         Mockito.when(table.getBaseIndexId()).thenReturn(10L);
@@ -122,6 +126,63 @@ class OlapRangePruningPlannerTest {
         OlapScanNode scan = new OlapScanNode(new PlanNodeId(3), tuple, "scan");
         scan.useBaseIndexId();
         scan.setSelectedPartitionIds(ImmutableList.of(41L, 41L));
+        return scan;
+    }
+
+    @Test
+    void targetShapeAndSourceType() throws Exception {
+        OlapScanNode scan = newScan();
+        SlotRef direct = new SlotRef(scan.getTupleDesc().getSlots().get(0));
+        RuntimeFilter rf = filter(scan, 18, direct);
+        scan.runtimeFilters.add(rf);
+        Assertions.assertNotNull(OlapRangePruningPlanner.plan(scan));
+        Mockito.when(rf.getSrcExpr()).thenReturn(new IntLiteral(1, Type.INT));
+        Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
+        Mockito.when(rf.getSrcExpr()).thenReturn(new CastExpr(MICROS, direct, null));
+        Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
+        Mockito.when(rf.getSrcExpr()).thenReturn(direct);
+        RuntimeFilter.RuntimeFilterTarget target = rf.getTargets().get(0);
+        Mockito.when(rf.getTargets()).thenReturn(ImmutableList.of(target, target));
+        Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
+
+        CastExpr invalid = new CastExpr(MICROS, direct, null);
+        invalid.addChild(direct);
+        scan.runtimeFilters.set(0, filter(scan, 19, invalid));
+        Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
+    }
+
+    @Test
+    void explainOnlyShowsPruningForEnabledNonBriefPlans() throws Exception {
+        try (AutoCloseConnectContext ctx = new AutoCloseConnectContext(new ConnectContext())) {
+            ctx.connectContext.setStatementContext(new StatementContext());
+            OlapScanNode scan = newScan();
+            Partition partition = Mockito.mock(Partition.class);
+            Mockito.when(partition.getName()).thenReturn("p41");
+            Mockito.when(scan.getOlapTable().getPartition(41L)).thenReturn(partition);
+            RuntimeFilter rf = filter(scan, 18, new SlotRef(scan.getTupleDesc().getSlots().get(0)));
+            Mockito.when(rf.getExplainString(Mockito.eq(false), Mockito.anyBoolean(), Mockito.eq(scan.getId())))
+                    .thenReturn("RF018");
+            scan.runtimeFilters.add(rf);
+            ctx.connectContext.getSessionVariable().setEnableOlapRuntimeFilterPartitionPrune(true);
+            scan.finalizeForNereids();
+            String normal = scan.getExplainString("", "", TExplainLevel.NORMAL);
+            Assertions.assertTrue(normal.contains("RangePruningFilterIds: {18=SlotRef}, boundaries=1"));
+            String brief = scan.getExplainString("", "", TExplainLevel.BRIEF);
+            Assertions.assertTrue(brief.contains("RF018"));
+            Assertions.assertFalse(brief.contains("RangePruningFilterIds"));
+            ctx.connectContext.getSessionVariable().setEnableOlapRuntimeFilterPartitionPrune(false);
+            scan.finalizeForNereids();
+            Assertions.assertFalse(scan.getExplainString("", "", TExplainLevel.NORMAL)
+                    .contains("RangePruningFilterIds"));
+        }
+    }
+
+    @Test
+    void frozenBaseIndexAndUnambiguousTargets() throws Exception {
+        OlapScanNode scan = newScan();
+        OlapTable table = scan.getOlapTable();
+        RangePartitionInfo info = (RangePartitionInfo) table.getPartitionInfo();
+        SlotDescriptor slot = scan.getTupleDesc().getSlots().get(0);
         SlotRef direct = new SlotRef(slot);
         RuntimeFilter cast = filter(scan, 19, new CastExpr(MICROS, direct, null));
         scan.runtimeFilters.add(cast);
@@ -130,8 +191,7 @@ class OlapRangePruningPlannerTest {
         Assertions.assertNotNull(snapshot);
         Assertions.assertEquals("RangePruningFilterIds: {18=SlotRef, 19=DATETIMEV2(0->6)}, boundaries=1",
                 snapshot.explain());
-        info.getIdToItem(false).remove(41L);
-        info.getIdToItem(false).put(89L, item);
+        info.getIdToItem(false).put(89L, info.getIdToItem(false).remove(41L));
         scan.setSelectedPartitionIds(ImmutableList.of(89L));
         for (int i = 0; i < 2; ++i) {
             TOlapScanNode node = new TOlapScanNode();
@@ -139,12 +199,17 @@ class OlapRangePruningPlannerTest {
             Assertions.assertEquals(ImmutableSet.of(18, 19), node.range_pruning_filter_ids);
             Assertions.assertEquals(41L, node.partition_boundaries.get(0).partition_id);
             Assertions.assertEquals(8, node.partition_boundaries.get(0).slot_id);
+            Assertions.assertThrows(UnsupportedOperationException.class, () -> node.partition_boundaries.clear());
         }
         scan.runtimeFilters.add(cast);
         TOlapScanNode node = new TOlapScanNode();
         OlapRangePruningPlanner.plan(scan).writeTo(node);
         Assertions.assertEquals(ImmutableSet.of(18), node.range_pruning_filter_ids);
         Assertions.assertEquals(89L, node.partition_boundaries.get(0).partition_id);
+        scan.setSelectedPartitionIds(ImmutableList.of(89L, 90L));
+        Mockito.when(table.isTemporaryPartition(90L)).thenReturn(true);
+        Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
+        scan.setSelectedPartitionIds(ImmutableList.of(89L));
         scan.setSelectedIndexInfo(11, true, "");
         Assertions.assertNull(OlapRangePruningPlanner.plan(scan));
         scan.useBaseIndexId();

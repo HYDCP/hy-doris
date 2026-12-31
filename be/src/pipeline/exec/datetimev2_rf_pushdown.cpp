@@ -54,7 +54,9 @@ bool read_bound(const Root& root, DateTime& value) {
 } // namespace
 
 const TSlotRef* DateTimeV2RfPushdown::probe_slot(const TRuntimeFilterDesc& desc, int node_id) {
-    return olap_rf::probe_slot(desc, node_id, true);
+    bool widening = false;
+    const auto* node = olap_rf::probe_slot_node(desc, node_id, widening);
+    return node && widening ? &node->slot_ref : nullptr;
 }
 
 void DateTimeV2RfPushdown::collect(const TRuntimeFilterDesc& desc, const SlotDescriptor* slot,
@@ -70,6 +72,8 @@ void DateTimeV2RfPushdown::collect(const TRuntimeFilterDesc& desc, const SlotDes
     }
     group.skip_reason = checked ? *checked : olap_rf::validate_group(desc, *slot, roots, true);
     // Null-safe equality is eligible for range pruning, but never for storage derivation.
+    // For malformed groups, keep UnsupportedType first. Otherwise any null-aware root
+    // takes precedence over Bloom or a structural error, independent of root order.
     if (group.skip_reason != "UnsupportedType" &&
         ((desc.__isset.null_aware && desc.null_aware) ||
          std::any_of(roots.begin(), roots.end(), [](const auto& root) {

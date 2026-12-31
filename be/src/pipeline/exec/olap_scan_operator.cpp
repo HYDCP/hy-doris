@@ -322,11 +322,13 @@ static void report_pruning_skips(RuntimeProfile* profile,
 InitialRfBatch* OlapScanLocalState::_initial_rf_batch() {
     const auto& p = _parent->cast<Parent>();
     const bool cache_ok = p._cache_param.digest.empty();
-    _can_prune = cache_ok && p._pruner && p._pruner->usable();
-    // A bypass has no batch. Preserve its cause even if acquisition or cloning later fails.
+    // Cloud prepare can return without a dependency for an empty scan. Only record
+    // partition pruning outcomes if there are prepared tasks to evaluate.
+    _can_prune = cache_ok && _prepared && !_scan_ranges.empty() && p._pruner && p._pruner->usable();
+    // Preserve even partial boundary errors if acquisition or stale context cloning fails.
     if (!cache_ok && has_range_pruning(p._olap_scan_node)) {
         report_pruning_skips(_runtime_profile.get(), {{"QueryCache", 1}});
-    } else if (p._pruner && !_can_prune) {
+    } else if (p._pruner) {
         report_pruning_skips(_runtime_profile.get(), p._pruner->boundary_errors());
     }
     _initial_filters.record_outcomes = _can_prune;
@@ -342,15 +344,11 @@ std::vector<olap_rf::PredicateView> OlapScanLocalState::_inspect_initial_filters
     for (const auto& entry : _initial_filters.entries) {
         auto& view = views.emplace_back();
         const auto& desc = _consumer_filter_desc(entry.desc_idx);
-        view.ref = olap_rf::probe_slot(desc, p.node_id(), false);
-        if (!view.ref) {
-            view.widening = true;
-            view.ref = olap_rf::probe_slot(desc, p.node_id(), true);
-        }
-        if (!view.ref) {
+        view.slot_node = olap_rf::probe_slot_node(desc, p.node_id(), view.widening);
+        if (!view.slot_node) {
             continue;
         }
-        auto it = p._slot_id_to_slot_desc.find(view.ref->slot_id);
+        auto it = p._slot_id_to_slot_desc.find(view.slot_node->slot_ref.slot_id);
         if (it != p._slot_id_to_slot_desc.end()) {
             view.slot = it->second;
             view.error = olap_rf::validate_group(
@@ -400,8 +398,12 @@ void OlapScanLocalState::_collect_datetimev2_filters(
     for (size_t i = 0; i < _initial_filters.entries.size(); ++i) {
         const auto& entry = _initial_filters.entries[i];
         const auto& desc = _consumer_filter_desc(entry.desc_idx);
-        const auto* ref = views.empty() ? DateTimeV2RfPushdown::probe_slot(desc, p.node_id())
-                                        : (views[i].widening ? views[i].ref : nullptr);
+        const TSlotRef* ref = nullptr;
+        if (views.empty()) {
+            ref = DateTimeV2RfPushdown::probe_slot(desc, p.node_id());
+        } else if (const auto& view = views[i]; view.slot_node && view.widening) {
+            ref = &view.slot_node->slot_ref;
+        }
         if (ref) {
             pushdown.collect(desc, safe_slot(*ref),
                              roots.subspan(entry.begin, entry.end - entry.begin),
@@ -456,15 +458,19 @@ Status OlapScanLocalState::_process_conjuncts(RuntimeState* state) {
         if (_can_prune) {
             // The common checks have their own scope outside either feature's timer.
             views = _inspect_initial_filters();
-            decision.skipped = p._pruner->boundary_errors();
-            if (_prepared) {
+            {
                 SCOPED_TIMER(_prune_time);
                 RETURN_IF_ERROR(p._pruner->evaluate(
-                        state, p.node_id(), p._olap_scan_node.range_pruning_filter_ids,
-                        _consumer_filter_descs(), _initial_filters, views, _tablets, decision));
+                        state, p._olap_scan_node.range_pruning_filter_ids, _consumer_filter_descs(),
+                        _initial_filters, views, _tablets, decision));
                 COUNTER_SET(_prune_filters, static_cast<int64_t>(decision.applied));
             }
-            report_pruning_skips(_runtime_profile.get(), decision.skipped);
+            if (!decision.skipped.empty()) {
+                for (const auto& [reason, count] : p._pruner->boundary_errors()) {
+                    decision.skipped[reason] += count;
+                }
+                report_pruning_skips(_runtime_profile.get(), decision.skipped);
+            }
         }
         if (_enable_datetimev2_rf_pushdown && p._cache_param.digest.empty() &&
             !_initial_filters.roots.empty()) {

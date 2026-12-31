@@ -25,8 +25,8 @@
 
 namespace doris {
 class SlotDescriptor;
+class TExprNode;
 class TRuntimeFilterDesc;
-class TSlotRef;
 class TTypeDesc;
 } // namespace doris
 
@@ -34,13 +34,14 @@ namespace doris::pipeline::olap_rf {
 
 // Match scalar type and scale, independently of the outer Nullable wrapper.
 bool matches(const TTypeDesc& type, PrimitiveType expected, int scale);
-const TSlotRef* probe_slot(const TRuntimeFilterDesc& desc, int node_id, bool widening);
+// Borrow the validated SLOT_REF node (including its type) from the consumer descriptor.
+const TExprNode* probe_slot_node(const TRuntimeFilterDesc& desc, int node_id, bool& widening);
 bool valid_predicate(const vectorized::VRuntimeFilterPtr& root, const SlotDescriptor& slot,
                      TExprOpcode::type op, bool widening);
 
 // One borrowed view per verified nonempty slice. This does not own the roots or their values.
 struct PredicateView {
-    const TSlotRef* ref = nullptr;
+    const TExprNode* slot_node = nullptr;
     const SlotDescriptor* slot = nullptr;
     bool widening = false;
     std::string_view error;

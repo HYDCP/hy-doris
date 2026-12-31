@@ -117,7 +117,8 @@ std::string_view decode(const TExprNode& node, std::optional<Key>& out) {
     using T = typename PrimitiveTypeTraits<type>::CppType;
     int scale = 0;
     if constexpr (type == TYPE_DATETIMEV2) {
-        if (node.type.types.size() != 1) {
+        if (node.type.types.size() != 1 || !node.type.types.front().__isset.scalar_type ||
+            !node.type.types.front().scalar_type.__isset.scale) {
             return "BoundaryType";
         }
         scale = node.type.types.front().scalar_type.scale;
@@ -333,6 +334,7 @@ OlapRangePartitionPruner::OlapRangePartitionPruner(const TOlapScanNode& plan,
     std::unordered_set<int64_t> rejected;
     for (const auto& b : plan.partition_boundaries) {
         if (!b.__isset.partition_id || b.partition_id <= 0) {
+            // Without an ID we cannot deduplicate by partition. Report once per scan node.
             _errors["MissingPartition"] = 1;
             continue;
         }
@@ -386,8 +388,7 @@ OlapRangePartitionPruner::OlapRangePartitionPruner(const TOlapScanNode& plan,
     }
 }
 
-Status OlapRangePartitionPruner::evaluate(RuntimeState* state, int node_id,
-                                          const std::set<int32_t>& allowed,
+Status OlapRangePartitionPruner::evaluate(RuntimeState* state, const std::set<int32_t>& allowed,
                                           std::span<const TRuntimeFilterDesc> descriptors,
                                           const InitialRfBatch& batch,
                                           std::span<const olap_rf::PredicateView> views,
@@ -447,11 +448,11 @@ Status OlapRangePartitionPruner::evaluate(RuntimeState* state, int node_id,
         const auto& desc = descriptors[entry.desc_idx];
         const auto& type = _slot->type();
         const auto& view = views[i];
-        const auto* ref = view.ref;
-        if (view.slot != _slot || ref->tuple_id != _slot->parent() ||
-            (ref->__isset.col_unique_id && ref->col_unique_id != _slot->col_unique_id()) ||
-            !olap_rf::matches(desc.planId_to_target_expr.at(node_id).nodes.back().type, type.type,
-                              type.scale)) {
+        const auto* node = view.slot_node;
+        if (!node || view.slot != _slot || node->slot_ref.tuple_id != _slot->parent() ||
+            (node->slot_ref.__isset.col_unique_id &&
+             node->slot_ref.col_unique_id != _slot->col_unique_id()) ||
+            !olap_rf::matches(node->type, type.type, type.scale)) {
             ++result.skipped["TargetMismatch"];
             continue;
         }

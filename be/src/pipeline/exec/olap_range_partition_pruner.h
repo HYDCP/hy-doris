@@ -59,7 +59,7 @@ public:
     bool usable() const { return _slot && !_ranges.empty(); }
     const Reasons& boundary_errors() const { return _errors; }
 
-    Status evaluate(RuntimeState* state, int node_id, const std::set<int32_t>& allowed,
+    Status evaluate(RuntimeState* state, const std::set<int32_t>& allowed,
                     std::span<const TRuntimeFilterDesc> descriptors, const InitialRfBatch& batch,
                     std::span<const olap_rf::PredicateView> views,
                     std::span<const TabletWithVersion> tablets, Decision& result) const;
