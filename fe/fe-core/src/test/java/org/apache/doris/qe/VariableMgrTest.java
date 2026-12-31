@@ -65,6 +65,90 @@ public class VariableMgrTest {
     }
 
     @Test
+    public void testDateTimeV2RfSessionAndStatementScope() throws Exception {
+        String name = SessionVariable.ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN;
+        SessionVariable session = new SessionVariable();
+        SessionVariable other = new SessionVariable();
+        for (boolean enabled : new boolean[] {true, false}) {
+            VariableMgr.setVar(session, new SetVar(SetType.SESSION, name, new StringLiteral(Boolean.toString(enabled))));
+            Assert.assertEquals(enabled, session.isEnableOlapDateTimeV2RfPushdown());
+            Assert.assertFalse(other.isEnableOlapDateTimeV2RfPushdown());
+            session.setIsSingleSetVar(true);
+            try {
+                VariableMgr.setVar(session,
+                        new SetVar(SetType.SESSION, name, new StringLiteral(Boolean.toString(!enabled))));
+                Assert.assertEquals(!enabled, session.toThrift().isSetEnableOlapDatetimev2RfPushdown());
+            } finally {
+                VariableMgr.revertSessionValue(session);
+                session.setIsSingleSetVar(false);
+                session.clearSessionOriginValue();
+            }
+            Assert.assertEquals(enabled, session.isEnableOlapDateTimeV2RfPushdown());
+        }
+    }
+
+    @Test
+    public void testPartitionPruningLimitScope() throws Exception {
+        String name = SessionVariable.OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS;
+        SessionVariable session = new SessionVariable();
+        SessionVariable other = new SessionVariable();
+        for (String value : new String[] {"0", "1", "4096", "2147483647"}) {
+            VariableMgr.setVar(session, new SetVar(SetType.SESSION, name, new StringLiteral(value)));
+            Assert.assertEquals(Integer.parseInt(value), session.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+            session.setIsSingleSetVar(true);
+            try {
+                VariableMgr.setVar(session, new SetVar(SetType.SESSION, name, new StringLiteral("3")));
+                Assert.assertEquals(3, session.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+            } finally {
+                VariableMgr.revertSessionValue(session);
+                session.setIsSingleSetVar(false);
+                session.clearSessionOriginValue();
+            }
+            Assert.assertEquals(Integer.parseInt(value), session.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+        }
+        for (String value : new String[] {"-1", "1.5", "bad", "2147483648"}) {
+            Assert.assertThrows(DdlException.class, () ->
+                    VariableMgr.setVar(session, new SetVar(SetType.SESSION, name, new StringLiteral(value))));
+            Assert.assertEquals(Integer.MAX_VALUE, session.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+        }
+        Assert.assertEquals(4096, other.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+    }
+
+    // A GLOBAL write also changes its caller. Keep the pre-existing session separate.
+    private void withPartitionPruningLimit(int temporary, Runnable body) throws Exception {
+        String name = SessionVariable.OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS;
+        SessionVariable existing = VariableMgr.newSessionVariable();
+        int original = existing.getOlapRuntimeFilterPartitionPruneMaxPartitions();
+        try {
+            VariableMgr.setVar(VariableMgr.newSessionVariable(),
+                    new SetVar(SetType.GLOBAL, name, new StringLiteral(Integer.toString(temporary))));
+            Assert.assertEquals(temporary,
+                    VariableMgr.newSessionVariable().getOlapRuntimeFilterPartitionPruneMaxPartitions());
+            Assert.assertEquals(original, existing.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+            body.run();
+        } finally {
+            VariableMgr.setVar(VariableMgr.newSessionVariable(),
+                    new SetVar(SetType.GLOBAL, name, new StringLiteral(Integer.toString(original))));
+            Assert.assertEquals(original,
+                    VariableMgr.newSessionVariable().getOlapRuntimeFilterPartitionPruneMaxPartitions());
+        }
+    }
+
+    @Test
+    public void testPartitionPruningLimitInheritance() throws Exception {
+        int entry = VariableMgr.newSessionVariable().getOlapRuntimeFilterPartitionPruneMaxPartitions();
+        int temporary = entry == 3 ? 4 : 3;
+        withPartitionPruningLimit(temporary, () -> {
+            IllegalStateException sentinel = new IllegalStateException("expected test failure");
+            IllegalStateException caught = Assert.assertThrows(IllegalStateException.class,
+                    () -> withPartitionPruningLimit(0, () -> {
+                        throw sentinel;
+                    }));
+            Assert.assertSame(sentinel, caught);
+        });
+    }
+
+    @Test
     public void testNormal() throws Exception {
         SessionVariable var = VariableMgr.newSessionVariable();
         long originExecMemLimit = var.getMaxExecMemByte();

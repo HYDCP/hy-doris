@@ -827,6 +827,17 @@ enum TPushAggOp {
 	COUNT_ON_INDEX = 4
 }
 
+// A copy of one selected base-table partition's original [start, end) bounds.
+// An absent endpoint denotes an unbounded side.
+struct TPartitionBoundary {
+  1: optional Types.TPartitionId partition_id
+  2: optional Types.TSlotId slot_id
+  3: optional Exprs.TExprNode range_start
+  4: optional Exprs.TExprNode range_end
+  5: optional list<Exprs.TExprNode> list_values
+  6: optional bool range_end_inclusive = false
+}
+
 struct TOlapScanNode {
   1: required Types.TTupleId tuple_id
   2: required list<string> key_column_name
@@ -848,6 +859,9 @@ struct TOlapScanNode {
   16: optional list<i32> distribute_column_ids
   17: optional i32 schema_version
   18: optional list<i32> topn_filter_source_node_ids //deprecated, move to TPlanNode.106
+  27: optional list<TPartitionBoundary> partition_boundaries
+  // HYDCP: only these filters may eliminate tasks using the above boundaries.
+  30000: optional set<i32> range_pruning_filter_ids
 }
 
 struct TEqJoinCondition {

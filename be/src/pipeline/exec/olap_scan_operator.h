@@ -19,7 +19,9 @@
 
 #include <stdint.h>
 
+#include <span>
 #include <string>
+#include <unordered_set>
 
 #include "cloud/cloud_tablet.h"
 #include "common/status.h"
@@ -36,6 +38,11 @@ class NewOlapScanner;
 
 namespace doris::pipeline {
 
+namespace olap_rf {
+struct PredicateView;
+}
+class DateTimeV2RfPushdown;
+class OlapRangePartitionPruner;
 class OlapScanOperatorX;
 class OlapScanLocalState final : public ScanLocalState<OlapScanLocalState> {
 public:
@@ -45,6 +52,7 @@ public:
     OlapScanLocalState(RuntimeState* state, OperatorXBase* parent) : Base(state, parent) {}
     Status init(RuntimeState* state, LocalStateInfo& info) override;
     Status prepare(RuntimeState* state) override;
+    Status open(RuntimeState* state) override;
     TOlapScanNode& olap_scan_node() const;
 
     std::string name_suffix() const override {
@@ -68,6 +76,11 @@ private:
     void set_scan_ranges(RuntimeState* state,
                          const std::vector<TScanRangeParams>& scan_ranges) override;
     Status _init_profile() override;
+    InitialRfBatch* _initial_rf_batch() override;
+    std::vector<olap_rf::PredicateView> _inspect_initial_filters() const;
+    void _collect_datetimev2_filters(DateTimeV2RfPushdown& pushdown,
+                                     std::span<const olap_rf::PredicateView> views = {});
+    Status _apply_datetimev2_filters(DateTimeV2RfPushdown& pushdown);
     Status _process_conjuncts(RuntimeState* state) override;
     bool _is_key_column(const std::string& col_name) override;
 
@@ -111,6 +124,16 @@ private:
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
     std::vector<TCondition> _olap_filters;
+    bool _enable_datetimev2_rf_pushdown = false;
+    InitialRfBatch _initial_filters;
+    bool _can_prune = false;
+    std::unordered_set<int64_t> _pruned_partitions;
+    RuntimeProfile::Counter* _prune_filters = nullptr;
+    RuntimeProfile::Counter* _prune_partitions = nullptr;
+    RuntimeProfile::Counter* _prune_tablets = nullptr;
+    RuntimeProfile::Counter* _prune_time = nullptr;
+
+    Status _compact_scan_tasks();
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _maybe_read_column_ids;
 
@@ -122,6 +145,11 @@ private:
     RuntimeProfile::Counter* _reader_init_timer = nullptr;
     RuntimeProfile::Counter* _scanner_init_timer = nullptr;
     RuntimeProfile::Counter* _process_conjunct_timer = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_candidates = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_applied = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_skipped = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_derive_time = nullptr;
+    RuntimeProfile::Counter* _datetimev2_rf_binding_miss = nullptr;
 
     RuntimeProfile::Counter* _io_timer = nullptr;
     RuntimeProfile::Counter* _read_compressed_counter = nullptr;
@@ -272,11 +300,13 @@ public:
     OlapScanOperatorX(ObjectPool* pool, const TPlanNode& tnode, int operator_id,
                       const DescriptorTbl& descs, int parallel_tasks,
                       const TQueryCacheParam& cache_param);
+    Status open(RuntimeState* state) override;
 
 private:
     friend class OlapScanLocalState;
     TOlapScanNode _olap_scan_node;
     TQueryCacheParam _cache_param;
+    std::shared_ptr<const OlapRangePartitionPruner> _pruner;
 };
 
 } // namespace doris::pipeline

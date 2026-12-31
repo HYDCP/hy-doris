@@ -17,12 +17,40 @@
 
 #pragma once
 
+#include <string_view>
 #include <utility>
 
 #include "exprs/runtime_filter.h"
 #include "pipeline/dependency.h"
 
 namespace doris::pipeline {
+
+// One descriptor can append zero, one or two predicates. Offsets are relative to roots,
+// not to the static conjuncts already present at open. Never populated for late arrivals.
+struct InitialRfBatch {
+    struct Entry {
+        size_t desc_idx;
+        int filter_id;
+        size_t begin;
+        size_t end;
+    };
+    size_t base = 0;
+    std::vector<Entry> entries;
+    std::vector<vectorized::VRuntimeFilterPtr> roots;
+    size_t binding_misses = 0;
+
+    // Only consumers requesting diagnostics pay for zero-root outcomes.
+    struct Outcome {
+        size_t desc_idx;
+        int filter_id;
+        std::string_view reason;
+    };
+    bool record_outcomes = false;
+    std::vector<Outcome> outcomes;
+
+    void verify(const std::vector<TRuntimeFilterDesc>& descs,
+                const vectorized::VExprContextSPtrs& conjuncts);
+};
 
 class RuntimeFilterConsumer {
 public:
@@ -47,7 +75,14 @@ protected:
     // Register and get all runtime filters at Init phase.
     Status _register_runtime_filter(bool need_local_merge);
     // Get all arrived runtime filters at Open phase.
-    Status _acquire_runtime_filter();
+    Status _acquire_runtime_filter(InitialRfBatch* out = nullptr);
+    const std::vector<TRuntimeFilterDesc>& _consumer_filter_descs() const {
+        return _runtime_filter_descs;
+    }
+    // Resolve InitialRfBatch indices against the same snapshot used for registration and binding.
+    const TRuntimeFilterDesc& _consumer_filter_desc(size_t index) const {
+        return _runtime_filter_descs[index];
+    }
     // Append late-arrival runtime filters to the vconjunct_ctx.
     Status _append_rf_into_conjuncts(const std::vector<vectorized::VRuntimeFilterPtr>& vexprs);
 
