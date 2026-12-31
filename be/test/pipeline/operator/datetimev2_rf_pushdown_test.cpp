@@ -445,6 +445,20 @@ TEST_F(DateTimeV2RfPushdownTest, TableModelsAndAggregateSafety) {
         const bool safe = agg == TPushAggOp::COUNT_ON_INDEX;
         scan.check_profile(1, safe, safe ? "" : "UnsafeColumn=1");
         EXPECT_EQ(safe, scan.range().is_fixed_value_range());
+        if (safe) {
+            ASSERT_EQ(1, scan.local->_olap_filters.size());
+            const auto& filter = scan.local->_olap_filters.front();
+            EXPECT_EQ("row_date", filter.column_name);
+            EXPECT_EQ("*=", filter.condition_op);
+            EXPECT_TRUE(filter.marked_by_runtime_filter);
+            ASSERT_EQ(1, filter.condition_values.size());
+            EXPECT_EQ(BATCH, filter.condition_values.front());
+            ASSERT_EQ(1, scan.local->_conjuncts.size());
+            const auto& root = scan.local->_conjuncts.front()->root();
+            ASSERT_TRUE(root->is_rf_wrapper());
+            EXPECT_NE(nullptr, dynamic_cast<vectorized::VCastExpr*>(
+                                       root->get_impl()->children().front().get()));
+        }
     }
 }
 
@@ -692,18 +706,101 @@ TEST_F(DateTimeV2RfPushdownTest, OpenExitReleasesRoots) {
     EXPECT_TRUE(scan.local->_conjuncts[0]->root()->is_rf_wrapper());
 }
 
+TEST_F(DateTimeV2RfPushdownTest, MinimumTimeAndAdjacentSecond) {
+    const auto minimum = type_limit<DateTime>::min();
+    const auto next = DateTime(timestamp("0000-01-01 00:00:01"));
+    ASSERT_EQ(MIN_DATETIME_V2, minimum.to_date_int_val());
+    ASSERT_LT(minimum.to_date_int_val(), next.to_date_int_val());
+    for (bool nullable : {false, true}) {
+        using RF = TRuntimeFilterType;
+        using MM = TMinMaxRuntimeFilterType;
+        for (auto [type, kind] : {std::pair {RF::IN, MM::MIN_MAX},
+                                  {RF::MIN_MAX, MM::MIN},
+                                  {RF::MIN_MAX, MM::MAX},
+                                  {RF::MIN_MAX, MM::MIN_MAX}}) {
+            SCOPED_TRACE(testing::Message()
+                         << "nullable=" << nullable << " type=" << type << " kind=" << kind);
+            auto desc = descriptor(1, type);
+            if (type == RF::MIN_MAX) {
+                desc.__set_min_max_type(kind);
+            }
+            desc.planId_to_target_expr.at(SCAN_NODE).nodes.back().__set_is_nullable(nullable);
+            Scan scan(&_env, enabled());
+            scan.descs->get_slot_descriptor(0)->_is_nullable = nullable;
+            ASSERT_TRUE(scan.run(desc, {MIN_DATETIME_V2}).ok());
+            const int roots = type == RF::MIN_MAX && kind == MM::MIN_MAX ? 2 : 1;
+            scan.check_profile(roots, roots);
+            EXPECT_FALSE(scan.range().contain_null());
+            const auto& filters = scan.local->_olap_filters;
+            if (kind == MM::MIN) {
+                auto range = scan.range();
+                EXPECT_TRUE(range.is_in_range(minimum));
+                EXPECT_TRUE(range.is_in_range(next));
+                if (nullable) {
+                    ASSERT_EQ(1, filters.size());
+                    EXPECT_EQ("is", filters[0].condition_op);
+                    EXPECT_EQ(std::vector<std::string> {"not null"}, filters[0].condition_values);
+                } else {
+                    EXPECT_TRUE(filters.empty());
+                }
+            } else {
+                // A closed interval [TYPE_MIN, TYPE_MIN] also becomes an IN condition.
+                ASSERT_EQ(1, scan.range().get_fixed_value_size());
+                EXPECT_TRUE(scan.range().get_fixed_value_set().contains(minimum));
+                ASSERT_EQ(1, filters.size());
+                EXPECT_EQ("*=", filters[0].condition_op);
+                EXPECT_EQ(std::vector<std::string> {"0000-01-01 00:00:00"},
+                          filters[0].condition_values);
+                EXPECT_TRUE(filters[0].marked_by_runtime_filter);
+            }
+        }
+    }
+}
+
+TEST_F(DateTimeV2RfPushdownTest, MinimumTimeContradictsStaticLowerBound) {
+    for (bool nullable : {false, true}) {
+        Scan scan(&_env, enabled());
+        auto desc = descriptor(1, TRuntimeFilterType::MIN_MAX);
+        desc.__set_min_max_type(TMinMaxRuntimeFilterType::MAX);
+        desc.planId_to_target_expr.at(SCAN_NODE).nodes.back().__set_is_nullable(nullable);
+        scan.descs->get_slot_descriptor(0)->_is_nullable = nullable;
+        ASSERT_TRUE(scan.init({desc}).ok());
+        ASSERT_TRUE(scan.publish(desc, {MIN_DATETIME_V2}).ok());
+        ASSERT_TRUE(scan.acquire().ok());
+        DateTimeV2RfPushdown pushdown;
+        scan.local->_collect_datetimev2_filters(pushdown);
+        ASSERT_TRUE(scan.local->_normalize_conjuncts(scan.state.get()).ok());
+        auto& range = std::get<Range>(scan.local->_colname_to_value_range.at("row_date"));
+        ASSERT_TRUE(range.add_range(FILTER_LARGER, type_limit<DateTime>::min()).ok());
+        ASSERT_FALSE(range.is_empty_value_range());
+        ASSERT_TRUE(scan.local->_apply_datetimev2_filters(pushdown).ok());
+        EXPECT_EQ(1, pushdown.applied());
+        EXPECT_TRUE(range.is_empty_value_range());
+        EXPECT_FALSE(range.contain_null());
+        EXPECT_FALSE(range.get_marked_by_runtime_filter());
+        EXPECT_TRUE(scan.local->_eos.load());
+        EXPECT_EQ(nullptr, scan.local->_scan_dependency->is_blocked_by(nullptr));
+    }
+}
+
 TEST_F(DateTimeV2RfPushdownTest, StaticRangesAndRandomizedReference) {
     constexpr uint32_t seed = 208031;
     std::minstd_rand random(seed);
-    const std::vector<uint64_t> domain = {
-            timestamp("0001-01-01 00:00:00"), timestamp("2024-02-28 23:59:59"),
-            timestamp("2024-02-29 00:00:00"), timestamp("2024-02-29 15:30:00"),
-            timestamp("2024-02-29 23:59:59"), timestamp("2024-03-01 00:00:00"),
-            timestamp("9999-12-31 23:59:59")};
+    const auto leap_start = timestamp("2024-02-29 00:00:00");
+    const auto leap_end = timestamp("2024-02-29 23:59:59");
+    const std::vector<uint64_t> domain = {timestamp("0001-01-01 00:00:00"),
+                                          timestamp("2024-02-28 23:59:59"),
+                                          leap_start,
+                                          timestamp("2024-02-29 15:30:00"),
+                                          leap_end,
+                                          timestamp("2024-03-01 00:00:00"),
+                                          timestamp("9999-12-31 23:59:59"),
+                                          MIN_DATETIME_V2,
+                                          timestamp("0000-01-01 00:00:01")};
     for (bool in : {false, true}) {
         for (bool fractional : {false, true}) {
             auto desc = descriptor(7, in ? TRuntimeFilterType::IN : TRuntimeFilterType::MIN_MAX);
-            const uint64_t min = domain[2], max = domain[4] + (fractional ? 1 : 0);
+            const uint64_t min = leap_start, max = leap_end + (fractional ? 1 : 0);
             Scan scan(&_env, enabled());
             ASSERT_TRUE(scan.init({desc}).ok());
             ASSERT_TRUE(scan.publish(desc, {min, max}).ok());
@@ -819,9 +916,9 @@ TEST_F(DateTimeV2RfPushdownTest, InvalidLiteralOrReversedPairSkipsWholeFilter) {
         Scan scan(&_env, enabled());
         auto desc = descriptor(1, TRuntimeFilterType::MIN_MAX);
         ASSERT_TRUE(scan.init({desc}).ok());
-        ASSERT_TRUE(scan.publish(desc, {timestamp(BATCH), timestamp("2026-12-30 00:00:00")}).ok());
+        ASSERT_TRUE(scan.publish(desc, {timestamp(BATCH), timestamp("2026-12-29 15:45:00")}).ok());
         ASSERT_TRUE(scan.acquire().ok());
-        const auto& roots = scan.local->_initial_filters.roots;
+        const auto roots = scan.local->_initial_filters.roots;
         ASSERT_EQ(2, roots.size());
         auto first = roots[0]->get_impl()->children();
         auto second = roots[1]->get_impl()->children();
@@ -836,18 +933,15 @@ TEST_F(DateTimeV2RfPushdownTest, InvalidLiteralOrReversedPairSkipsWholeFilter) {
         }
         roots[0]->get_impl()->set_children(first);
         roots[1]->get_impl()->set_children(second);
-        DateTimeV2RfPushdown pushdown;
-        scan.local->_collect_datetimev2_filters(pushdown);
-        Range range("row_date", true, -1, 0);
-        bool eos = false;
-        ASSERT_TRUE(pushdown.apply(
-                                    scan.local->_conjuncts, {}, [&](const auto&) { return &range; },
-                                    32, eos)
-                            .ok());
-        EXPECT_EQ(0, pushdown.applied());
-        EXPECT_EQ("InvalidStructure=2", pushdown.skip_reasons());
-        EXPECT_TRUE(range.is_whole_value_range());
-        EXPECT_FALSE(eos);
+        ASSERT_TRUE(scan.local->_process_conjuncts(scan.state.get()).ok());
+        scan.check_profile(2, 0, null_literal ? "InvalidStructure=2" : "InvertedBounds=2");
+        EXPECT_TRUE(scan.local->_olap_filters.empty());
+        EXPECT_TRUE(scan.range().is_whole_value_range());
+        EXPECT_FALSE(scan.local->_eos.load());
+        ASSERT_EQ(2, scan.local->_conjuncts.size());
+        for (size_t i = 0; i < roots.size(); ++i) {
+            EXPECT_EQ(roots[i], scan.local->_conjuncts[i]->root());
+        }
     }
 }
 

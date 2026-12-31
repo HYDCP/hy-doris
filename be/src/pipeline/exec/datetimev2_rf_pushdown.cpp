@@ -225,7 +225,7 @@ Status DateTimeV2RfPushdown::_apply_bounds(const Group& group, Range& target) {
     if (group.count == 2) {
         const size_t lower = group.ops[0] == Op::GE ? 0 : 1;
         if (bounds[lower] > bounds[1 - lower]) {
-            _skipped["InvalidStructure"] += 2;
+            _skipped["InvertedBounds"] += 2;
             return Status::OK();
         }
     }
