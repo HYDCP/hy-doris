@@ -211,6 +211,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_MAX_IN_NUM = "runtime_filter_max_in_num";
     public static final String ENABLE_OLAP_RUNTIME_FILTER_PARTITION_PRUNE =
             "enable_olap_runtime_filter_partition_prune";
+    public static final String OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS =
+            "olap_runtime_filter_partition_prune_max_partitions";
     public static final String ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN = "enable_olap_datetimev2_rf_pushdown";
 
     public static final String ENABLE_SYNC_RUNTIME_FILTER_SIZE = "enable_sync_runtime_filter_size";
@@ -1343,6 +1345,11 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = ENABLE_OLAP_RUNTIME_FILTER_PARTITION_PRUNE, needForward = true)
     private boolean enableOlapRuntimeFilterPartitionPrune = false;
+
+    // Per scan, after static pruning. Zero disables sending partition boundaries.
+    @VariableMgr.VarAttr(name = OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS,
+            needForward = true, setter = "setOlapRuntimeFilterPartitionPruneMaxPartitions")
+    private int olapRuntimeFilterPartitionPruneMaxPartitions = 4096;
 
     @VariableMgr.VarAttr(name = ENABLE_OLAP_DATETIMEV2_RF_PUSHDOWN, needForward = true)
     private boolean enableOlapDateTimeV2RfPushdown = false;
@@ -3666,6 +3673,15 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setEnableOlapRuntimeFilterPartitionPrune(boolean enable) {
         enableOlapRuntimeFilterPartitionPrune = enable;
+    }
+
+    public int getOlapRuntimeFilterPartitionPruneMaxPartitions() {
+        return olapRuntimeFilterPartitionPruneMaxPartitions;
+    }
+
+    public void setOlapRuntimeFilterPartitionPruneMaxPartitions(String value) throws Exception {
+        olapRuntimeFilterPartitionPruneMaxPartitions =
+                checkFieldValue(OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS, 0, value);
     }
 
     public boolean isEnableOlapDateTimeV2RfPushdown() {

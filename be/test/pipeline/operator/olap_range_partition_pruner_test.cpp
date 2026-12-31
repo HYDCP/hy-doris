@@ -17,6 +17,7 @@
 
 #include "pipeline/exec/olap_range_partition_pruner.h"
 
+#include <cstring>
 #include <future>
 
 #include "exprs/hybrid_set.h"
@@ -31,6 +32,8 @@
 #include "testutil/runtime_filter_test_util.h"
 #include "util/defer_op.h"
 #include "vec/columns/column_nullable.h"
+#include "vec/exprs/vliteral.h"
+#include "vec/exprs/vslot_ref.h"
 #include "vec/runtime/shared_hash_table_controller.h"
 
 namespace doris::pipeline::test {
@@ -374,6 +377,100 @@ TEST_F(OlapRfIntegrationTest, OneSidedAndMicrosecondBounds) {
             EXPECT_EQ((id < 29 && kind != TMinMaxRuntimeFilterType::MAX) ||
                               (id > 29 && kind != TMinMaxRuntimeFilterType::MIN),
                       scan.local->_pruned_partitions.contains(id));
+        }
+    }
+}
+
+TEST_F(OlapRfIntegrationTest, InvertedBoundsDoNotChangeScanSemantics) {
+    const auto low = timestamp(BATCH);
+    const auto high = timestamp("2026-12-29 15:45:00");
+    for (bool cast : {false, true}) {
+        for (bool pushdown : {false, true}) {
+            if (!cast && pushdown) {
+                continue; // A1 only accepts a widening cast.
+            }
+            for (bool pruning : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << "cast=" << cast << " A1=" << pushdown << " pruning=" << pruning);
+                TQueryOptions opts;
+                opts.__set_enable_olap_datetimev2_rf_pushdown(pushdown);
+                Scan scan(&_env, opts);
+                auto plan = daily_plan();
+                if (!pruning) {
+                    plan.__isset.partition_boundaries = plan.__isset.range_pruning_filter_ids =
+                            false;
+                }
+                auto desc = descriptor(1, TRuntimeFilterType::MIN_MAX, cast);
+                desc.__set_null_aware(false);
+                ASSERT_TRUE(scan.init(plan, {desc}, ranges).ok());
+                ASSERT_TRUE(scan.publish(desc, {low, high}).ok());
+                auto& local = *scan.local;
+                const auto start = local._conjuncts.size();
+                auto* batch = local._initial_rf_batch();
+                ASSERT_EQ(pruning || pushdown, batch != nullptr);
+                ASSERT_TRUE(local._acquire_runtime_filter(batch).ok());
+                // With both optimizations off, only the normal conjuncts receive the RF.
+                ASSERT_EQ(start + 2, local._conjuncts.size());
+                vectorized::VExprSPtr ge;
+                vectorized::VExprSPtr le;
+                for (size_t i = start; i < start + 2; ++i) {
+                    auto root = std::dynamic_pointer_cast<vectorized::VRuntimeFilterWrapper>(
+                            local._conjuncts[i]->root());
+                    ASSERT_TRUE(root);
+                    auto impl = root->get_impl();
+                    ASSERT_EQ(2, impl->children().size());
+                    auto probe = impl->children()[0];
+                    if (cast) {
+                        ASSERT_EQ(TExprNodeType::CAST_EXPR, probe->node_type());
+                        ASSERT_EQ(1, probe->children().size());
+                        probe = probe->children().front();
+                    }
+                    auto slot = std::dynamic_pointer_cast<vectorized::VSlotRef>(probe);
+                    ASSERT_TRUE(slot);
+                    ASSERT_EQ(0, slot->slot_id());
+                    ASSERT_TRUE(root->op() == TExprOpcode::GE || root->op() == TExprOpcode::LE);
+                    (root->op() == TExprOpcode::GE ? ge : le) = impl;
+                }
+                ASSERT_TRUE(ge && le);
+                auto ge_args = ge->children();
+                auto le_args = le->children();
+                std::swap(ge_args[1], le_args[1]);
+                ge->set_children(ge_args);
+                le->set_children(le_args);
+                auto expect_literal = [](const auto& expr, uint64_t expected) {
+                    auto literal =
+                            std::dynamic_pointer_cast<vectorized::VLiteral>(expr->children()[1]);
+                    ASSERT_TRUE(literal);
+                    const auto bytes = literal->get_column_ptr()->get_data_at(0);
+                    uint64_t actual;
+                    ASSERT_EQ(sizeof(actual), bytes.size);
+                    std::memcpy(&actual, bytes.data, sizeof(actual));
+                    EXPECT_EQ(expected, actual);
+                };
+                expect_literal(ge, high);
+                expect_literal(le, low);
+
+                ASSERT_TRUE(local._process_conjuncts(scan.state.get()).ok());
+                const auto& range = std::get<ColumnValueRange<TYPE_DATETIMEV2>>(
+                        local._colname_to_value_range.at("row_date"));
+                EXPECT_EQ(!cast, range.is_empty_value_range());
+                EXPECT_EQ(!cast, local._eos.load());
+                if (cast) {
+                    EXPECT_TRUE(range.is_whole_value_range());
+                    EXPECT_EQ(start + 2, local._conjuncts.size());
+                } else {
+                    EXPECT_TRUE(local._scan_dependency->ready());
+                }
+                EXPECT_TRUE(local._pruned_partitions.empty());
+                EXPECT_EQ(16, local._scan_ranges.size());
+                scan.expect_counts(0, 0, 0);
+                auto* profile = local.profile();
+                EXPECT_EQ(0, profile->get_counter("DateTimeV2RFApplied")->value());
+                const auto* a = profile->get_info_string("DateTimeV2RFSkipReasons");
+                const auto* p = profile->get_info_string("RangePruningSkipReason");
+                EXPECT_EQ(pushdown ? "InvertedBounds=2" : "", a ? *a : std::string());
+                EXPECT_EQ(pruning ? "InvertedBounds=1" : "", p ? *p : std::string());
+            }
         }
     }
 }
@@ -736,6 +833,17 @@ TEST_F(OlapRfIntegrationTest, NullAwarePartitionAndFractionalInput) {
         EXPECT_FALSE(scan.local->_pruned_partitions.contains(27));
         EXPECT_EQ(null_only, scan.local->_pruned_partitions.contains(29));
         EXPECT_EQ(null_only ? 3 : 2, scan.local->_pruned_partitions.size());
+        ASSERT_TRUE(scan.local->_compact_scan_tasks().ok());
+        scan.expect_counts(1, null_only ? 3 : 2, null_only ? 12 : 8);
+        if (null_only) {
+            ASSERT_EQ(4, scan.local->_scan_ranges.size());
+            ASSERT_EQ(4, scan.local->_tablets.size());
+            ASSERT_EQ(4, scan.local->_read_sources.size());
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(270 + i, scan.local->_scan_ranges[i]->tablet_id);
+                EXPECT_EQ(270 + i, scan.local->_tablets[i].tablet->tablet_id());
+            }
+        }
     }
 }
 

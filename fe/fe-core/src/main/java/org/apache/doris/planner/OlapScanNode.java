@@ -70,6 +70,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.normalize.Normalizer;
 import org.apache.doris.planner.normalize.PartitionRangePredicateNormalizer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.statistics.StatisticalType;
 import org.apache.doris.statistics.StatsDeriveResult;
@@ -1864,8 +1865,10 @@ public class OlapScanNode extends ScanNode {
         computeNumNodes();
         computeStatsForNereids();
         ConnectContext context = ConnectContext.get();
-        rangePruning = context != null && context.getSessionVariable().isEnableOlapRuntimeFilterPartitionPrune()
-                ? OlapRangePruningPlanner.plan(this) : null;
+        SessionVariable vars = context == null ? null : context.getSessionVariable();
+        rangePruning = vars != null && vars.isEnableOlapRuntimeFilterPartitionPrune()
+                ? OlapRangePruningPlanner.plan(this, vars.getOlapRuntimeFilterPartitionPruneMaxPartitions())
+                : null;
     }
 
     private void computeStatsForNereids() {

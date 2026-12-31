@@ -285,7 +285,7 @@ Status read_filter(RuntimeState* state, const TRuntimeFilterDesc& desc, Roots ro
             (bound->op() == TExprOpcode::GE ? filter.lower : filter.upper) = *key;
         }
         if (filter.lower && filter.upper && *filter.lower > *filter.upper) {
-            return skip("InvalidStructure");
+            return skip("InvertedBounds");
         }
     }
     // Single-sided predicates from NLJ are ordinary comparisons. For equality

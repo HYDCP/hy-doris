@@ -47,6 +47,7 @@ import com.google.common.collect.BoundType;
 import com.google.common.collect.Range;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -78,10 +79,15 @@ final class OlapRangePruningPlanner {
         }
     }
 
-    static Snapshot plan(OlapScanNode scan) {
+    static Snapshot plan(OlapScanNode scan, int maxPartitions) {
+        // Bound the work before deduplication or encoding. Never send a truncated snapshot.
+        Collection<Long> selected = scan.getSelectedPartitionIds();
+        if (maxPartitions <= 0 || selected.isEmpty() || selected.size() > maxPartitions) {
+            return null;
+        }
         OlapTable table = scan.getOlapTable();
-        if (scan.getRuntimeFilters().isEmpty() || scan.getSelectedPartitionIds().isEmpty()
-                || table.getType() != TableType.OLAP || scan.getSelectedIndexId() != table.getBaseIndexId()) {
+        if (scan.getRuntimeFilters().isEmpty() || table.getType() != TableType.OLAP
+                || scan.getSelectedIndexId() != table.getBaseIndexId()) {
             return null;
         }
         PartitionInfo info = table.getPartitionInfo();
@@ -130,7 +136,7 @@ final class OlapRangePruningPlanner {
         List<TPartitionBoundary> boundaries = new ArrayList<>();
         Map<Long, PartitionItem> formal = info.getIdToItem(false);
         Set<Long> visited = new HashSet<>();
-        for (long id : scan.getSelectedPartitionIds()) {
+        for (long id : selected) {
             if (!visited.add(id)) {
                 continue;
             }
