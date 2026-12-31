@@ -146,9 +146,10 @@ Status SetSinkLocalState<is_intersect>::_check_build_size(size_t bytes) const {
     constexpr size_t BUILD_BLOCK_MAX_SIZE = 4ULL * 1024 * 1024 * 1024;
     if (bytes >= BUILD_BLOCK_MAX_SIZE) {
         return Status::NotSupported(
-                "Set build guard: mode={}, node={}, rows={}, allocated_bytes={}, limit={}",
+                "Set build guard: mode={}, node={}, rows={}, allocated_bytes={}, limit={}, "
+                "logical_bytes={}. The limit applies to allocated_bytes.",
                 _build_mode_name(), _parent->node_id(), _mutable_block.rows(), bytes,
-                BUILD_BLOCK_MAX_SIZE);
+                BUILD_BLOCK_MAX_SIZE, _mutable_block.bytes());
     }
     return Status::OK();
 }

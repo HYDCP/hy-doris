@@ -22,6 +22,15 @@ import org.apache.doris.regression.action.ProfileAction
 // Repeat with string_overflow_size and pre_serialize_keys_limit_bytes set to
 // 8589934592 separately, then together. The suite never changes BE settings.
 suite("test_set_operation_large_string", "p2,nonConcurrent") {
+    def backends = sql_return_maparray("SHOW BACKENDS")
+    assertTrue(backends.any { it.Alive == "true" && it.SystemDecommissioned == "false" },
+            "SHOW BACKENDS returned no live, non-decommissioned BE")
+    if (backends.size() != 1) {
+        logger.info("Skipping test_set_operation_large_string: requires an isolated single BE, " +
+                "found ${backends.size()} registered BEs")
+        return
+    }
+
     sql "SET enable_sql_cache = false"
     sql "SET enable_set_operation_build_guard = false"
     sql "SET parallel_pipeline_task_num = 1"

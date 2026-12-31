@@ -422,9 +422,22 @@ TEST(SetOperatorTest, BuildLimits) {
     for (auto guard : std::vector<std::optional<bool>> {true, std::nullopt}) {
         SetFixture<true> f;
         ASSERT_TRUE(f.init(guard).ok());
+        // Keep the logical size small while simulating allocations at the guard boundary.
+        auto input = strings({"A", "BC"});
+        const auto logical_bytes = input.bytes();
+        ASSERT_TRUE(f.push(input, false).ok());
         EXPECT_TRUE(f.local()._check_build_size(limit - 1).ok());
-        EXPECT_FALSE(f.local()._check_build_size(limit).ok());
-        EXPECT_FALSE(f.local()._check_build_size(limit + 1).ok());
+        for (size_t allocated : {limit, limit + 1}) {
+            const auto status = f.local()._check_build_size(allocated);
+            ASSERT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status.to_string();
+            const auto message = status.to_string();
+            const auto mode = guard.has_value() ? "mode=GUARD_SESSION" : "mode=GUARD_MISSING";
+            const auto sizes = "rows=2, allocated_bytes=" + std::to_string(allocated) +
+                               ", limit=" + std::to_string(limit) +
+                               ", logical_bytes=" + std::to_string(logical_bytes) + ".";
+            EXPECT_NE(std::string::npos, message.find(mode)) << message;
+            EXPECT_NE(std::string::npos, message.find(sizes)) << message;
+        }
     }
 }
 
@@ -1408,6 +1421,9 @@ TEST(SetOperatorTest, DISABLED_GuardStopsBeforePublication) {
             if (guard != false && f.local()._mutable_block.allocated_bytes() >= (1ULL << 32)) {
                 ASSERT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status.to_string();
                 ASSERT_NE(std::string::npos, status.to_string().find("Set build guard"));
+                const auto logical = std::to_string(f.local()._mutable_block.bytes());
+                EXPECT_NE(std::string::npos,
+                          status.to_string().find("logical_bytes=" + logical + "."));
                 rejected = true;
                 break;
             }
