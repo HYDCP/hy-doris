@@ -20,6 +20,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,7 +48,8 @@ public:
 
     // Called before normalization. A null slot denotes a target unsafe for storage pushdown.
     void collect(const TRuntimeFilterDesc& desc, const SlotDescriptor* slot,
-                 std::span<const Root> roots);
+                 std::span<const Root> roots,
+                 std::optional<std::string_view> checked = std::nullopt);
 
     // Only residual predicates that survived normalization may contribute a constraint.
     Status apply(const vectorized::VExprContextSPtrs& conjuncts,

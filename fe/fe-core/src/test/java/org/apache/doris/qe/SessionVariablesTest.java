@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -149,6 +150,40 @@ public class SessionVariablesTest extends TestWithFeService {
             Assertions.assertEquals(enabled, received.isSetEnableOlapDatetimev2RfPushdown());
             Assertions.assertEquals(enabled, received.isEnableOlapDatetimev2RfPushdown());
         }
+    }
+
+    @Test
+    public void testPartitionPruningIndependentOfDateTimeV2Pushdown() {
+        SessionVariable sender = new SessionVariable();
+        SessionVariable receiver = new SessionVariable();
+        Assertions.assertFalse(sender.isEnableOlapRuntimeFilterPartitionPrune());
+        for (boolean pruning : new boolean[] {true, false}) {
+            for (boolean pushdown : new boolean[] {false, true}) {
+                sender.setEnableOlapRuntimeFilterPartitionPrune(pruning);
+                sender.setEnableOlapDateTimeV2RfPushdown(pushdown);
+                receiver.setForwardedSessionVariables(sender.getForwardVariables());
+                Assertions.assertEquals(pruning, receiver.isEnableOlapRuntimeFilterPartitionPrune());
+                Assertions.assertEquals(pushdown, receiver.isEnableOlapDateTimeV2RfPushdown());
+                Assertions.assertEquals(pushdown, receiver.toThrift().isSetEnableOlapDatetimev2RfPushdown());
+            }
+        }
+    }
+
+    @Test
+    public void testForwardPartitionPruningLimit() throws Exception {
+        String name = SessionVariable.OLAP_RUNTIME_FILTER_PARTITION_PRUNE_MAX_PARTITIONS;
+        SessionVariable sender = new SessionVariable();
+        SessionVariable receiver = new SessionVariable();
+        Assertions.assertEquals(4096, sender.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+        for (int limit : new int[] {0, 1, 4096, Integer.MAX_VALUE}) {
+            sender.setOlapRuntimeFilterPartitionPruneMaxPartitions(Integer.toString(limit));
+            Map<String, String> variables = sender.getForwardVariables();
+            Assertions.assertEquals(Integer.toString(limit), variables.get(name));
+            receiver.setForwardedSessionVariables(variables);
+            Assertions.assertEquals(limit, receiver.getOlapRuntimeFilterPartitionPruneMaxPartitions());
+        }
+        receiver.setForwardedSessionVariables(Collections.emptyMap());
+        Assertions.assertEquals(Integer.MAX_VALUE, receiver.getOlapRuntimeFilterPartitionPruneMaxPartitions());
     }
 
     @Test

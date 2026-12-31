@@ -62,8 +62,14 @@ TEST_F(RuntimeFilterTest, InitialBatchOffsets) {
     ASSERT_TRUE(instance.publish(bounds).ok());
     ASSERT_TRUE(instance.publish(direct).ok());
     InitialRfBatch batch;
+    batch.record_outcomes = true;
     auto st = consumer._acquire_runtime_filter(&batch);
     ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(3, batch.outcomes.size());
+    EXPECT_EQ(10, batch.outcomes[0].filter_id);
+    EXPECT_EQ("Timeout", batch.outcomes[0].reason);
+    EXPECT_EQ("Ignored", batch.outcomes[1].reason);
+    EXPECT_EQ("Disabled", batch.outcomes[2].reason);
     EXPECT_EQ(1, batch.base);
     ASSERT_EQ(2, batch.entries.size());
     ASSERT_EQ(3, batch.roots.size());
