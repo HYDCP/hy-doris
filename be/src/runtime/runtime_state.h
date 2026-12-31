@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -519,6 +520,13 @@ public:
     bool enable_share_hash_table_for_broadcast_join() const {
         return _query_options.__isset.enable_share_hash_table_for_broadcast_join &&
                _query_options.enable_share_hash_table_for_broadcast_join;
+    }
+
+    std::optional<bool> set_operation_build_guard() const {
+        if (!_query_options.__isset.enable_set_operation_build_guard) {
+            return std::nullopt;
+        }
+        return _query_options.enable_set_operation_build_guard;
     }
 
     bool enable_hash_join_early_start_probe() const {

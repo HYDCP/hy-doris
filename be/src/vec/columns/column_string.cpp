@@ -38,8 +38,8 @@ template <typename T>
 void ColumnStr<T>::sanity_check() const {
 #ifndef NDEBUG
     sanity_check_simple();
-    auto count = (int)offsets.size();
-    for (int i = 0; i < count; ++i) {
+    const auto count = static_cast<ssize_t>(offsets.size());
+    for (ssize_t i = 0; i < count; ++i) {
         if (offsets[i] < offsets[i - 1]) {
             throw Exception(Status::InternalError("row count: {}, offsets[{}]: {}, offsets[{}]: {}",
                                                   count, i, offsets[i], i - 1, offsets[i - 1]));
@@ -51,7 +51,7 @@ void ColumnStr<T>::sanity_check() const {
 template <typename T>
 void ColumnStr<T>::sanity_check_simple() const {
 #ifndef NDEBUG
-    auto count = (int)offsets.size();
+    const auto count = static_cast<ssize_t>(offsets.size());
     if (chars.size() != offsets[count - 1]) {
         throw Exception(Status::InternalError("row count: {}, chars.size(): {}, offset[{}]: {}",
                                               count, chars.size(), count - 1, offsets[count - 1]));

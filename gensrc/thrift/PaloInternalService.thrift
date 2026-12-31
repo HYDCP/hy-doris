@@ -379,6 +379,8 @@ struct TQueryOptions {
   30000: optional bool report_query_statistics_to_coordinator
   // HYDCP: derive storage predicates for exact DATETIMEV2(0) to DATETIMEV2(6) runtime filters.
   30001: optional bool enable_olap_datetimev2_rf_pushdown = false
+  // HYDCP: new FEs explicitly send true or false. Missing 30002 enables the Set build guard.
+  30002: optional bool enable_set_operation_build_guard
 }
 
 

@@ -442,6 +442,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_SHARE_HASH_TABLE_FOR_BROADCAST_JOIN
             = "enable_share_hash_table_for_broadcast_join";
 
+    public static final String ENABLE_SET_OPERATION_BUILD_GUARD = "enable_set_operation_build_guard";
+
     // Optimize when probe side has no data for some hash join types
     public static final String ENABLE_HASH_JOIN_EARLY_START_PROBE = "enable_hash_join_early_start_probe";
 
@@ -1754,6 +1756,10 @@ public class SessionVariable implements Serializable, Writable {
 
     @VariableMgr.VarAttr(name = ENABLE_SHARE_HASH_TABLE_FOR_BROADCAST_JOIN, fuzzy = true)
     public boolean enableShareHashTableForBroadcastJoin = true;
+
+    // Keep INTERSECT/EXCEPT on the ordinary merge path and reject oversized build blocks.
+    @VariableMgr.VarAttr(name = ENABLE_SET_OPERATION_BUILD_GUARD, needForward = true, fuzzy = false)
+    public boolean enableSetOperationBuildGuard = false;
 
     @VariableMgr.VarAttr(name = ENABLE_HASH_JOIN_EARLY_START_PROBE, fuzzy = false)
     public boolean enableHashJoinEarlyStartProbe = false;
@@ -4402,6 +4408,8 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setReturnObjectDataAsBinary(returnObjectDataAsBinary);
         tResult.setTrimTailingSpacesForExternalTableQuery(trimTailingSpacesForExternalTableQuery);
         tResult.setEnableShareHashTableForBroadcastJoin(enableShareHashTableForBroadcastJoin);
+        // A BE receiving no field from an older FE must use the conservative guard.
+        tResult.setEnableSetOperationBuildGuard(enableSetOperationBuildGuard);
         tResult.setEnableHashJoinEarlyStartProbe(enableHashJoinEarlyStartProbe);
 
         tResult.setBatchSize(batchSize);
