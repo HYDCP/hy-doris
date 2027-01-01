@@ -27,41 +27,17 @@ suite("flink_connector") {
     def tableName = "flink_connector"
     sql """DROP TABLE IF EXISTS ${tableName}"""
     sql new File("""${context.file.parent}/ddl/create.sql""").text
-    logger.info("start delete local flink doris demo jar...")
-    def delete_local_spark_jar = "rm -rf flink-doris-demo.jar".execute()
-    logger.info("start download flink doris demo ...")
-    logger.info("getS3Url ==== ${getS3Url()}")
-    def download_spark_jar = "wget --quiet --continue --tries=3 ${getS3Url()}/regression/flink-doris-demo.jar".execute().getText()
-    def file = new File('flink-doris-demo.jar')
-    if (file.exists()) {
-        def fileSize = file.length()
-        assertEquals(fileSize, 167461032)
-        logger.info("finish download spark doris demo ...")
-    } else {
-        logger.info("flink-doris-demo.jar 文件不存在, 忽略")
-        return
-    }
 
-    def systemJavaPath = ["bash", "-c", "which java"].execute().text.trim()
-    logger.info("System java path: ${systemJavaPath}")
+    runFlinkConnectorJob("flink-doris-demo.jar",
+            "364a08226897f0cb8718deb4cf32d488bf77c16186a491e8fe2c26147b5ead67",
+            "com.doris.DorisFlinkDfSinkDemo", "${context.dbName}.${tableName}")
 
-    def runtimeJavaHome = System.getProperty("java.home")
-    logger.info("Runtime java home: ${runtimeJavaHome}")
-    def javaPath = "${runtimeJavaHome}/bin/java"
-
-    def javaVersion = System.getProperty("java.version")
-    logger.info("Runtime java version: ${javaVersion}")
-
-    def run_cmd = "${javaPath} -cp flink-doris-demo.jar com.doris.DorisFlinkDfSinkDemo $context.config.feHttpAddress regression_test_flink_connector_p0.$tableName $context.config.feHttpUser"
-    logger.info("run_cmd : $run_cmd")
-    def run_flink_jar = run_cmd.execute().getText()
-    logger.info("result: $run_flink_jar")
     // The publish in the commit phase is asynchronous
     Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).await().until(
             {
                 def result = sql """ select count(1) from $tableName"""
                 logger.info("retry count: $result")
-                result.size() >= 1
+                result[0][0] == 6
             })
     qt_select """ select * from $tableName order by order_id"""
 }

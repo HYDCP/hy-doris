@@ -15,7 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.commons.codec.digest.DigestUtils
 import org.apache.doris.regression.suite.Suite
+
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import java.util.jar.JarFile
 
 Suite.metaClass.createTestTable = { String tableName, boolean uniqueTable = false ->
     Suite suite = delegate as Suite
@@ -63,3 +68,66 @@ Suite.metaClass.createTestTable = { String tableName, boolean uniqueTable = fals
 
 
 logger.info("Added 'createTestTable' function to Suite")
+
+Suite.metaClass.runFlinkConnectorJob = { String jarName, String expectedSha256, String mainClass, String target ->
+    Suite suite = delegate as Suite
+    def runChecked = { List<String> command, String step ->
+        final int timeoutMinutes = 20
+        // Redirect both streams so a verbose Flink job cannot block on a full pipe.
+        File output = File.createTempFile("flink-connector-", ".log")
+        try {
+            Process process = new ProcessBuilder(command)
+                    .redirectErrorStream(true).redirectOutput(output).start()
+            boolean finished = false
+            try {
+                finished = process.waitFor(timeoutMinutes, TimeUnit.MINUTES)
+            } finally {
+                if (!finished) {
+                    process.destroyForcibly().waitFor()
+                }
+            }
+            if (!finished || process.exitValue() != 0) {
+                def reason = finished ? "exited with code ${process.exitValue()}" : "timed out after ${timeoutMinutes} minutes"
+                def tail = output.withInputStream { stream ->
+                    stream.skip(Math.max(0L, output.length() - 4096L))
+                    stream.getText("UTF-8")
+                }
+                throw new IllegalStateException("${step} (${jarName}) ${reason}: ${tail}")
+            }
+        } finally {
+            Files.deleteIfExists(output.toPath())
+        }
+    }
+
+    // A configured cache is read-only. Never overwrite its JARs or fall back to a network download.
+    String jarDir = suite.context.config.otherConfigs.get("flinkConnectorJarDir")
+    assert jarDir == null || !jarDir.trim().isEmpty() : "flinkConnectorJarDir must not be blank"
+    File jar = jarDir ? new File(jarDir, jarName) : File.createTempFile("flink-connector-", ".jar")
+    try {
+        if (!jarDir) {
+            String url = "${suite.getS3Url()}/regression/${jarName}"
+            runChecked(["wget", "--no-verbose", "--tries=5", "--timeout=30", "-O", jar.path, url], "Download")
+        }
+        assert jar.isFile() : "Missing Flink JAR: ${jar}"
+        def actual = jar.withInputStream { DigestUtils.sha256Hex(it) }
+        assert actual == expectedSha256 : "Unexpected SHA-256 for ${jarName}: ${actual}"
+        new JarFile(jar).withCloseable { archive ->
+            def entry = mainClass.replace('.', '/') + '.class'
+            assert archive.getJarEntry(entry) != null : "Missing ${entry} in ${jarName}"
+        }
+
+        def command = [new File(System.getProperty("java.home"), "bin/java").path]
+        if (System.getProperty("java.version").startsWith("17")) {
+            command.addAll(["--add-opens=java.base/java.nio=ALL-UNNAMED",
+                            "--add-opens=java.base/java.lang=ALL-UNNAMED"])
+        }
+        command.addAll(["-cp", jar.absolutePath, mainClass, suite.context.config.feHttpAddress,
+                        target, suite.context.config.feHttpUser])
+        suite.logger.info("Running ${mainClass} with ${jar} for ${target}")
+        runChecked(command, mainClass)
+    } finally {
+        if (!jarDir) {
+            Files.deleteIfExists(jar.toPath())
+        }
+    }
+}
