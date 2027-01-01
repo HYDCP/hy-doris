@@ -106,49 +106,16 @@ VALUES
     '{"B":"variant_value1"}' 
 );"""
 
-    def thisDb = sql """select database()""";
-    thisDb = thisDb[0][0];
-    logger.info("current database is ${thisDb}");
+    runFlinkConnectorJob("flink-doris-case.jar",
+            "b6597dae8284826b487c66718854ef0643fabafe8f673b1cd8df1d34a0200e21",
+            "org.apache.doris.FlinkConnectorTypeCase", context.dbName)
 
-    logger.info("start delete local flink-doris-case.jar....")
-    def delete_local_flink_jar = "rm -rf flink-doris-case.jar".execute()
-    logger.info("start download regression/flink-doris-case.jar ....")
-    logger.info("getS3Url: ${getS3Url()}")
-    def download_flink_jar = "wget --quiet --continue --tries=5 ${getS3Url()}/regression/flink-doris-case.jar".execute().getText()
-
-    def file = new File('flink-doris-case.jar')
-    if (file.exists()) {
-        def fileSize = file.length()
-        logger.info("finish download flink-doris-case.jar, size " + fileSize)
-    } else {
-        logger.info("flink-doris-case.jar download failed")
-        throw new Exception("File flink-doris-case.jar download failed.")
-    }
-    def systemJavaPath = ["bash", "-c", "which java"].execute().text.trim()
-    logger.info("System java path: ${systemJavaPath}")
-
-    def runtimeJavaHome = System.getProperty("java.home")
-    logger.info("Runtime java home: ${runtimeJavaHome}")
-    def javaPath = "${runtimeJavaHome}/bin/java"
-
-    def javaVersion = System.getProperty("java.version")
-    logger.info("Runtime java version: ${javaVersion}")
-
-    def addOpens = ""
-    if (javaVersion.startsWith("17")) {
-        addOpens = "--add-opens=java.base/java.nio=ALL-UNNAMED  --add-opens=java.base/java.lang=ALL-UNNAMED"
-    }
-
-    def run_cmd = "${javaPath} ${addOpens} -cp flink-doris-case.jar org.apache.doris.FlinkConnectorTypeCase $context.config.feHttpAddress regression_test_flink_connector_p0 $context.config.feHttpUser"
-    logger.info("run_cmd : $run_cmd")
-    def run_flink_jar = run_cmd.execute().getText()
-    logger.info("result: $run_flink_jar")
     // The publish in the commit phase is asynchronous
     Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).await().until(
             {
                 def resultTbl = sql """ select count(1) from test_types_sink"""
                 logger.info("retry test_types_sink  count: $resultTbl")
-                resultTbl.size() >= 1
+                resultTbl[0][0] == 2
             })
 
     logger.info("flink job execute finished.");

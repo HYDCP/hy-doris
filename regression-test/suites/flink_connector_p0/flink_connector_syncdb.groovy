@@ -59,40 +59,10 @@ PROPERTIES (
 "enable_unique_key_merge_on_write" = "false"
 );"""
 
-    logger.info("start delete local flink-doris-syncdb.jar....")
-    def delete_local_flink_jar = "rm -rf flink-doris-syncdb.jar".execute()
-    logger.info("start download regression/flink-doris-syncdb.jar ....")
-    logger.info("getS3Url: ${getS3Url()}")
-    def download_flink_jar = "wget --quiet --continue --tries=5 ${getS3Url()}/regression/flink-doris-syncdb.jar".execute().getText()
+    runFlinkConnectorJob("flink-doris-syncdb.jar",
+            "b2068195b6c1885d8cde4c981d785fbdc335dfd5d7bfa4e42da182af93a5f8ad",
+            "org.apache.doris.DatabaseFullSync", context.dbName)
 
-    def file = new File('flink-doris-syncdb.jar')
-    if (file.exists()) {
-        def fileSize = file.length()
-        logger.info("finish download flink-doris-syncdb.jar, size " + fileSize)
-    } else {
-        logger.info("flink-doris-syncdb.jar download failed")
-        throw new Exception("File flink-doris-syncdb.jar download failed.")
-    }
-
-    def systemJavaPath = ["bash", "-c", "which java"].execute().text.trim()
-    logger.info("System java path: ${systemJavaPath}")
-
-    def runtimeJavaHome = System.getProperty("java.home")
-    logger.info("Runtime java home: ${runtimeJavaHome}")
-    def javaPath = "${runtimeJavaHome}/bin/java"
-
-    def javaVersion = System.getProperty("java.version")
-    logger.info("Runtime java version: ${javaVersion}")
-
-    def addOpens = ""
-    if (javaVersion.startsWith("17")) {
-        addOpens = "--add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED"
-    }
-
-    def run_cmd = "${javaPath} ${addOpens} -cp flink-doris-syncdb.jar org.apache.doris.DatabaseFullSync $context.config.feHttpAddress regression_test_flink_connector_p0 $context.config.feHttpUser"
-    logger.info("run_cmd : $run_cmd")
-    def run_flink_jar = run_cmd.execute().getText()
-    logger.info("result: $run_flink_jar")
     // The publish in the commit phase is asynchronous
     Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).await().until(
             {
@@ -100,7 +70,7 @@ PROPERTIES (
                 logger.info("retry $tableName1  count: $resultTbl1")
                 def resultTbl2 = sql """ select count(1) from $tableName2"""
                 logger.info("retry $tableName2 count: $resultTbl2")
-                resultTbl1.size() >= 1 && resultTbl2.size() >=1
+                resultTbl1[0][0] == 1 && resultTbl2[0][0] == 2
             })
 
     qt_select """ select * from $tableName1 order by id"""
