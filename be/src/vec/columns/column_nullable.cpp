@@ -260,20 +260,22 @@ void ColumnNullable::serialize_vec(std::vector<StringRef>& keys, size_t num_rows
 
 void ColumnNullable::deserialize_vec(std::vector<StringRef>& keys, const size_t num_rows) {
     auto& arr = get_null_map_data();
+    const bool old_has_null = has_null();
     const size_t old_size = arr.size();
     arr.resize(old_size + num_rows);
 
-    _has_null = has_null();
-    auto* null_map_data = &arr[old_size];
+    bool batch_has_null = false;
+    auto* null_map_data = arr.data() + old_size;
     for (size_t i = 0; i != num_rows; ++i) {
         UInt8 val = *reinterpret_cast<const UInt8*>(keys[i].data);
         null_map_data[i] = val;
-        _has_null |= val;
+        batch_has_null |= (val != 0);
         keys[i].data += sizeof(val);
         keys[i].size -= sizeof(val);
     }
-    if (_has_null) {
-        get_nested_column().deserialize_vec_with_null_map(keys, num_rows, arr.data());
+    update_has_null(old_has_null || batch_has_null);
+    if (batch_has_null) {
+        get_nested_column().deserialize_vec_with_null_map(keys, num_rows, null_map_data);
     } else {
         get_nested_column().deserialize_vec(keys, num_rows);
     }
