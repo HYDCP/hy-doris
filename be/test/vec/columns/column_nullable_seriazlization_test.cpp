@@ -33,6 +33,163 @@
 using namespace doris;
 using namespace doris::vectorized;
 
+namespace {
+
+std::vector<StringRef> serialize_nullable_keys(const ColumnNullable& src, Arena& arena) {
+    const size_t width = src.get_max_row_byte_size();
+    std::vector<StringRef> keys(src.size());
+    for (auto& key : keys) {
+        key = StringRef(arena.alloc(width), 0);
+    }
+    src.serialize_vec(keys, keys.size(), width);
+    return keys;
+}
+
+} // namespace
+
+TEST(ColumnNullableSerializationTest, DeserializeVecReusesClearedNullMap) {
+    auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    src->insert_data("x", 1);
+    Arena arena(4096);
+    auto keys = serialize_nullable_keys(*src, arena);
+    ASSERT_EQ(0, keys[0].data[0]);
+
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    const ColumnNullable& result = *dst;
+    dst->insert_default();
+    ASSERT_TRUE(result.is_null_at(0));
+    const auto* storage = result.get_null_map_data().data();
+    dst->clear();
+    ASSERT_EQ(0u, result.size());
+    ASSERT_FALSE(result.has_null());
+
+    dst->deserialize_vec(keys, 1);
+    // Mutable access to the null map would invalidate the cache and hide a stale true.
+    EXPECT_FALSE(result.has_null());
+    ASSERT_EQ(1u, result.size());
+    ASSERT_EQ(storage, result.get_null_map_data().data());
+    ASSERT_FALSE(result.is_null_at(0));
+    ASSERT_EQ(1u, result.get_nested_column().size());
+    EXPECT_EQ("x", result.get_data_at(0).to_string());
+    EXPECT_EQ(0u, keys[0].size);
+}
+
+TEST(ColumnNullableSerializationTest, DeserializeVecMixedBatch) {
+    auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    src->insert_data("a", 1);
+    src->insert_default();
+    src->insert_data("b", 1);
+    Arena arena(4096);
+    auto keys = serialize_nullable_keys(*src, arena);
+
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    dst->insert_many_defaults(3);
+    dst->clear();
+    dst->deserialize_vec(keys, keys.size());
+    const ColumnNullable& result = *dst;
+    EXPECT_TRUE(result.has_null());
+    ASSERT_EQ(3u, result.size());
+    ASSERT_EQ(3u, result.get_nested_column().size());
+    ASSERT_FALSE(result.is_null_at(0));
+    ASSERT_TRUE(result.is_null_at(1));
+    ASSERT_FALSE(result.is_null_at(2));
+    EXPECT_EQ("a", result.get_data_at(0).to_string());
+    EXPECT_EQ("b", result.get_data_at(2).to_string());
+    for (const auto& key : keys) {
+        EXPECT_EQ(0u, key.size);
+    }
+}
+
+TEST(ColumnNullableSerializationTest, DeserializeVecEmptyBatch) {
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    const ColumnNullable& result = *dst;
+    std::vector<StringRef> keys;
+    dst->deserialize_vec(keys, 0);
+    EXPECT_FALSE(result.has_null());
+    EXPECT_EQ(0u, result.size());
+    EXPECT_EQ(0u, result.get_nested_column().size());
+
+    dst->insert_default();
+    dst->deserialize_vec(keys, 0);
+    EXPECT_TRUE(result.has_null());
+    ASSERT_EQ(1u, result.size());
+    EXPECT_EQ(1u, result.get_nested_column().size());
+    EXPECT_TRUE(result.is_null_at(0));
+    EXPECT_TRUE(keys.empty());
+}
+
+TEST(ColumnNullableSerializationTest, DeserializeVecAppendValueAfterNull) {
+    auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    src->insert_data("x", 1);
+    Arena arena(4096);
+    auto keys = serialize_nullable_keys(*src, arena);
+
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    dst->insert_default();
+    dst->deserialize_vec(keys, 1);
+    const ColumnNullable& result = *dst;
+    EXPECT_TRUE(result.has_null());
+    ASSERT_EQ(2u, result.size());
+    ASSERT_EQ(2u, result.get_nested_column().size());
+    ASSERT_TRUE(result.is_null_at(0));
+    ASSERT_FALSE(result.is_null_at(1));
+    EXPECT_EQ("x", result.get_data_at(1).to_string());
+    EXPECT_EQ(0u, keys[0].size);
+}
+
+TEST(ColumnNullableSerializationTest, DeserializeVecRefreshesExistingNullState) {
+    auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    src->insert_data("b", 1);
+    Arena arena(4096);
+    auto keys = serialize_nullable_keys(*src, arena);
+
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    dst->insert_data("a", 1);
+    // This operation leaves the row unchanged but sets the cached NULL flag.
+    dst->insert_many_defaults(0);
+    dst->deserialize_vec(keys, 1);
+    const ColumnNullable& result = *dst;
+    EXPECT_FALSE(result.has_null());
+    ASSERT_EQ(2u, result.size());
+    ASSERT_FALSE(result.is_null_at(0));
+    ASSERT_FALSE(result.is_null_at(1));
+    EXPECT_EQ("a", result.get_data_at(0).to_string());
+    EXPECT_EQ("b", result.get_data_at(1).to_string());
+    EXPECT_EQ(0u, keys[0].size);
+}
+
+TEST(ColumnNullableSerializationTest, DeserializeVecAppendNullAfterValue) {
+    auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    src->insert_default();
+    // Use a real second key. Its zero value also makes an incorrect string length read safe.
+    auto tail = ColumnInt32::create(1, 0);
+    Arena arena(4096);
+    const size_t width = src->get_max_row_byte_size() + tail->get_max_row_byte_size();
+    auto* begin = arena.alloc(width);
+    std::vector<StringRef> keys {StringRef(begin, 0)};
+    src->serialize_vec(keys, 1, width);
+    tail->serialize_vec(keys, 1, width);
+    ASSERT_EQ(sizeof(UInt8) + sizeof(Int32), keys[0].size);
+
+    auto dst = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    dst->insert_data("a", 1);
+    dst->deserialize_vec(keys, 1);
+    const ColumnNullable& result = *dst;
+    EXPECT_TRUE(result.has_null());
+    ASSERT_EQ(2u, result.size());
+    ASSERT_EQ(2u, result.get_nested_column().size());
+    ASSERT_FALSE(result.is_null_at(0));
+    ASSERT_TRUE(result.is_null_at(1));
+    EXPECT_EQ("a", result.get_data_at(0).to_string());
+    ASSERT_EQ(sizeof(Int32), keys[0].size);
+    ASSERT_EQ(begin + sizeof(UInt8), keys[0].data);
+    auto decoded = ColumnInt32::create();
+    decoded->deserialize_vec(keys, 1);
+    ASSERT_EQ(1u, decoded->size());
+    EXPECT_EQ(0, decoded->get_data()[0]);
+    EXPECT_EQ(0u, keys[0].size);
+}
+
 TEST(ColumnNullableSerializationTest, column_nullable_column_vector) {
     const size_t input_rows_count = 4096 * 1000;
     ColumnNullable::Ptr column_nullable = create_column_nullable<Int64>(input_rows_count);
