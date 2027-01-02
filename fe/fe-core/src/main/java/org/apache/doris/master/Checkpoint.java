@@ -26,20 +26,24 @@ import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.rest.RestApiStatusCode;
+import org.apache.doris.meta.MetaContext;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.monitor.jvm.JvmService;
 import org.apache.doris.monitor.jvm.JvmStats;
 import org.apache.doris.monitor.jvm.JvmStats.MemoryPool;
+import org.apache.doris.persist.CheckpointImage;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
+import org.apache.doris.persist.meta.MetaWriter;
+import org.apache.doris.qe.CheckpointVariables;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.system.Frontend;
 
-import com.google.common.base.Strings;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -55,7 +59,6 @@ public class Checkpoint extends MasterDaemon {
     private static final int CONNECT_TIMEOUT_SECOND = 1;
     private static final int READ_TIMEOUT_SECOND = 1;
 
-    private Env env;
     private String imageDir;
     private EditLog editLog;
     private int memoryNotEnoughCount = 0;
@@ -95,6 +98,12 @@ public class Checkpoint extends MasterDaemon {
             LOG.info("Http server is not ready.");
             return;
         }
+        int tableNameMode = Env.getServingEnv().getCheckpointTableNameMode();
+        if (tableNameMode < 0) {
+            LOG.info("Waiting for lower_case_table_names validation");
+            return;
+        }
+        CheckpointImage.cleanStale(new File(imageDir));
         long imageVersion = 0;
         long checkPointVersion = 0;
         Storage storage = null;
@@ -127,70 +136,33 @@ public class Checkpoint extends MasterDaemon {
             return;
         }
 
-        // generate new image file
-        long replayedJournalId = -1;
+        long replayedJournalId = checkPointVersion;
         LOG.info("begin to generate new image: image.{}", checkPointVersion);
-        env = Env.getCurrentEnv();
-        env.setEditLog(editLog);
-        createStaticFieldForCkpt();
-        boolean exceptionCaught = false;
-        String latestImageFilePath = null;
-        try {
-            env.loadImage(imageDir);
-            env.replayJournal(checkPointVersion);
-            if (env.getReplayedJournalId() != checkPointVersion) {
-                throw new CheckpointException(
-                        String.format("checkpoint version should be %d," + " actual replayed journal id is %d",
-                                checkPointVersion, env.getReplayedJournalId()));
+        MetaContext previous = MetaContext.get();
+        try (CheckpointImage candidate = new CheckpointImage(new File(imageDir), checkPointVersion)) {
+            CheckpointVariables.Snapshot expected = generateImage(candidate.file(), checkPointVersion, tableNameMode);
+            validateImage(candidate.file(), checkPointVersion, tableNameMode, expected);
+            if (Env.getServingEnv().getCheckpointTableNameMode() != tableNameMode) {
+                throw new CheckpointException("Table name mode changed during checkpoint");
             }
-            env.postProcessAfterMetadataReplayed(false);
-            latestImageFilePath = env.saveImage();
-            replayedJournalId = env.getReplayedJournalId();
-
-            // destroy checkpoint catalog, reclaim memory
-            env = null;
-            Env.destroyCheckpoint();
-            destroyStaticFieldForCkpt();
-
-            // Load image to verify if the newly generated image file is valid
-            // If success, do all the following jobs
-            // If failed, just return
-            env = Env.getCurrentEnv();
-            createStaticFieldForCkpt();
-            env.loadImage(imageDir);
-            if (MetricRepo.isInit) {
-                MetricRepo.COUNTER_IMAGE_WRITE_SUCCESS.increase(1L);
-            }
-            LOG.info("checkpoint finished save image.{}", replayedJournalId);
+            candidate.publish();
         } catch (Throwable e) {
-            exceptionCaught = true;
-            LOG.warn("Save image failed: " + e.getMessage(), e);
+            LOG.warn("Failed to checkpoint image.{}", checkPointVersion, e);
             if (MetricRepo.isInit) {
                 MetricRepo.COUNTER_IMAGE_WRITE_FAILED.increase(1L);
             }
             throw new CheckpointException(e.getMessage(), e);
         } finally {
-            // destroy checkpoint catalog, reclaim memory
-            env = null;
-            Env.destroyCheckpoint();
-            destroyStaticFieldForCkpt();
-            // if new image generated && exception caught, delete the latest image here
-            // delete the newest image file, cuz it is invalid
-            if ((!Strings.isNullOrEmpty(latestImageFilePath)) && exceptionCaught) {
-                MetaCleaner cleaner = new MetaCleaner(Config.meta_dir + "/image");
-                try {
-                    cleaner.cleanTheLatestInvalidImageFile(latestImageFilePath);
-                    if (MetricRepo.isInit) {
-                        MetricRepo.COUNTER_IMAGE_CLEAN_SUCCESS.increase(1L);
-                    }
-                } catch (Throwable t) {
-                    LOG.warn("Delete old image failed: " + t.getMessage(), t);
-                    if (MetricRepo.isInit) {
-                        MetricRepo.COUNTER_IMAGE_CLEAN_FAILED.increase(1L);
-                    }
-                }
+            if (previous == null) {
+                MetaContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
             }
         }
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_IMAGE_WRITE_SUCCESS.increase(1L);
+        }
+        LOG.info("checkpoint finished save image.{}", replayedJournalId);
 
         // push image file to all the other non master nodes
         // DO NOT get other nodes from HaProtocol, because node may not in bdbje replication group yet.
@@ -300,7 +272,7 @@ public class Checkpoint extends MasterDaemon {
         }
 
         // Delete old image files
-        MetaCleaner cleaner = new MetaCleaner(Config.meta_dir + "/image");
+        MetaCleaner cleaner = new MetaCleaner(imageDir);
         try {
             cleaner.clean();
             if (MetricRepo.isInit) {
@@ -314,16 +286,37 @@ public class Checkpoint extends MasterDaemon {
         }
     }
 
-    // Some classes use static variables to store information,
-    // and we need to generate new temporary objects for these static variables
-    // during the checkpoint process to cope with changes made to these variables
-    // during the checkpoint process
-    private void createStaticFieldForCkpt() {
-        VariableMgr.createDefaultSessionVariableForCkpt();
+    private CheckpointVariables.Snapshot generateImage(File candidate, long version, int tableNameMode)
+            throws Exception {
+        try {
+            CheckpointVariables variables = VariableMgr.beginCheckpoint(tableNameMode);
+            Env env = Env.getCurrentEnv();
+            env.setEditLog(editLog);
+            env.loadImage(imageDir);
+            env.replayJournal(version);
+            if (env.getReplayedJournalId() != version) {
+                throw new CheckpointException("Expected journal " + version + ", got " + env.getReplayedJournalId());
+            }
+            env.postProcessAfterMetadataReplayed(false);
+            CheckpointVariables.Snapshot expected = variables.freeze();
+            MetaWriter.write(candidate, env, version);
+            return expected;
+        } finally {
+            Env.destroyCheckpoint();
+            VariableMgr.endCheckpoint();
+        }
     }
 
-    private void destroyStaticFieldForCkpt() {
-        VariableMgr.destroyDefaultSessionVariableForCkpt();
+    private void validateImage(File candidate, long version, int tableNameMode, CheckpointVariables.Snapshot expected)
+            throws Exception {
+        try {
+            CheckpointVariables variables = VariableMgr.beginCheckpoint(tableNameMode);
+            Env.getCurrentEnv().loadCheckpointImage(candidate, version);
+            variables.verify(expected);
+        } finally {
+            Env.destroyCheckpoint();
+            VariableMgr.endCheckpoint();
+        }
     }
 
     /*

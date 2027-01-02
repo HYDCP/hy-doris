@@ -18,7 +18,6 @@
 package org.apache.doris.persist.meta;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.common.Reference;
 import org.apache.doris.common.io.CountingDataOutputStream;
 
 import com.google.common.collect.Lists;
@@ -67,37 +66,11 @@ import java.util.List;
 public class MetaWriter {
     private static final Logger LOG = LogManager.getLogger(MetaWriter.class);
 
-    public static MetaWriter writer = new MetaWriter();
-
-    private interface Delegate {
-        long doWork(String name, WriteMethod method) throws IOException;
-    }
-
-    private interface WriteMethod {
-        long write() throws IOException;
-    }
-
-    private Delegate delegate;
-
-    public void setDelegate(CountingDataOutputStream dos, List<MetaIndex> indices) {
-        this.delegate = (name, method) -> {
-            indices.add(new MetaIndex(name, dos.getCount()));
-            return method.write();
-        };
-    }
-
-    public long doWork(String name, WriteMethod method) throws IOException {
-        if (delegate == null) {
-            return method.write();
-        }
-        return delegate.doWork(name, method);
-    }
-
-    public static void write(File imageFile, Env env) throws IOException {
-        // save image does not need any lock. because only checkpoint thread will call this method.
+    public static void write(File imageFile, Env env, long journalId) throws IOException {
+        // A serving dump can run concurrently with a checkpoint. Keep all offsets local to this stream.
         LOG.info("start to save image to {}. is ckpt: {}",
                 imageFile.getAbsolutePath(), Env.isCheckpointThread());
-        final Reference<Long> checksum = new Reference<>(0L);
+        long checksum = 0;
         long saveImageStartTime = System.currentTimeMillis();
         // MetaHeader should use output stream in the future.
         long startPosition = MetaHeader.write(imageFile);
@@ -105,33 +78,26 @@ public class MetaWriter {
         FileOutputStream imageFileOut = new FileOutputStream(imageFile, true);
         try (CountingDataOutputStream dos = new CountingDataOutputStream(new BufferedOutputStream(imageFileOut),
                 startPosition)) {
-            writer.setDelegate(dos, metaIndices);
-            long replayedJournalId = env.getReplayedJournalId();
-            // 1. write header first
-            checksum.setRef(
-                    writer.doWork("header", () -> env.saveHeader(dos, replayedJournalId, checksum.getRef())));
-            // 2. write other modules
-            for (MetaPersistMethod m : PersistMetaModules.MODULES_IN_ORDER) {
-                checksum.setRef(writer.doWork(m.name, () -> {
-                    long cnt1 = dos.getCount();
-                    try {
-                        return (long) m.writeMethod.invoke(env, dos, checksum.getRef());
-                    } catch (IllegalAccessException | InvocationTargetException e) {
-                        LOG.warn("failed to write meta module: {}", m.name, e);
-                        throw new RuntimeException(e);
-                    } finally {
-                        LOG.info("write meta module: {} size in bytes: {}", m.name, dos.getCount() - cnt1);
-                    }
-                }));
+            metaIndices.add(new MetaIndex("header", dos.getCount()));
+            checksum = env.saveHeader(dos, journalId, checksum);
+            for (MetaPersistMethod module : PersistMetaModules.MODULES_IN_ORDER) {
+                long offset = dos.getCount();
+                metaIndices.add(new MetaIndex(module.name, offset));
+                try {
+                    checksum = (long) module.writeMethod.invoke(env, dos, checksum);
+                } catch (IllegalAccessException | InvocationTargetException e) {
+                    throw new IOException("Failed to write meta module " + module.name, e);
+                }
+                LOG.info("write meta module: {} size in bytes: {}", module.name, dos.getCount() - offset);
             }
-            // 3. force sync to disk
+            dos.flush();
             imageFileOut.getChannel().force(true);
         }
-        MetaFooter.write(imageFile, metaIndices, checksum.getRef());
+        MetaFooter.write(imageFile, metaIndices, checksum);
 
         long saveImageEndTime = System.currentTimeMillis();
         LOG.info("finished save image {} in {} ms. checksum is {}", imageFile.getAbsolutePath(),
-                (saveImageEndTime - saveImageStartTime), checksum.getRef());
+                (saveImageEndTime - saveImageStartTime), checksum);
     }
 
 }

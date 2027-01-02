@@ -1468,6 +1468,11 @@ public class EditLog {
              */
             LOG.warn("[INCONSISTENT META] replay log {} failed, journal {}: {}", logId, journal, e.getMessage(), e);
         } catch (Exception e) {
+            if (opCode == OperationType.OP_GLOBAL_VARIABLE_V2 && Env.isCheckpointThread()) {
+                // Fail this checkpoint before replayJournal advances the id. Never exit the serving FE.
+                throw new IllegalStateException("Failed to replay variable journal " + logId + ": "
+                        + e.getMessage(), e);
+            }
             short[] ignoreExceptionLogIds = Config.skip_operation_types_on_replay_exception;
             boolean skip = false;
             for (short ignoreLogId : ignoreExceptionLogIds) {

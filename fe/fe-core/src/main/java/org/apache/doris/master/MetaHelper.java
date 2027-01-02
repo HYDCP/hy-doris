@@ -23,6 +23,7 @@ import org.apache.doris.common.io.IOUtils;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.httpv2.entity.ResponseBody;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
+import org.apache.doris.persist.CheckpointImage;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import org.apache.commons.codec.digest.DigestUtils;
@@ -148,8 +149,19 @@ public class MetaHelper {
     // download file from remote node
     public static void getRemoteFile(String urlStr, int timeout, File file)
             throws IOException {
-        HttpURLConnection conn = null;
         checkFile(file);
+        copyRemoteFile(urlStr, timeout, file);
+    }
+
+    public static void downloadImage(String url, File dir, long version) throws IOException {
+        try (CheckpointImage image = new CheckpointImage(dir, version)) {
+            copyRemoteFile(url, Config.sync_image_timeout_second * 1000, image.file());
+            image.publish();
+        }
+    }
+
+    private static void copyRemoteFile(String urlStr, int timeout, File file) throws IOException {
+        HttpURLConnection conn = null;
         boolean md5Matched = true;
         OutputStream out = new FileOutputStream(file);
         try {

@@ -155,7 +155,10 @@ public class MetaService extends RestBaseController {
             return ResponseEntityBuilder.badRequest("Miss version parameter");
         }
 
-        checkLongParam(versionStr);
+        long version = checkLongParam(versionStr);
+        if (version < 0) {
+            return ResponseEntityBuilder.badRequest("The version number cannot be less than 0");
+        }
         // request.getRemoteHost() may return proxy address
         String machine = request.getRemoteHost();
 
@@ -166,11 +169,9 @@ public class MetaService extends RestBaseController {
         String url = "http://" + NetUtils.getHostPortInAccessibleFormat(clientHost, Integer.valueOf(portStr))
                 + "/image?version=" + versionStr;
 
-        String filename = Storage.IMAGE + "." + versionStr;
         File dir = new File(Env.getCurrentEnv().getImageDir());
         try {
-            MetaHelper.getRemoteFile(url, Config.sync_image_timeout_second * 1000, MetaHelper.getFile(filename, dir));
-            MetaHelper.complete(filename, dir);
+            MetaHelper.downloadImage(url, dir, version);
         } catch (FileNotFoundException e) {
             return ResponseEntityBuilder.notFound("file not found.");
         } catch (IOException e) {

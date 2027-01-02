@@ -62,6 +62,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.io.Serializable;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.security.InvalidParameterException;
 import java.security.SecureRandom;
 import java.time.format.DateTimeFormatter;
@@ -4550,11 +4551,19 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public JSONObject toJson() throws IOException {
+        return toJson(null);
+    }
+
+    JSONObject toJson(Map<String, Object> staticValues) throws IOException {
         JSONObject root = new JSONObject();
         try {
             for (Field field : SessionVariable.class.getDeclaredFields()) {
                 VarAttr attr = field.getAnnotation(VarAttr.class);
                 if (attr == null) {
+                    continue;
+                }
+                if (staticValues != null && Modifier.isStatic(field.getModifiers())) {
+                    root.put(attr.name(), staticValues.get(attr.name()));
                     continue;
                 }
                 switch (field.getType().getSimpleName()) {
@@ -4600,36 +4609,49 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void readFromJson(String json) throws IOException {
-        JSONObject root = (JSONObject) JSONValue.parse(json);
+        readFromJson((JSONObject) JSONValue.parse(json), null);
+    }
+
+    void readFromJson(JSONObject root, Map<String, Object> staticValues) throws IOException {
+        String name = null;
         try {
             for (Field field : SessionVariable.class.getDeclaredFields()) {
                 VarAttr attr = field.getAnnotation(VarAttr.class);
                 if (attr == null) {
                     continue;
                 }
-                if (!root.containsKey(attr.name())) {
+                name = attr.name();
+                if (!root.containsKey(name)) {
                     continue;
                 }
 
+                if (staticValues != null && Modifier.isStatic(field.getModifiers())) {
+                    Object value = root.get(name);
+                    if (!staticValues.get(name).getClass().isInstance(value)) {
+                        throw new IOException("Unexpected type for static session variable " + name);
+                    }
+                    staticValues.put(name, value);
+                    continue;
+                }
                 switch (field.getType().getSimpleName()) {
                     case "boolean":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, root.get(name));
                         break;
                     case "int":
-                        // root.get(attr.name()) always return Long type, so need to convert it.
-                        field.set(this, Integer.valueOf(root.get(attr.name()).toString()));
+                        // root.get(name) always return Long type, so need to convert it.
+                        field.set(this, Integer.valueOf(root.get(name).toString()));
                         break;
                     case "long":
-                        field.set(this, (Long) root.get(attr.name()));
+                        field.set(this, (Long) root.get(name));
                         break;
                     case "float":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, root.get(name));
                         break;
                     case "double":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, root.get(name));
                         break;
                     case "String":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, root.get(name));
                         break;
                     default:
                         // Unsupported type variable.
@@ -4637,10 +4659,15 @@ public class SessionVariable implements Serializable, Writable {
                 }
             }
             // Normalize serialized string enums so forwarded and restored sessions keep the same semantics.
+            name = EXTERNAL_TABLE_DML_RETURN_STATUS;
             externalTableDmlReturnStatus = normalizeExternalTableDmlReturnStatus(externalTableDmlReturnStatus);
+            name = INSERT_VISIBLE_TIMEOUT_RETURN_MODE;
             insertVisibleTimeoutReturnMode = parseInsertVisibleTimeoutReturnMode(insertVisibleTimeoutReturnMode)
                     .getOption();
         } catch (Exception e) {
+            if (staticValues != null) {
+                throw new IOException("Failed to read checkpoint session variable " + name, e);
+            }
             throw new IOException("failed to read session variable: " + e.getMessage());
         }
     }
