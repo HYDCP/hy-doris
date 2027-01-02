@@ -214,6 +214,7 @@ import org.apache.doris.persist.AutoIncrementIdUpdateLog;
 import org.apache.doris.persist.BackendReplicasInfo;
 import org.apache.doris.persist.BackendTabletsInfo;
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.persist.CheckpointImage;
 import org.apache.doris.persist.CleanQueryStatsInfo;
 import org.apache.doris.persist.CreateDbInfo;
 import org.apache.doris.persist.CreateTableInfo;
@@ -424,6 +425,8 @@ public class Env {
     // set to true after finished replay all meta and ready to serve
     // set to false when catalog is not ready.
     private AtomicBoolean isReady = new AtomicBoolean(false);
+    // Zero is a valid mode, so readiness cannot be inferred from the variable itself.
+    private volatile int checkedLowerCaseTableNames = -1;
     // set to true after http server start
     private AtomicBoolean httpReady = new AtomicBoolean(false);
     // set to true if FE can offer READ service.
@@ -1153,6 +1156,8 @@ public class Env {
         if (!imageDir.exists()) {
             imageDir.mkdirs();
         }
+        // Followers may also have interrupted image downloads from the previous process.
+        CheckpointImage.cleanStale(imageDir);
 
         // init plugin manager
         pluginMgr.init();
@@ -1644,6 +1649,7 @@ public class Env {
 
             // set this after replay thread stopped. to avoid replay thread modify them.
             isReady.set(false);
+            checkedLowerCaseTableNames = -1;
             canRead.set(false);
 
             toMasterProgress = "open editlog";
@@ -2084,7 +2090,14 @@ public class Env {
                     Config.lower_case_table_names);
             System.exit(-1);
         }
+        checkedLowerCaseTableNames = GlobalVariable.lowerCaseTableNames;
         LOG.info("lower_case_table_names is {}", GlobalVariable.lowerCaseTableNames);
+    }
+
+    public int getCheckpointTableNameMode() {
+        int mode = checkedLowerCaseTableNames;
+        return isReady() && mode >= 0 && mode <= 2 && mode == Config.lower_case_table_names
+                && mode == GlobalVariable.lowerCaseTableNames ? mode : -1;
     }
 
     /*
@@ -2154,11 +2167,7 @@ public class Env {
             long version = info.getImageSeq();
             if (version > localImageVersion) {
                 String url = "http://" + hostPort + "/image?version=" + version;
-                String filename = Storage.IMAGE + "." + version;
-                File dir = new File(this.imageDir);
-                MetaHelper.getRemoteFile(url, Config.sync_image_timeout_second * 1000,
-                        MetaHelper.getFile(filename, dir));
-                MetaHelper.complete(filename, dir);
+                MetaHelper.downloadImage(url, new File(imageDir), version);
             } else {
                 LOG.warn("get an image with a lower version, localImageVersion: {}, got version: {}",
                         localImageVersion, version);
@@ -2212,16 +2221,27 @@ public class Env {
         MetaReader.read(curFile, this);
     }
 
+    public void loadCheckpointImage(File candidate, long journalId) throws IOException, DdlException {
+        getClusterIdFromStorage(new Storage(candidate.getParent()));
+        replayedJournalId.set(journalId);
+        MetaReader.read(candidate, this, journalId);
+    }
+
     public long loadHeader(DataInputStream dis, MetaHeader metaHeader, long checksum) throws IOException, DdlException {
+        return loadHeader(dis, metaHeader, checksum, -1);
+    }
+
+    public long loadHeader(DataInputStream dis, MetaHeader metaHeader, long checksum, long expectedJournalId)
+            throws IOException, DdlException {
         switch (metaHeader.getMetaFormat()) {
             case COR1:
-                return loadHeaderCOR1(dis, checksum);
+                return loadHeaderCOR1(dis, checksum, expectedJournalId);
             default:
                 throw new DdlException("unsupported image format.");
         }
     }
 
-    public long loadHeaderCOR1(DataInputStream dis, long checksum) throws IOException {
+    private long loadHeaderCOR1(DataInputStream dis, long checksum, long expectedJournalId) throws IOException {
         int journalVersion = dis.readInt();
         if (journalVersion > FeMetaVersion.VERSION_CURRENT) {
             throw new IOException("The meta version of image is " + journalVersion
@@ -2233,6 +2253,12 @@ public class Env {
         MetaContext.get().setMetaVersion(journalVersion);
 
         long replayedJournalId = dis.readLong();
+        // Old dumps may have been named using the last written id rather than the replayed id.
+        // Enforce the boundary for a newly generated candidate, not on legacy image import.
+        if (expectedJournalId >= 0 && replayedJournalId != expectedJournalId) {
+            throw new IOException("Image journal id " + replayedJournalId + " differs from expected "
+                    + expectedJournalId);
+        }
         newChecksum ^= replayedJournalId;
 
         long catalogId = dis.readLong();
@@ -2548,34 +2574,21 @@ public class Env {
         return checksum;
     }
 
-    // Only called by checkpoint thread
-    // return the latest image file's absolute path
-    public String saveImage() throws IOException {
-        // Write image.ckpt
-        Storage storage = new Storage(this.imageDir);
-        File curFile = storage.getImageFile(replayedJournalId.get());
-        File ckpt = new File(this.imageDir, Storage.IMAGE_NEW);
-        saveImage(ckpt, replayedJournalId.get());
-
-        // Move image.ckpt to image.dataVersion
-        LOG.info("Move " + ckpt.getAbsolutePath() + " to " + curFile.getAbsolutePath());
-        if (!ckpt.renameTo(curFile)) {
-            curFile.delete();
-            throw new IOException();
-        }
-        return curFile.getAbsolutePath();
-    }
-
-    public void saveImage(File curFile, long replayedJournalId) throws IOException {
-        if (curFile.exists()) {
-            if (!curFile.delete()) {
-                throw new IOException(curFile.getName() + " can not be deleted.");
+    private void saveDump(File dumpFile, long journalId) throws IOException {
+        if (Config.enable_check_compatibility_mode) {
+            try (CheckpointImage image = new CheckpointImage(dumpFile.getParentFile(), journalId)) {
+                MetaWriter.write(image.file(), this, journalId);
+                image.publish();
             }
+            return;
         }
-        if (!curFile.createNewFile()) {
-            throw new IOException(curFile.getName() + " can not be created.");
+        if (dumpFile.exists() && !dumpFile.delete()) {
+            throw new IOException(dumpFile + " can not be deleted.");
         }
-        MetaWriter.write(curFile, this);
+        if (!dumpFile.createNewFile()) {
+            throw new IOException(dumpFile + " can not be created.");
+        }
+        MetaWriter.write(dumpFile, this, getReplayedJournalId());
     }
 
     public long saveHeader(CountingDataOutputStream dos, long replayedJournalId, long checksum) throws IOException {
@@ -6060,7 +6073,7 @@ public class Env {
             dumpFilePath = dumpFile.getAbsolutePath();
             try {
                 LOG.info("begin to dump {}", dumpFilePath);
-                saveImage(dumpFile, journalId);
+                saveDump(dumpFile, journalId);
             } catch (IOException e) {
                 LOG.error("failed to dump image to {}", dumpFilePath, e);
                 return null;
@@ -6950,15 +6963,15 @@ public class Env {
     }
 
     public static boolean isStoredTableNamesLowerCase() {
-        return GlobalVariable.lowerCaseTableNames == 1;
+        return VariableMgr.getLowerCaseTableNames() == 1;
     }
 
     public static boolean isTableNamesCaseInsensitive() {
-        return GlobalVariable.lowerCaseTableNames == 2;
+        return VariableMgr.getLowerCaseTableNames() == 2;
     }
 
     public static boolean isTableNamesCaseSensitive() {
-        return GlobalVariable.lowerCaseTableNames == 0;
+        return VariableMgr.getLowerCaseTableNames() == 0;
     }
 
     private static void getTableMeta(OlapTable olapTable, TGetMetaDBMeta dbMeta) {

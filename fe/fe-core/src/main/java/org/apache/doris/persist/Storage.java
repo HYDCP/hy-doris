@@ -30,6 +30,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -133,6 +134,10 @@ public class Storage {
         File dir = new File(metaDir);
         File[] children = dir.listFiles();
         if (children == null) {
+            // A failed scan is not evidence that it is safe to publish an older image.
+            if (!Files.notExists(dir.toPath())) {
+                throw new IOException("Cannot list metadata directory " + dir);
+            }
             return;
         }
         List<Long> imageIds = Lists.newArrayList();

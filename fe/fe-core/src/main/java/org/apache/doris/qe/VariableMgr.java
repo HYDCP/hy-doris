@@ -58,6 +58,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -132,12 +133,11 @@ public class VariableMgr {
     // Whenever a new session is established, the value in this object is copied to the session-level variable.
     private static SessionVariable defaultSessionVariable;
 
-    // The following 2 static fields is for checkpoint.
-    // Because ctxByVarName and defaultSessionVariable are static variables, and during the checkpoint process,
-    // we cannot modify any values in Serving Catalog, including these static variables.
-    // So we use two additional fields provided to the checkpoint thread.
-    private static SessionVariable defaultSessionVariableForCkpt;
-    private static ImmutableMap<String, VarContext> ctxByVarNameForCkpt;
+    // Capture the registration defaults before the serving FE reads an image or accepts SET GLOBAL.
+    private static final SessionVariable INITIAL_SESSION = new SessionVariable();
+    private static final Map<String, Object> INITIAL_STATICS = new HashMap<>();
+    // Only the checkpoint thread may access this instance, just like Env.CHECKPOINT.
+    private static CheckpointVariables checkpoint;
 
     // Global read/write lock to protect access of globalSessionVariable.
     private static final ReadWriteLock rwlock = new ReentrantReadWriteLock();
@@ -151,10 +151,24 @@ public class VariableMgr {
         ImmutableSortedMap.Builder<String, VarContext> builder = getStringVarContextBuilder(defaultSessionVariable);
         ctxByVarName = builder.build();
         ctxByDisplayVarName = getDisplaySessionVars();
+        for (VarContext ctx : ctxByVarName.values()) {
+            if (Modifier.isStatic(ctx.field.getModifiers())) {
+                try {
+                    INITIAL_STATICS.put(ctx.getName(), ctx.field.get(null));
+                } catch (IllegalAccessException e) {
+                    throw new ExceptionInInitializerError(e);
+                }
+            }
+        }
     }
 
     public static SessionVariable getDefaultSessionVariable() {
-        return defaultSessionVariable;
+        return Env.isCheckpointThread() ? getCheckpointVariables().session : defaultSessionVariable;
+    }
+
+    public static int getLowerCaseTableNames() {
+        return Env.isCheckpointThread() ? getCheckpointVariables().lowerCaseTableNames
+                : GlobalVariable.lowerCaseTableNames;
     }
 
     public static boolean isFalseValue(String value) {
@@ -162,10 +176,13 @@ public class VariableMgr {
     }
 
     // Set value to a variable
-    private static boolean setValue(Object obj, SessionVariableField sessionVariableField, String value)
+    private static void setValue(Object obj, SessionVariableField sessionVariableField, String value)
             throws DdlException {
+        setValue(obj, sessionVariableField.getField(), value, null);
+    }
 
-        Field field = sessionVariableField.getField();
+    private static void setValue(Object obj, Field field, String value, CheckpointVariables isolated)
+            throws DdlException {
         field.setAccessible(true);
         VarAttr attr = field.getAnnotation(VarAttr.class);
 
@@ -193,44 +210,13 @@ public class VariableMgr {
             } catch (Exception e) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_INVALID_VALUE, value, attr.name(), e.getMessage());
             }
-        } else  {
+        } else {
             try {
-                switch (field.getType().getSimpleName()) {
-                    case "boolean":
-                        if (value.equalsIgnoreCase("ON")
-                                || value.equalsIgnoreCase("TRUE")
-                                || value.equalsIgnoreCase("1")) {
-                            field.setBoolean(obj, true);
-                        } else if (isFalseValue(value)) {
-                            field.setBoolean(obj, false);
-                        } else {
-                            throw new IllegalAccessException();
-                        }
-                        break;
-                    case "byte":
-                        field.setByte(obj, Byte.parseByte(value));
-                        break;
-                    case "short":
-                        field.setShort(obj, Short.parseShort(value));
-                        break;
-                    case "int":
-                        field.setInt(obj, Integer.parseInt(value));
-                        break;
-                    case "long":
-                        field.setLong(obj, Long.parseLong(value));
-                        break;
-                    case "float":
-                        field.setFloat(obj, Float.parseFloat(value));
-                        break;
-                    case "double":
-                        field.setDouble(obj, Double.parseDouble(value));
-                        break;
-                    case "String":
-                        field.set(obj, value);
-                        break;
-                    default:
-                        // Unsupported type variable.
-                        ErrorReport.reportDdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, attr.name());
+                Object parsed = parseValue(field, value);
+                if (isolated != null && Modifier.isStatic(field.getModifiers())) {
+                    isolated.setStatic(attr.name(), parsed);
+                } else {
+                    field.set(obj, parsed);
                 }
             } catch (NumberFormatException e) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, attr.name());
@@ -239,11 +225,39 @@ public class VariableMgr {
             }
         }
 
-        if (VariableVarCallbacks.hasCallback(attr.name())) {
+        if (isolated == null && VariableVarCallbacks.hasCallback(attr.name())) {
             VariableVarCallbacks.call(attr.name(), value);
         }
+    }
 
-        return true;
+    private static Object parseValue(Field field, String value) throws IllegalAccessException, DdlException {
+        switch (field.getType().getSimpleName()) {
+            case "boolean":
+                if (value.equalsIgnoreCase("ON") || value.equalsIgnoreCase("TRUE") || value.equals("1")) {
+                    return true;
+                }
+                if (isFalseValue(value)) {
+                    return false;
+                }
+                throw new IllegalAccessException();
+            case "byte":
+                return Byte.parseByte(value);
+            case "short":
+                return Short.parseShort(value);
+            case "int":
+                return Integer.parseInt(value);
+            case "long":
+                return Long.parseLong(value);
+            case "float":
+                return Float.parseFloat(value);
+            case "double":
+                return Double.parseDouble(value);
+            case "String":
+                return value;
+            default:
+                String name = field.getAnnotation(VarAttr.class).name();
+                throw new DdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR.formatErrorMsg(name));
+        }
     }
 
     // revert the operator[set_var] on select/*+ SET_VAR()*/  sql;
@@ -258,6 +272,9 @@ public class VariableMgr {
     }
 
     public static SessionVariable newSessionVariable() {
+        if (Env.isCheckpointThread()) {
+            return cloneSessionVariable(getCheckpointVariables().session);
+        }
         wlock.lock();
         try {
             return cloneSessionVariable(defaultSessionVariable);
@@ -420,69 +437,65 @@ public class VariableMgr {
 
     // global variable persistence
     public static void write(DataOutputStream out) throws IOException {
-        SessionVariable variablesToWrite = defaultSessionVariable;
         if (Env.isCheckpointThread()) {
-            // If this is checkpoint thread, we should write value in `defaultSessionVariableForCkpt` to the image
-            // instead of `defaultSessionVariable`.
-            variablesToWrite = defaultSessionVariableForCkpt;
+            getCheckpointVariables().write(out);
+            return;
         }
-        variablesToWrite.write(out);
-        // get all global variables
-        List<String> varNames = GlobalVariable.getPersistentGlobalVarNames();
-        GlobalVarPersistInfo info = new GlobalVarPersistInfo(variablesToWrite, varNames);
-        info.write(out);
+        defaultSessionVariable.write(out);
+        new GlobalVarPersistInfo(defaultSessionVariable, GlobalVariable.getPersistentGlobalVarNames()).write(out);
     }
 
     public static void read(DataInputStream in) throws IOException, DdlException {
+        if (Env.isCheckpointThread()) {
+            getCheckpointVariables().read(in);
+            return;
+        }
         wlock.lock();
         try {
-            SessionVariable variablesToRead = defaultSessionVariable;
-            if (Env.isCheckpointThread()) {
-                // If this is checkpoint thread, we should read value to set them to `defaultSessionVariableForCkpt`
-                // instead of `defaultSessionVariable`.
-                // This approach ensures that checkpoint threads do not modify the values in serving catalog.
-                variablesToRead = defaultSessionVariableForCkpt;
-            }
-            variablesToRead.readFields(in);
-            GlobalVarPersistInfo info = GlobalVarPersistInfo.read(in);
-            replayGlobalVariableV2(info, true);
+            defaultSessionVariable.readFields(in);
+            replayGlobalVariableV2(GlobalVarPersistInfo.read(in), true);
         } finally {
             wlock.unlock();
         }
     }
 
-    // this method is used to replace the `replayGlobalVariable()`
     public static void replayGlobalVariableV2(GlobalVarPersistInfo info, boolean fromImage) throws DdlException {
+        JSONObject root = (JSONObject) JSONValue.parse(info.getPersistJsonString());
+        if (Env.isCheckpointThread()) {
+            replayVariables(root, fromImage, getCheckpointVariables());
+            return;
+        }
         wlock.lock();
         try {
-            String json = info.getPersistJsonString();
-            JSONObject root = (JSONObject) JSONValue.parse(json);
-            // if not variable version, we set it to 0 to ensure we could force set global variable.
-            boolean hasVariableVersion = root.containsKey(GlobalVariable.VARIABLE_VERSION);
-            if (fromImage && !hasVariableVersion) {
-                GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_0;
-            }
-            for (Object varName : root.keySet()) {
-                VarContext varContext = ctxByVarName.get((String) varName);
-                if (Env.isCheckpointThread()) {
-                    // If this is checkpoint thread, we should write value in `ctxByVarNameForCkpt` to the image
-                    // instead of `ctxByVarName`.
-                    varContext = ctxByVarNameForCkpt.get((String) varName);
-                }
-                if (varContext == null) {
-                    LOG.error("failed to get global variable {} when replaying", (String) varName);
-                    continue;
-                }
-                try {
-                    setValue(varContext.getObj(), new SessionVariableField(varContext.getField()),
-                            root.get(varName).toString());
-                } catch (Exception exception) {
-                    LOG.warn("Exception during replay global variabl {} oplog, {}, THIS EXCEPTION WILL BE IGNORED.",
-                            (String) varName, exception.getMessage());
-                }
-            }
+            replayVariables(root, fromImage, null);
         } finally {
             wlock.unlock();
+        }
+    }
+
+    static void replayVariables(JSONObject root, boolean fromImage, CheckpointVariables isolated) throws DdlException {
+        if (fromImage && !root.containsKey(GlobalVariable.VARIABLE_VERSION)) {
+            if (isolated == null) {
+                GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_0;
+            } else {
+                isolated.setStatic(GlobalVariable.VARIABLE_VERSION, GlobalVariable.VARIABLE_VERSION_0);
+            }
+        }
+        for (Object name : root.keySet()) {
+            VarContext ctx = ctxByVarName.get((String) name);
+            if (ctx == null) {
+                LOG.error("failed to get global variable {} when replaying", name);
+                continue;
+            }
+            try {
+                Object target = isolated == null ? ctx.getObj() : isolated.session;
+                setValue(target, ctx.getField(), root.get(name).toString(), isolated);
+            } catch (Exception e) {
+                if (isolated != null) {
+                    throw new DdlException("Failed to replay checkpoint variable " + name, e);
+                }
+                LOG.warn("Ignoring failure replaying global variable {}: {}", name, e.getMessage());
+            }
         }
     }
 
@@ -916,16 +929,20 @@ public class VariableMgr {
         }
     }
 
-    public static void createDefaultSessionVariableForCkpt() {
-        defaultSessionVariableForCkpt = new SessionVariable();
-        ImmutableSortedMap.Builder<String, VarContext> builder
-                = getStringVarContextBuilder(defaultSessionVariableForCkpt);
-        ctxByVarNameForCkpt = builder.build();
+    public static CheckpointVariables beginCheckpoint(int lowerCaseTableNames) {
+        Preconditions.checkState(Env.isCheckpointThread() && checkpoint == null);
+        checkpoint = new CheckpointVariables(cloneSessionVariable(INITIAL_SESSION),
+                new HashMap<>(INITIAL_STATICS), lowerCaseTableNames);
+        return checkpoint;
     }
 
-    public static void destroyDefaultSessionVariableForCkpt() {
-        defaultSessionVariableForCkpt = null;
-        ctxByVarNameForCkpt = null;
+    public static CheckpointVariables getCheckpointVariables() {
+        Preconditions.checkState(Env.isCheckpointThread() && checkpoint != null);
+        return checkpoint;
+    }
+
+    public static void endCheckpoint() {
+        checkpoint = null;
     }
 
     @NotNull

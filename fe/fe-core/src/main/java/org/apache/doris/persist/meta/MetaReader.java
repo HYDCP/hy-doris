@@ -20,8 +20,11 @@ package org.apache.doris.persist.meta;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.io.Text;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.base.Preconditions;
+import com.google.common.io.CountingInputStream;
 import org.apache.commons.io.IOUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -31,6 +34,7 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.reflect.InvocationTargetException;
 
 /**
@@ -69,6 +73,10 @@ public class MetaReader {
     private static final Logger LOG = LogManager.getLogger(MetaReader.class);
 
     public static void read(File imageFile, Env env) throws IOException, DdlException {
+        read(imageFile, env, -1);
+    }
+
+    public static void read(File imageFile, Env env, long expectedJournalId) throws IOException, DdlException {
         LOG.info("start load image from {}. is ckpt: {}", imageFile.getAbsolutePath(), Env.isCheckpointThread());
         long loadImageStartTime = System.currentTimeMillis();
         MetaHeader metaHeader = MetaHeader.read(imageFile);
@@ -77,11 +85,20 @@ public class MetaReader {
         long checksum = 0;
         long footerIndex = imageFile.length()
                 - metaFooter.length - MetaFooter.FOOTER_LENGTH_SIZE - MetaMagicNumber.MAGIC_STR.length();
-        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(imageFile)))) {
+        boolean checkpoint = Env.isCheckpointThread();
+        BufferedInputStream input = new BufferedInputStream(new FileInputStream(imageFile));
+        CountingInputStream position = checkpoint ? new CountingInputStream(input) : null;
+        try (DataInputStream dis = new DataInputStream(checkpoint ? position : input)) {
             // 1. Skip image file header
             IOUtils.skipFully(dis, metaHeader.getEnd());
             // 2. Read meta header first
-            checksum = env.loadHeader(dis, metaHeader, checksum);
+            checksum = env.loadHeader(dis, metaHeader, checksum, expectedJournalId);
+            if (checkpoint) {
+                boolean found = prefetchVariables(imageFile, metaFooter, position.getCount(), footerIndex);
+                if (!found && expectedJournalId >= 0) {
+                    throw new IOException("Missing checkpoint variable index");
+                }
+            }
             // 3. Read other meta modules
             // Modules must be read in the order in which the metadata was written
             for (int i = 0; i < metaFooter.metaIndices.size(); ++i) {
@@ -123,6 +140,9 @@ public class MetaReader {
                                 + PersistMetaModules.MODULE_NAMES);
                     }
                 }
+                if (checkpoint && metaIndex.name.equals("globalVariable") && position.getCount() != metaIndex.offset) {
+                    throw new IOException("Variable module offset differs from the image index");
+                }
                 checksum = (long) persistMethod.readMethod.invoke(env, dis, checksum);
             }
         } catch (InvocationTargetException | IllegalAccessException e) {
@@ -134,5 +154,38 @@ public class MetaReader {
 
         long loadImageEndTime = System.currentTimeMillis();
         LOG.info("finished to load image in " + (loadImageEndTime - loadImageStartTime) + " ms");
+    }
+
+    // db precedes globalVariable. Read only the setting needed for partition comparisons and
+    // leave the main stream (and normal replay order) untouched.
+    private static boolean prefetchVariables(File image, MetaFooter footer, long start, long end)
+            throws IOException {
+        boolean found = false;
+        for (int i = 0; i < footer.metaIndices.size(); i++) {
+            MetaIndex index = footer.metaIndices.get(i);
+            if (!"globalVariable".equals(index.name)) {
+                continue;
+            }
+            long limit = i + 1 < footer.metaIndices.size() ? footer.metaIndices.get(i + 1).offset : end;
+            if (found || index.offset < start || limit > end || limit < index.offset
+                    || limit - index.offset < 2 * Integer.BYTES) {
+                throw new IOException("Invalid checkpoint variable index");
+            }
+            found = true;
+            try (RandomAccessFile in = new RandomAccessFile(image, "r")) {
+                in.seek(index.offset);
+                int length = in.readInt();
+                if (length < 0 || length > limit - in.getFilePointer() - Integer.BYTES) {
+                    throw new IOException("Invalid session variable length");
+                }
+                byte[] bytes = new byte[length];
+                in.readFully(bytes);
+                if (in.readInt() != limit - in.getFilePointer()) {
+                    throw new IOException("Invalid global variable length");
+                }
+                VariableMgr.getCheckpointVariables().prefetchDecimal256(Text.decode(bytes));
+            }
+        }
+        return found;
     }
 }
